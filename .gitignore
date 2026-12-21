@@ -1,0 +1,16 @@
+.env*
+*.key
+*.pem
+*.iso
+*.gguf
+*.safetensors
+*.log
+*.retry
+*.zip
+*.vhd*
+*.img
+secrets/
+private/
+evidence/
+.venv/
+__pycache__/

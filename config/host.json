@@ -1,0 +1,17 @@
+{
+  "os": "Ubuntu Server 24.04.4 LTS amd64",
+  "iso": "ubuntu-24.04.4-live-server-amd64.iso",
+  "sha256": "e907d92eeec9df64163a7e454cbc8d7755e8ddc7ed42f99dbc80c40f1a138433",
+  "target": "Inland QN450 4 TB NVMe",
+  "preserve": "Crucial P310 CT2000P310SSD8 2 TB",
+  "windows_future_gib": 400,
+  "inland_gib": {"efi_target":1,"boot":2,"models":2048,"root":128,"var":256,"ai":1000},
+  "reference": {
+    "os": "Windows",
+    "ollama": "0.40.25",
+    "model": "qwen4:35b-a3b-q4_K_M",
+    "manifest_digest": "2590105c1e3ff8b0af8a47323af2ad954b1d4d547ff93b56ec765f9967d397cd",
+    "reasoning": "high",
+    "context": 32768
+  }
+}
