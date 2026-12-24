@@ -73,6 +73,10 @@ class RepoHygieneTest(unittest.TestCase):
             loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
             self.assertIsNotNone(loaded, path.relative_to(ROOT))
 
+    def test_ansible_config_has_no_empty_callback_list(self) -> None:
+        text = (ROOT / "ansible" / "ansible.cfg").read_text(encoding="utf-8")
+        self.assertNotRegex(text, r"(?m)^callbacks_enabled\s*=\s*$")
+
     def test_public_intent_is_hardware_independent(self) -> None:
         intent = yaml.safe_load((ROOT / "config" / "platform.example.yml").read_text(encoding="utf-8"))
         self.assertIn("/srv/platform", intent["platform_mounts"])
