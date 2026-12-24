@@ -62,7 +62,13 @@ fi
 "`$CONTROLLER_ROOT/venv/bin/ansible-playbook" -i "`$PLATFORM_PRIVATE_DIR/inventory.yml" "`$CONTROLLER_ROOT/revisions/`$REVISION/ansible/playbooks/manage-controller.yml"
 "@
 
-$remote | ssh -o StrictHostKeyChecking=yes $Target bash -s
+$remoteLf = $remote.Replace("`r`n", "`n").Replace("`r", "`n")
+if (-not $remoteLf.EndsWith("`n")) {
+    $remoteLf += "`n"
+}
+$remotePath = Join-Path $env:TEMP "platform-deploy-$Revision.sh"
+[System.IO.File]::WriteAllText($remotePath, $remoteLf, (New-Object System.Text.UTF8Encoding $false))
+cmd.exe /c "ssh -o StrictHostKeyChecking=yes $Target bash -s < `"$remotePath`""
 if ($LASTEXITCODE -ne 0) {
     throw "Deployment command failed with exit code $LASTEXITCODE"
 }
