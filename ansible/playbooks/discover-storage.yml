@@ -1,0 +1,27 @@
+---
+- name: Discover live storage identities for operator review
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Collect read-only storage discovery
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ playbook_dir }}/../../ops/platform_storage.py"
+          - discover
+      register: platform_discover
+      changed_when: false
+      check_mode: false
+
+    - name: Show discovered storage
+      ansible.builtin.debug:
+        msg: "{{ platform_discover.stdout }}"
+
+    - name: Remind the operator to keep identities private
+      ansible.builtin.debug:
+        msg: >-
+          Review UUID, device capacity and usable capacity on the server.
+          Enroll the bootstrap identity only after that review. Do not commit
+          host-specific values.

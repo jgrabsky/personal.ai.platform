@@ -1,0 +1,41 @@
+---
+- name: Record the active controller revision
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  vars:
+    platform_controller_root: "{{ lookup('ansible.builtin.env', 'CONTROLLER_ROOT') | default('/srv/platform/controller', true) }}"
+    platform_revision: "{{ lookup('ansible.builtin.env', 'REVISION') }}"
+    platform_managed_dir: "{{ platform_controller_root }}/managed"
+    platform_revision_file: "{{ platform_managed_dir }}/active-revision"
+  tasks:
+    - name: Require an approved revision
+      ansible.builtin.assert:
+        that:
+          - platform_revision is match('^[0-9a-f]{40}$')
+        fail_msg: Set REVISION to the approved 40-character Git commit.
+
+    - name: Require the controller directory
+      ansible.builtin.stat:
+        path: "{{ platform_controller_root }}"
+      register: platform_controller_dir
+
+    - name: Refuse to create the controller tree when it is absent
+      ansible.builtin.assert:
+        that:
+          - platform_controller_dir.stat.exists
+          - platform_controller_dir.stat.isdir
+        fail_msg: The controller directory must already exist on the verified platform filesystem.
+
+    - name: Ensure the managed directory exists
+      ansible.builtin.file:
+        path: "{{ platform_managed_dir }}"
+        state: directory
+        mode: "0750"
+
+    - name: Record the active revision
+      ansible.builtin.copy:
+        dest: "{{ platform_revision_file }}"
+        content: "{{ platform_revision }}\n"
+        mode: "0644"

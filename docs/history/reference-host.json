@@ -1,11 +1,12 @@
 {
+  "note": "Historical reference-host evaluation profile. Not a current operational requirement.",
   "os": "Ubuntu Server 24.04.4 LTS amd64",
   "iso": "ubuntu-24.04.4-live-server-amd64.iso",
   "sha256": "e907d92eeec9df64163a7e454cbc8d7755e8ddc7ed42f99dbc80c40f1a138433",
   "target": "Inland QN450 4 TB NVMe",
   "preserve": "Crucial P310 CT2000P310SSD8 2 TB",
   "windows_future_gib": 400,
-  "inland_gib": {"efi_target":1,"boot":2,"models":2048,"root":128,"var":256,"ai":1000},
+  "planned_inland_gib": {"efi_target":1,"boot":2,"models":2048,"root":128,"var":256,"ai":1000},
   "reference": {
     "os": "Windows",
     "ollama": "0.40.25",

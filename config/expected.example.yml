@@ -1,0 +1,37 @@
+# Copy to the server-local private expected.yml after discovery and review.
+# Record device, filesystem and usable capacities separately.
+# This example is intentionally incomplete and must not be used as a trusted baseline.
+---
+platform_expected_mounts:
+  /:
+    uuid: REVIEW_AND_REPLACE
+    min_usable_bytes: REVIEW_AND_REPLACE
+    min_filesystem_bytes: REVIEW_AND_REPLACE
+    min_device_bytes: REVIEW_AND_REPLACE
+  /boot:
+    uuid: REVIEW_AND_REPLACE
+    min_usable_bytes: REVIEW_AND_REPLACE
+    min_filesystem_bytes: REVIEW_AND_REPLACE
+    min_device_bytes: REVIEW_AND_REPLACE
+  /boot/efi:
+    uuid: REVIEW_AND_REPLACE
+    min_usable_bytes: REVIEW_AND_REPLACE
+    min_filesystem_bytes: REVIEW_AND_REPLACE
+    min_device_bytes: REVIEW_AND_REPLACE
+  /srv/platform:
+    uuid: REVIEW_AND_REPLACE
+    min_usable_bytes: REVIEW_AND_REPLACE
+    min_filesystem_bytes: REVIEW_AND_REPLACE
+    min_device_bytes: REVIEW_AND_REPLACE
+  /srv/ai:
+    uuid: REVIEW_AND_REPLACE
+    min_usable_bytes: REVIEW_AND_REPLACE
+    min_filesystem_bytes: REVIEW_AND_REPLACE
+    min_device_bytes: REVIEW_AND_REPLACE
+  /mnt/models:
+    uuid: REVIEW_AND_REPLACE
+    min_usable_bytes: REVIEW_AND_REPLACE
+    min_filesystem_bytes: REVIEW_AND_REPLACE
+    min_device_bytes: REVIEW_AND_REPLACE
+
+platform_expected_swap_min_bytes: REVIEW_AND_REPLACE

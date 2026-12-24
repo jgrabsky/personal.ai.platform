@@ -1,0 +1,14 @@
+---
+- name: Remove the recorded active controller revision
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  vars:
+    platform_controller_root: "{{ lookup('ansible.builtin.env', 'CONTROLLER_ROOT') | default('/srv/platform/controller', true) }}"
+    platform_revision_file: "{{ platform_controller_root }}/managed/active-revision"
+  tasks:
+    - name: Remove the recorded revision
+      ansible.builtin.file:
+        path: "{{ platform_revision_file }}"
+        state: absent

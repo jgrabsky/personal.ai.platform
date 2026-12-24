@@ -1,0 +1,12 @@
+# ansible-core 2.21 is the current maintained line that supports Ubuntu 24.04 Python 3.12.
+# ansible-core 2.22 requires Python 3.13 or newer on the control node.
+# Direct dependencies are pinned so the controller environment is reproducible.
+ansible-core==2.21.7
+jinja2==3.1.6
+MarkupSafe==3.0.4
+PyYAML==6.0.5
+cryptography==51.0.1
+cffi==2.1.1
+pycparser==3.12
+packaging==26.4
+resolvelib==1.2.1

@@ -14,3 +14,8 @@ private/
 evidence/
 .venv/
 __pycache__/
+.ansible/
+ansible/inventory/localhost.yml
+ansible/inventory/hosts
+config/expected.yml
+

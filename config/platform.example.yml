@@ -1,0 +1,32 @@
+# Sanitized public mount intent. Host-specific sizes and identities belong in
+# the server-local expected.yml after discovery and review.
+---
+platform_os:
+  distribution: Ubuntu
+  version: "24.04"
+
+platform_mounts:
+  /:
+    fstype: ext4
+    required: true
+  /boot:
+    fstype: ext4
+    required: true
+  /boot/efi:
+    fstype: vfat
+    required: true
+  /srv/platform:
+    fstype: ext4
+    required: true
+    independent_of_root: true
+  /srv/ai:
+    fstype: ext4
+    required: true
+    independent_of_root: true
+  /mnt/models:
+    fstype: ntfs
+    required: true
+    independent_of_root: true
+
+platform_swap_required: true
+platform_var_on_root: true

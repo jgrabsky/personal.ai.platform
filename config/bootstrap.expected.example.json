@@ -1,0 +1,5 @@
+{
+  "platform_mount": "/srv/platform",
+  "platform_fstype": "ext4",
+  "platform_uuid": "REVIEW_AND_REPLACE"
+}

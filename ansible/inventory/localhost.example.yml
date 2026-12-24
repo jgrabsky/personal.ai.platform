@@ -1,0 +1,9 @@
+# Sanitized local inventory. Copy to the server-local private inventory.
+# Ansible executes on GEEKOM against localhost. Do not add client addresses here.
+---
+all:
+  hosts:
+    localhost:
+      ansible_connection: local
+      ansible_python_interpreter: /usr/bin/python3
+      ansible_become: false

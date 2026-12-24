@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Local repository hygiene checks. These tests do not contact the server."""
+
+from __future__ import annotations
+
+import pathlib
+import re
+import unittest
+
+import yaml
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+FORBIDDEN_PATHS = [
+    ROOT / "ansible" / "inventory" / "localhost.yml",
+    ROOT / "ansible" / "inventory" / "hosts",
+    ROOT / "config" / "expected.yml",
+    ROOT / "config" / "host.json",
+]
+UUID_RE = re.compile(
+    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+)
+PRIVATE_NET_RE = re.compile(r"\b192\.168\.\d{1,3}\.\d{1,3}\b")
+SKIP_DIRS = {".git", ".venv", "__pycache__"}
+TEXT_SUFFIXES = {".md", ".yml", ".yaml", ".json", ".txt", ".cfg", ".sh", ".py", ".ps1"}
+
+
+class RepoHygieneTest(unittest.TestCase):
+    def test_private_runtime_files_are_absent(self) -> None:
+        for path in FORBIDDEN_PATHS:
+            self.assertFalse(path.exists(), f"private file must stay out of Git: {path}")
+
+    def test_tracked_text_has_no_live_identifiers(self) -> None:
+        for path in ROOT.rglob("*"):
+            if not path.is_file():
+                continue
+            if any(part in SKIP_DIRS for part in path.parts):
+                continue
+            if path.suffix.lower() not in TEXT_SUFFIXES:
+                continue
+            text = path.read_text(encoding="utf-8")
+            self.assertIsNone(UUID_RE.search(text), f"UUID found in {path.relative_to(ROOT)}")
+            self.assertIsNone(
+                PRIVATE_NET_RE.search(text),
+                f"private address found in {path.relative_to(ROOT)}",
+            )
+
+    def test_public_examples_exist(self) -> None:
+        for relative in [
+            "config/platform.example.yml",
+            "config/expected.example.yml",
+            "config/bootstrap.expected.example.json",
+            "config/ubuntu-iso.json",
+            "ansible/inventory/localhost.example.yml",
+            "ansible/requirements.txt",
+            "ansible/playbooks/validate.yml",
+            "ansible/playbooks/discover-storage.yml",
+            "ansible/playbooks/manage-controller.yml",
+            "ansible/playbooks/rollback-controller.yml",
+            "ops/Invoke-PlatformDeploy.ps1",
+            "ops/bootstrap-controller.sh",
+            "ops/platform_storage.py",
+            "ops/platform_deploy.py",
+            "ops/platform_venv.py",
+            "docs/history/install.md",
+            "docs/history/reference-host.json",
+        ]:
+            self.assertTrue((ROOT / relative).is_file(), relative)
+
+    def test_yaml_files_parse(self) -> None:
+        for path in list(ROOT.rglob("*.yml")) + list(ROOT.rglob("*.yaml")):
+            if any(part in SKIP_DIRS for part in path.parts):
+                continue
+            loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+            self.assertIsNotNone(loaded, path.relative_to(ROOT))
+
+    def test_public_intent_is_hardware_independent(self) -> None:
+        intent = yaml.safe_load((ROOT / "config" / "platform.example.yml").read_text(encoding="utf-8"))
+        self.assertIn("/srv/platform", intent["platform_mounts"])
+        self.assertNotIn("/var", intent["platform_mounts"])
+        self.assertTrue(intent["platform_var_on_root"])
+        for mount in intent["platform_mounts"].values():
+            self.assertNotIn("min_gib", mount)
+
+    def test_text_files_use_lf(self) -> None:
+        for path in ROOT.rglob("*"):
+            if not path.is_file():
+                continue
+            if any(part in SKIP_DIRS for part in path.parts):
+                continue
+            if path.suffix.lower() not in TEXT_SUFFIXES and path.name != ".gitattributes":
+                continue
+            data = path.read_bytes()
+            self.assertNotIn(b"\r\n", data, f"CRLF found in {path.relative_to(ROOT)}")
+
+
+if __name__ == "__main__":
+    unittest.main()

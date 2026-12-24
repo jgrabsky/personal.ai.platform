@@ -1,6 +1,6 @@
 # Run from DEV with PowerShell 7. Downloads an ISO only. Never writes to USB.
 $ErrorActionPreference = 'Stop'
-$profileData = Get-Content -LiteralPath (Join-Path $PSScriptRoot '../config/host.json') -Raw | ConvertFrom-Json
+$profileData = Get-Content -LiteralPath (Join-Path $PSScriptRoot '../config/ubuntu-iso.json') -Raw | ConvertFrom-Json
 $base = 'https://releases.ubuntu.com/24.04/'
 $name = $profileData.iso
 if ($name -ne 'ubuntu-24.04.4-live-server-amd64.iso') { throw 'Unexpected ISO name' }

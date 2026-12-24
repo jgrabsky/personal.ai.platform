@@ -1,0 +1,119 @@
+# Architecture
+
+These decisions govern infrastructure work in this repository. They supersede earlier assumptions that DEV would act as an Ansible controller.
+
+## Roles
+
+- The platform host is the Personal AI Platform.
+- DEV and Surface are clients.
+- The platform operates independently of its clients.
+- Administration is available from any authorized client through standard SSH.
+- GitHub is the authoritative source of infrastructure definitions.
+
+## Execution model
+
+- Ansible runs locally on the platform host.
+- Deployment is operator-initiated through SSH.
+- No continuously running deployment agent is required.
+- Clients do not need Ansible, WSL, or BIOS changes.
+- Privileged tasks use interactive sudo. Permanent passwordless sudo is not required.
+- Deployment uses an explicitly approved full Git commit SHA and a clean isolated checkout of that revision.
+
+## Scope
+
+Infrastructure-as-code in this repository is limited to Personal AI Platform infrastructure.
+
+Applications that consume the platform keep independent repositories and infrastructure definitions.
+
+Disk partitioning, GPU runtimes, inference servers, containers and model downloads are later workstreams. Routine playbooks never partition or format disks.
+
+The reusable implementation checks mount presence, filesystem type, independence from root, reviewed identity, and both device and usable capacity. Host-specific identities and capacities stay outside Git.
+
+## Data boundaries
+
+The public repository may contain reusable automation, sanitized examples, tests, architecture decisions, and bootstrap or recovery instructions.
+
+Keep these off the Git checkout:
+
+- Real host inventory
+- Filesystem UUIDs and disk identifiers
+- Credentials and private keys
+- Installation evidence, logs, fact caches, diagnostic reports and backups
+- Generated operational state
+
+## Server-local layout
+
+Minimal bootstrap identity lives on the root filesystem:
+
+```
+/etc/personal-ai-platform/bootstrap.expected.json
+```
+
+That directory is owned by root. The identity file is root-owned and readable by the deployment operator.
+
+Ordinary controller layout, used only after `/srv/platform` matches that reviewed identity:
+
+```
+/srv/platform/controller/
+  revisions/<commit>/   Clean detached checkout of the approved commit
+  venvs/<commit>/       Revision-specific Ansible controller environment
+  venv/                 Symlink to the selected working environment
+  private/
+    inventory.yml
+    expected.yml
+    controller-freeze.txt
+```
+
+Recovery is explicit and uses:
+
+```
+~/.platform-controller/
+```
+
+Ordinary deployment does not fall back to the recovery controller. Controller-root overrides, symlinks and alternate paths cannot bypass the storage checks.
+
+DEV private notes, if needed, belong under `D:\AI-Platform\private`. Disposable DEV files belong under `D:\AI-Platform\temp`.
+
+## Identity enrollment
+
+A new installation does not trust whatever filesystem is currently mounted at `/srv/platform`. Discover the live identity, review it, then enroll the reviewed UUID. Bootstrap compares the live mount with that enrolled value before writing beneath `/srv/platform`.
+
+## Source access
+
+The controller needs read access to the approved commit. It does not need Git write permission.
+
+- If the repository is publicly readable, clone over HTTPS.
+- If the repository is private, copy a Git bundle or an existing checkout from an authorized client, or use a server-local read-only deploy key.
+- Offline bundle deployment is explicit. Fetch failures are not ignored.
+- Do not embed credentials in this repository.
+
+## Controller packages
+
+The platform needs `git`, `python3` and `python3-venv`. `python3-venv` provides `ensurepip`, so a virtual environment can install the pinned controller packages without system-wide `python3-pip`. Each approved commit gets its own environment, created directly in its permanent directory. The active symlink is replaced only after that environment is verified, and execution is checked through the symlink. Python package installation needs network access unless the packages are already cached.
+
+## Completed baseline
+
+Ubuntu installation and storage configuration were completed and verified on 22 December 2026. That installation is the accepted baseline. Preserve the layout and the existing fstab.
+
+Public mount intent:
+
+| Mount | Role | Filesystem |
+|---|---|---|
+| `/boot/efi` | EFI | vfat |
+| `/boot` | Kernel and initrd | ext4 |
+| `/` | System | ext4 |
+| `/srv/platform` | Platform data and controller | ext4 |
+| `/srv/ai` | AI runtime data | ext4 |
+| `/mnt/models` | Portable model storage | ntfs-3g |
+
+`/var` remains on the root filesystem. Swap is a file on root. LVM reserve stays unused.
+
+Filesystem identities, device capacity and usable capacity are private expected values. Discover and review them on the server before accepting them as the trusted baseline. `fuseblk` alone does not prove NTFS identity.
+
+## Recovery when `/srv/platform` is unavailable
+
+1. Keep using SSH and the root filesystem.
+2. Bootstrap with `--recovery` from an approved commit.
+3. Run discovery and validation. Validation fails closed while required mounts are missing.
+4. Restore the missing filesystem from the accepted baseline. Do not recreate mountpoint contents on the root filesystem.
+5. After `/srv/platform` matches the enrolled identity again, bootstrap the ordinary controller path.

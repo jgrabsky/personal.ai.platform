@@ -1,0 +1,77 @@
+---
+- name: Read-only infrastructure validation
+  hosts: localhost
+  connection: local
+  gather_facts: true
+  become: false
+  vars:
+    platform_private_dir: "{{ lookup('ansible.builtin.env', 'PLATFORM_PRIVATE_DIR') | default('/srv/platform/controller/private', true) }}"
+    platform_expected_file: "{{ platform_private_dir }}/expected.yml"
+  vars_files:
+    - "{{ playbook_dir }}/../../config/platform.example.yml"
+  tasks:
+    - name: Require Ubuntu 24.04
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.distribution == platform_os.distribution
+          - ansible_facts.distribution_version is match('^24\\.04')
+        fail_msg: >-
+          Unsupported OS {{ ansible_facts.distribution }}
+          {{ ansible_facts.distribution_version }}. Expected Ubuntu 24.04.
+        success_msg: OS {{ ansible_facts.distribution }} {{ ansible_facts.distribution_version }}
+
+    - name: Run read-only storage validation
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ playbook_dir }}/../../ops/platform_storage.py"
+          - validate
+          - --expected
+          - "{{ platform_expected_file }}"
+      register: platform_storage_validate
+      changed_when: false
+      check_mode: false
+
+    - name: Show storage validation
+      ansible.builtin.debug:
+        var: platform_storage_validate.stdout_lines
+
+    - name: Collect failed systemd units
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - --failed
+          - --no-legend
+          - --plain
+          - --no-pager
+      register: platform_failed_units
+      changed_when: false
+      check_mode: false
+
+    - name: Check package database health
+      ansible.builtin.command:
+        argv:
+          - dpkg
+          - --audit
+      register: platform_dpkg_audit
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Record baseline observations
+      ansible.builtin.debug:
+        msg:
+          kernel: "{{ ansible_facts.kernel }}"
+          python: "{{ ansible_facts.python.version }}"
+          memory_mb: "{{ ansible_facts.memtotal_mb }}"
+          failed_units: "{{ platform_failed_units.stdout_lines | length }}"
+          package_audit: "{{ 'clean' if platform_dpkg_audit.stdout == '' else 'attention' }}"
+
+    - name: Fail validation when mandatory health checks fail
+      ansible.builtin.assert:
+        that:
+          - platform_failed_units.stdout == ''
+          - platform_dpkg_audit.rc == 0
+          - platform_dpkg_audit.stdout == ''
+        fail_msg: Mandatory health checks failed. Review failed units and package audit output.
+        success_msg: Mandatory infrastructure validation passed
