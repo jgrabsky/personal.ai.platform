@@ -268,6 +268,7 @@ class DeployAndBootstrapTest(unittest.TestCase):
             stub_dir.mkdir()
             dpkg = stub_dir / "dpkg"
             dpkg.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8", newline="\n")
+            dpkg.chmod(0o755)
             env = os.environ.copy()
             env["PATH"] = str(stub_dir) + os.pathsep + env.get("PATH", "")
             failed = subprocess.run(
@@ -414,6 +415,9 @@ class LineEndingAndDependencyTest(unittest.TestCase):
         self.assertGreaterEqual(len(requirements), 8)
 
     def test_pinned_dependencies_resolve_together(self) -> None:
+        pip_probe = subprocess.run([sys.executable, "-m", "pip", "--version"], capture_output=True, text=True)
+        if pip_probe.returncode != 0:
+            self.skipTest("system pip is not required on the platform host")
         result = subprocess.run(
             [
                 sys.executable,
