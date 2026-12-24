@@ -57,7 +57,7 @@ class StorageFixture:
                 "/srv/ai": mount("/srv/ai", "/dev/mapper/ai", "ext4", self.ids["/srv/ai"]),
                 "/mnt/models": mount(
                     "/mnt/models",
-                    "ntfs-3g",
+                    "/dev/models",
                     "fuseblk",
                     self.ids["/mnt/models"],
                     options="rw,nosuid,nodev,relatime,user_id=0,group_id=0,allow_other,blksize=4096",
@@ -182,6 +182,14 @@ class StorageValidationTest(unittest.TestCase):
         with self.assertRaises(platform_storage.StorageError) as raised:
             platform_storage.validate_state(fixture.state, fixture.expected())
         self.assertIn("NTFS", str(raised.exception))
+
+    def test_fuseblk_with_ntfs_device_is_accepted(self) -> None:
+        fixture = StorageFixture()
+        fixture.state["mounts"]["/mnt/models"]["source"] = "/dev/models"
+        fixture.state["mounts"]["/mnt/models"]["device_fstype"] = "ntfs"
+        fixture.state["mounts"]["/mnt/models"]["options"] = "rw,nosuid,nodev"
+        messages = platform_storage.validate_state(fixture.state, fixture.expected())
+        self.assertIn("Mount valid: /mnt/models", messages)
 
     def test_bootstrap_requires_reviewed_identity(self) -> None:
         fixture = StorageFixture()

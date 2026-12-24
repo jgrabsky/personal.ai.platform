@@ -108,7 +108,7 @@ Public mount intent:
 
 `/var` remains on the root filesystem. Swap is a file on root. LVM reserve stays unused.
 
-Filesystem identities, device capacity and usable capacity are private expected values. Discover and review them on the server before accepting them as the trusted baseline. `fuseblk` alone does not prove NTFS identity.
+Filesystem identities, device capacity and usable capacity are private expected values. Discover and review them on the server before accepting them as the trusted baseline. `fuseblk` alone does not prove NTFS identity. A `fuseblk` mount is accepted only when the underlying device type is `ntfs` or `ntfs3`.
 
 ## Recovery when `/srv/platform` is unavailable
 

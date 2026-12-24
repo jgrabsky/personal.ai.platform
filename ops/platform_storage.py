@@ -18,7 +18,6 @@ from typing import Any
 PUBLIC_INTENT = pathlib.Path(__file__).resolve().parents[1] / "config" / "platform.example.yml"
 PLACEHOLDER = "REVIEW_AND_REPLACE"
 NTFS_TYPES = {"ntfs", "ntfs3"}
-NTFS_SOURCE_MARKERS = ("ntfs-3g", "fuse.ntfs", "ntfs3")
 TEST_OVERRIDE_VARS = (
     "PLATFORM_STORAGE_FIXTURE",
     "PLATFORM_SYSROOT",
@@ -190,16 +189,9 @@ def collect_live_state() -> dict[str, Any]:
 def ntfs_identity_ok(mount: dict[str, Any]) -> bool:
     fstype = str(mount.get("fstype") or "")
     device_fstype = str(mount.get("device_fstype") or "")
-    source = str(mount.get("source") or "").lower()
-    options = str(mount.get("options") or "").lower()
-    if fstype in NTFS_TYPES or device_fstype in NTFS_TYPES:
+    if fstype in NTFS_TYPES:
         return True
-    if fstype != "fuseblk":
-        return False
-    source_ok = any(marker in source for marker in NTFS_SOURCE_MARKERS)
-    options_ok = any(marker in options for marker in NTFS_SOURCE_MARKERS)
-    device_ok = device_fstype in NTFS_TYPES
-    return device_ok and (source_ok or options_ok)
+    return fstype == "fuseblk" and device_fstype in NTFS_TYPES
 
 
 def require_fields(path: str, mount: dict[str, Any] | None) -> dict[str, Any]:
