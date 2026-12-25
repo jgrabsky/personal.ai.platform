@@ -186,6 +186,14 @@ class ClassificationTest(unittest.TestCase):
         self.assertIn('store / "manifests"', helper)
         self.assertIn("weight.parent", helper)
 
+    def test_hip_validation_inspects_backend_library(self) -> None:
+        helper = (ROOT / "ops" / "platform_llamacpp.py").read_text(encoding="utf-8")
+        block = helper.split("def validate_libraries", 1)[1].split("def validate_install", 1)[0]
+        self.assertIn('run(["ldd", str(binary)], env=env)', block)
+        self.assertIn('run(["ldd", str(library)], env=env)', block)
+        self.assertIn("any(path in hip_text for path in private)", block)
+        self.assertNotIn("any(path in text for path in private)", block)
+
 
 class ArchitectureAndRecoveryTest(unittest.TestCase):
     def test_service_unit_is_loopback_and_backend_specific(self) -> None:

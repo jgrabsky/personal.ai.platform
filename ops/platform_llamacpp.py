@@ -887,10 +887,17 @@ def validate_libraries(pins: dict[str, Any], backend: str) -> list[str]:
     if missing:
         raise LlamaCppError("Runtime has unresolved shared-library dependencies: " + ", ".join(missing))
     if backend == "hip":
-        if "ollama" in text.lower() and "/srv/ai/runtimes/ollama" in text:
+        backend_linked = run(["ldd", str(library)], env=env)
+        hip_text = (backend_linked.stdout or "") + (backend_linked.stderr or "")
+        hip_missing = unresolved_shared_libraries(hip_text)
+        if hip_missing:
+            raise LlamaCppError(
+                "HIP backend has unresolved shared-library dependencies: " + ", ".join(hip_missing)
+            )
+        if "ollama" in hip_text.lower() and "/srv/ai/runtimes/ollama" in hip_text:
             raise LlamaCppError("HIP runtime resolved Ollama bundled ROCm libraries")
         private = [str(path) for path in rocm_library_dirs(pins)]
-        resolved_private = any(path in text for path in private)
+        resolved_private = any(path in hip_text for path in private)
         if not resolved_private:
             raise LlamaCppError("HIP runtime libraries did not resolve to the private ROCm paths")
         messages.append("HIP libraries resolved to the private ROCm runtime")
