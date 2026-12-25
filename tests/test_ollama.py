@@ -286,6 +286,21 @@ GPU1:
         with tempfile.TemporaryDirectory() as temp:
             self.assertIsNone(platform_ollama.find_vulkan_lib(pathlib.Path(temp)))
 
+    def test_vulkan_ldd_uses_runtime_library_path_and_reports_missing_sonames(self) -> None:
+        libraries = pathlib.Path("/srv/ai/runtimes/ollama/0.40.26/lib/ollama")
+        vulkan_lib = libraries / "vulkan" / "libggml-vulkan.so"
+        search = platform_ollama.runtime_library_path(libraries, vulkan_lib)
+        self.assertTrue(search.startswith(str(vulkan_lib.parent) + ":" + str(libraries)))
+        missing = platform_ollama.unresolved_shared_libraries(
+            "\tlibvulkan.so.1 => /lib/x86_64-linux-gnu/libvulkan.so.1\n"
+            "\tlibggml-base.so.0 => not found\n"
+            "\tlibstdc++.so.6 => /lib/x86_64-linux-gnu/libstdc++.so.6\n"
+        )
+        self.assertEqual(missing, ["libggml-base.so.0"])
+        helper = (ROOT / "ops" / "platform_ollama.py").read_text(encoding="utf-8")
+        self.assertIn("LD_LIBRARY_PATH", helper)
+        self.assertIn("runtime_library_path", helper)
+
     def test_vulkan_discovery_is_distinguished_from_rocm_and_cpu(self) -> None:
         vulkan = 'msg="inference compute" id=0 library=Vulkan name=Vulkan0 description="AMD Radeon 8060S Graphics"\n'
         rocm = 'msg="inference compute" id=0 library=ROCm compute=gfx1151 name=ROCm0\n'

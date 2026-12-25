@@ -257,6 +257,26 @@ def find_vulkan_lib(libraries: pathlib.Path) -> pathlib.Path | None:
     return matches[0] if matches else None
 
 
+def runtime_library_path(libraries: pathlib.Path, vulkan_lib: pathlib.Path) -> str:
+    parts = [str(vulkan_lib.parent), str(libraries)]
+    existing = os.environ.get("LD_LIBRARY_PATH", "").strip()
+    if existing:
+        parts.append(existing)
+    return ":".join(parts)
+
+
+def unresolved_shared_libraries(ldd_text: str) -> list[str]:
+    missing: list[str] = []
+    for raw in ldd_text.splitlines():
+        line = raw.strip()
+        if "not found" not in line:
+            continue
+        name = line.split()[0]
+        if name not in missing:
+            missing.append(name)
+    return missing
+
+
 def runtime_complete(pins: dict[str, Any]) -> bool:
     directory = version_dir(pins)
     binary = directory / "bin" / "ollama"
@@ -802,12 +822,17 @@ def validate_vulkan_environment(pins: dict[str, Any]) -> list[str]:
     if "libvulkan.so.1" not in (loader.stdout or ""):
         raise OllamaError("Vulkan loader libvulkan.so.1 is unavailable")
     messages.append("Vulkan loader is available")
-    linked = run(["ldd", str(vulkan_lib)])
+    ldd_env = os.environ.copy()
+    ldd_env["LD_LIBRARY_PATH"] = runtime_library_path(libraries, vulkan_lib)
+    linked = run(["ldd", str(vulkan_lib)], env=ldd_env)
     linked_text = (linked.stdout or "") + (linked.stderr or "")
     if "libvulkan.so.1" not in linked_text:
         raise OllamaError("Bundled Vulkan library is not linked to the system Vulkan loader")
-    if "not found" in linked_text:
-        raise OllamaError("Bundled Vulkan library has unresolved shared-library dependencies")
+    missing = unresolved_shared_libraries(linked_text)
+    if missing:
+        raise OllamaError(
+            "Bundled Vulkan library has unresolved shared-library dependencies: " + ", ".join(missing)
+        )
     messages.append("Bundled Vulkan library dependencies resolved")
     icd_dir = pathlib.Path("/usr/share/vulkan/icd.d")
     icd_files = list(icd_dir.glob("*")) if icd_dir.is_dir() else []
