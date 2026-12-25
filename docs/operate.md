@@ -92,6 +92,8 @@ After validation passes, apply managed configuration from the same approved revi
 
 Ollama ROCm installation is part of ordinary deployment. Privileged tasks use interactive sudo. The service listens only on `127.0.0.1:11434`.
 
+If the server-local inventory still sets `ansible_become: false`, remove that line. Playbooks set privilege escalation themselves, and a host-level false value blocks `--become`.
+
 ```
 cd $CONTROLLER_ROOT/revisions/$REVISION/ansible
 $CONTROLLER_ROOT/venv/bin/ansible-playbook -i $PLATFORM_PRIVATE_DIR/inventory.yml --become --check playbooks/manage-ollama.yml
