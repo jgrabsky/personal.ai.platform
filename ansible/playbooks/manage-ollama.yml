@@ -4,5 +4,21 @@
   connection: local
   gather_facts: false
   become: true
+  vars:
+    ansible_become: true
+  pre_tasks:
+    - name: Confirm privilege escalation
+      ansible.builtin.command:
+        argv:
+          - id
+          - -u
+      register: ollama_become_uid
+      changed_when: false
+
+    - name: Require root for privileged Ollama tasks
+      ansible.builtin.assert:
+        that:
+          - ollama_become_uid.stdout == "0"
+        fail_msg: Privilege escalation did not take effect. Privileged Ollama tasks must run as root.
   roles:
     - role: ollama_rocm

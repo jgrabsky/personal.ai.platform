@@ -92,7 +92,9 @@ After validation passes, apply managed configuration from the same approved revi
 
 Ollama ROCm installation is part of ordinary deployment. Privileged tasks use interactive sudo. The service listens only on `127.0.0.1:11434`.
 
-If the server-local inventory still sets `ansible_become: false`, remove that line. Playbooks set privilege escalation themselves, and a host-level false value blocks `--become`.
+New and recovery bootstraps copy `ansible/inventory/localhost.example.yml` only when the server-local inventory is absent. That example does not set `ansible_become`. Privileged Ollama playbooks set `ansible_become: true` themselves, so a leftover host-level `ansible_become: false` cannot silently keep those tasks unprivileged. Ordinary validation and controller playbooks remain unprivileged.
+
+Ordinary Ollama validation checks the HTTP service and ROCm GPU discovery. It does not acquire models or run inference.
 
 ```
 cd $CONTROLLER_ROOT/revisions/$REVISION/ansible
@@ -108,6 +110,12 @@ $CONTROLLER_ROOT/venv/bin/ansible-playbook -i $PLATFORM_PRIVATE_DIR/inventory.ym
 ```
 
 If the published model digest differs from the approved pin, stop. Do not accept a replacement model.
+
+After the approved model is present, qualify GPU inference explicitly. This check is not part of ordinary deployment. It fails when the pinned ROCm profile falls back entirely to CPU execution.
+
+```
+$CONTROLLER_ROOT/venv/bin/ansible-playbook -i $PLATFORM_PRIVATE_DIR/inventory.yml --become $CONTROLLER_ROOT/revisions/$REVISION/ansible/playbooks/qualify-ollama-rocm.yml
+```
 
 ## Rollback
 
@@ -149,7 +157,7 @@ The command uses OpenSSH. It does not install Ansible or WSL on the client. Use 
 2. Check out the approved commit.
 3. Enroll the reviewed bootstrap identity.
 4. Run `bash ops/bootstrap-controller.sh <approved-commit>`.
-5. Restore only the server-local private expected values.
+5. Restore only the server-local private expected values. If the private inventory is missing, bootstrap copies the public example, which does not disable privilege escalation.
 6. Run validation.
 
 If the controller environment is missing but the checkout remains, rerun bootstrap for that same commit. If a deployment fails before the new environment is selected, continue using the previous `venv` symlink and the previous revision checkout.

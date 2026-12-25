@@ -5,11 +5,27 @@
   gather_facts: false
   become: true
   vars:
+    ansible_become: true
     ollama_pins_file: "{{ playbook_dir }}/../../config/ollama.example.yml"
     ollama_private_dir: "{{ lookup('ansible.builtin.env', 'PLATFORM_PRIVATE_DIR') | default('/srv/platform/controller/private', true) }}"
     ollama_expected_file: "{{ ollama_private_dir }}/expected.yml"
     ollama_helper: "{{ playbook_dir }}/../../ops/platform_ollama.py"
   tasks:
+    - name: Confirm privilege escalation
+      ansible.builtin.command:
+        argv:
+          - id
+          - -u
+      register: ollama_become_uid
+      changed_when: false
+      check_mode: false
+
+    - name: Require root for privileged Ollama tasks
+      ansible.builtin.assert:
+        that:
+          - ollama_become_uid.stdout == "0"
+        fail_msg: Privilege escalation did not take effect. Privileged Ollama tasks must run as root.
+
     - name: Load public Ollama pins
       ansible.builtin.include_vars:
         file: "{{ ollama_pins_file }}"

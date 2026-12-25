@@ -60,6 +60,7 @@ class RepoHygieneTest(unittest.TestCase):
             "ansible/playbooks/validate-ollama.yml",
             "ansible/playbooks/acquire-ollama-model.yml",
             "ansible/playbooks/rollback-ollama.yml",
+            "ansible/playbooks/qualify-ollama-rocm.yml",
             "config/ollama.example.yml",
             "ops/platform_ollama.py",
             "ops/Invoke-PlatformDeploy.ps1",

@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -584,6 +585,138 @@ def validate_service(pins: dict[str, Any]) -> list[str]:
     return messages
 
 
+ROCM_DISCOVERY_RE = re.compile(r"library=ROCm\b")
+CPU_COMPUTE_RE = re.compile(r"library=cpu\b")
+FORCED_LLM_LIBRARY_RE = re.compile(r"OLLAMA_LLM_LIBRARY:([^\s\]]*)")
+
+
+def classify_discovery(journal: str) -> str:
+    if ROCM_DISCOVERY_RE.search(journal):
+        return "rocm"
+    if CPU_COMPUTE_RE.search(journal):
+        return "cpu"
+    return "unknown"
+
+
+def forced_llm_library(journal: str) -> str:
+    match = FORCED_LLM_LIBRARY_RE.search(journal)
+    if match is None:
+        return ""
+    return match.group(1).strip()
+
+
+def loaded_model_memory(ps_payload: dict[str, Any], tag: str) -> tuple[int, int]:
+    for model in ps_payload.get("models") or []:
+        if not isinstance(model, dict):
+            continue
+        names = {str(model.get("name") or ""), str(model.get("model") or "")}
+        if tag in names:
+            return int(model.get("size") or 0), int(model.get("size_vram") or 0)
+    raise OllamaError("Approved model is not loaded")
+
+
+def classify_inference(size: int, size_vram: int) -> str:
+    if size_vram <= 0:
+        return "cpu"
+    if size > 0 and size_vram < int(size * 0.9):
+        return "partial"
+    return "gpu"
+
+
+def service_main_pid() -> str:
+    result = run(["systemctl", "show", "-p", "MainPID", "--value", "ollama"])
+    pid = (result.stdout or "").strip()
+    if result.returncode != 0 or not pid or pid == "0":
+        raise OllamaError("Ollama service PID is unavailable")
+    return pid
+
+
+def service_environment() -> str:
+    result = run(["systemctl", "show", "ollama", "--property=Environment", "--value"])
+    if result.returncode != 0:
+        raise OllamaError("Unable to inspect the Ollama service environment")
+    return result.stdout.strip()
+
+
+def service_journal(pid: str) -> str:
+    result = run(["journalctl", "-u", "ollama", f"_PID={pid}", "--no-pager", "--output=cat"])
+    if result.returncode != 0:
+        raise OllamaError(result.stderr.strip() or "Unable to read the Ollama service journal")
+    return result.stdout
+
+
+def api_json(pins: dict[str, Any], path: str, payload: dict[str, Any] | None = None, timeout: int = 30) -> dict[str, Any]:
+    url = f"http://{pins['ollama_host']}{path}"
+    data = None if payload is None else json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(url, data=data, method="GET" if payload is None else "POST")
+    if data is not None:
+        request.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            loaded = json.loads(response.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        raise OllamaError(f"Local Ollama API request failed: {exc}") from exc
+    if not isinstance(loaded, dict):
+        raise OllamaError("Local Ollama API returned a malformed response")
+    return loaded
+
+
+def validate_discovery(pins: dict[str, Any]) -> list[str]:
+    messages = validate_service(pins)
+    version = api_json(pins, "/api/version")
+    if pins["ollama_version"] not in str(version.get("version") or ""):
+        raise OllamaError("Local Ollama API did not report the pinned version")
+    messages.append("HTTP service is healthy")
+    environment = service_environment()
+    if re.search(r"(^|\s)OLLAMA_LLM_LIBRARY=\S+", environment):
+        raise OllamaError("Ollama service forces OLLAMA_LLM_LIBRARY and can skip the bundled ROCm libraries")
+    messages.append("Service environment does not force OLLAMA_LLM_LIBRARY")
+    journal = service_journal(service_main_pid())
+    forced = forced_llm_library(journal)
+    discovery = classify_discovery(journal)
+    if forced:
+        raise OllamaError(
+            f"Ollama reported OLLAMA_LLM_LIBRARY={forced}; the pinned ROCm profile must leave library selection automatic"
+        )
+    if discovery == "cpu":
+        raise OllamaError("ROCm profile fell back to CPU-only GPU discovery")
+    if discovery != "rocm":
+        raise OllamaError("Ollama did not report ROCm GPU discovery")
+    messages.append("ROCm GPU discovery succeeded")
+    return messages
+
+
+def qualify_runtime(pins: dict[str, Any], expected: pathlib.Path) -> list[str]:
+    require_storage(expected)
+    messages = validate_discovery(pins)
+    fetch_registry_manifest(pins)
+    if not installed_model_matches(pins):
+        raise OllamaError("Installed model does not match the approved digests")
+    tag = str(pins["ollama_model"]["tag"])
+    generated = api_json(
+        pins,
+        "/api/generate",
+        {
+            "model": tag,
+            "prompt": "Reply with the single digit 4.",
+            "stream": False,
+            "options": {"num_predict": 8},
+        },
+        timeout=180,
+    )
+    if not str(generated.get("response") or "").strip():
+        raise OllamaError("Runtime qualification produced an empty response")
+    size, size_vram = loaded_model_memory(api_json(pins, "/api/ps"), tag)
+    inference = classify_inference(size, size_vram)
+    if inference == "cpu":
+        raise OllamaError("ROCm profile fell back entirely to CPU execution")
+    if inference != "gpu":
+        raise OllamaError("Runtime qualification did not keep the approved model resident on the GPU")
+    messages.append("GPU inference succeeded")
+    messages.append(f"Loaded model VRAM bytes: {size_vram}")
+    return messages
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Pinned Ollama ROCm operations")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -598,6 +731,10 @@ def main(argv: list[str] | None = None) -> int:
     rollback.add_argument("--expected", required=True)
     validate = sub.add_parser("validate-runtime")
     validate.add_argument("--expected", required=True)
+    discovery = sub.add_parser("validate-discovery")
+    discovery.add_argument("--expected", required=True)
+    qualify = sub.add_parser("qualify-runtime")
+    qualify.add_argument("--expected", required=True)
     verify_model = sub.add_parser("verify-model")
     args = parser.parse_args(argv)
     try:
@@ -630,6 +767,17 @@ def main(argv: list[str] | None = None) -> int:
             for message in validate_service(pins):
                 print(message)
             print("Ollama runtime validation passed")
+            return 0
+        if args.command == "validate-discovery":
+            require_storage(pathlib.Path(args.expected))
+            for message in validate_discovery(pins):
+                print(message)
+            print("Ollama ROCm discovery validation passed")
+            return 0
+        if args.command == "qualify-runtime":
+            for message in qualify_runtime(pins, pathlib.Path(args.expected)):
+                print(message)
+            print("Ollama ROCm runtime qualification passed")
             return 0
         fetch_registry_manifest(pins)
         if not installed_model_matches(pins):

@@ -127,5 +127,64 @@ class RecoveryTest(unittest.TestCase):
                 platform_ollama.reject_test_overrides()
 
 
+class GpuFallbackTest(unittest.TestCase):
+    def test_rocm_discovery_is_distinguished_from_cpu_fallback(self) -> None:
+        healthy = (
+            'msg="server config" env="map[OLLAMA_LLM_LIBRARY: OLLAMA_LOAD_TIMEOUT:5m0s]"\n'
+            'msg="inference compute" id=0 library=ROCm compute=gfx1151 name=ROCm0\n'
+        )
+        failed = (
+            'msg="server config" env="map[OLLAMA_LLM_LIBRARY:rocm OLLAMA_LOAD_TIMEOUT:5m0s]"\n'
+            'msg="inference compute" id=cpu library=cpu compute="" name=cpu\n'
+        )
+        self.assertEqual(platform_ollama.classify_discovery(healthy), "rocm")
+        self.assertEqual(platform_ollama.forced_llm_library(healthy), "")
+        self.assertEqual(platform_ollama.classify_discovery(failed), "cpu")
+        self.assertEqual(platform_ollama.forced_llm_library(failed), "rocm")
+
+    def test_cpu_only_inference_is_rejected(self) -> None:
+        self.assertEqual(platform_ollama.classify_inference(23309886421, 23309886421), "gpu")
+        self.assertEqual(platform_ollama.classify_inference(23309886421, 0), "cpu")
+        with self.assertRaises(platform_ollama.OllamaError):
+            platform_ollama.loaded_model_memory({"models": []}, "qwen4:35b-a3b-q4_K_M")
+
+    def test_service_unit_does_not_force_rocm_library_name(self) -> None:
+        unit = (ROOT / "ansible" / "roles" / "ollama_rocm" / "templates" / "ollama.service.j2").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("OLLAMA_LLM_LIBRARY", unit)
+        self.assertIn("OLLAMA_LIBRARY_PATH=", unit)
+
+    def test_ordinary_deploy_does_not_qualify_or_acquire_models(self) -> None:
+        deploy = (ROOT / "ops" / "Invoke-PlatformDeploy.ps1").read_text(encoding="utf-8")
+        self.assertNotIn("qualify-ollama-rocm.yml", deploy)
+        self.assertNotIn("qualify-runtime", deploy)
+        self.assertNotIn("acquire-ollama-model.yml", deploy)
+        self.assertIn("validate-ollama.yml", deploy)
+
+    def test_privileged_playbooks_override_inventory_become_false(self) -> None:
+        example = (ROOT / "ansible" / "inventory" / "localhost.example.yml").read_text(encoding="utf-8")
+        self.assertNotIn("ansible_become", example)
+        for relative in [
+            "ansible/playbooks/manage-ollama.yml",
+            "ansible/playbooks/validate-ollama.yml",
+            "ansible/playbooks/acquire-ollama-model.yml",
+            "ansible/playbooks/rollback-ollama.yml",
+            "ansible/playbooks/qualify-ollama-rocm.yml",
+        ]:
+            text = (ROOT / relative).read_text(encoding="utf-8")
+            self.assertIn("become: true", text)
+            self.assertIn("ansible_become: true", text)
+        for relative in [
+            "ansible/playbooks/validate.yml",
+            "ansible/playbooks/manage-controller.yml",
+            "ansible/playbooks/discover-storage.yml",
+            "ansible/playbooks/rollback-controller.yml",
+        ]:
+            text = (ROOT / relative).read_text(encoding="utf-8")
+            self.assertIn("become: false", text)
+            self.assertNotIn("ansible_become: true", text)
+
+
 if __name__ == "__main__":
     unittest.main()

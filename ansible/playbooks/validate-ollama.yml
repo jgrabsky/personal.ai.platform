@@ -5,11 +5,27 @@
   gather_facts: false
   become: true
   vars:
+    ansible_become: true
     ollama_pins_file: "{{ playbook_dir }}/../../config/ollama.example.yml"
     ollama_private_dir: "{{ lookup('ansible.builtin.env', 'PLATFORM_PRIVATE_DIR') | default('/srv/platform/controller/private', true) }}"
     ollama_expected_file: "{{ ollama_private_dir }}/expected.yml"
     ollama_helper: "{{ playbook_dir }}/../../ops/platform_ollama.py"
   tasks:
+    - name: Confirm privilege escalation
+      ansible.builtin.command:
+        argv:
+          - id
+          - -u
+      register: ollama_become_uid
+      changed_when: false
+      check_mode: false
+
+    - name: Require root for privileged Ollama tasks
+      ansible.builtin.assert:
+        that:
+          - ollama_become_uid.stdout == "0"
+        fail_msg: Privilege escalation did not take effect. Privileged Ollama tasks must run as root.
+
     - name: Load public Ollama pins
       ansible.builtin.include_vars:
         file: "{{ ollama_pins_file }}"
@@ -138,3 +154,19 @@
         that:
           - ollama_api_version.json.version is search(ollama_version)
         fail_msg: Local Ollama API did not report the pinned version.
+
+    - name: Validate ROCm GPU discovery without running inference
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ ollama_helper }}"
+          - validate-discovery
+          - --expected
+          - "{{ ollama_expected_file }}"
+      register: ollama_discovery_validate
+      changed_when: false
+      check_mode: false
+
+    - name: Show discovery validation
+      ansible.builtin.debug:
+        var: ollama_discovery_validate.stdout_lines
