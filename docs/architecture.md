@@ -69,6 +69,7 @@ Ordinary controller layout, used only after `/srv/platform` matches that reviewe
   revisions/<commit>/   Clean detached checkout of the approved commit
   venvs/<commit>/       Revision-specific Ansible controller environment
   venv/                 Symlink to the selected working environment
+  managed/active-revision  Applied platform revision, recorded only after successful configuration
   private/
     inventory.yml
     expected.yml

@@ -1,5 +1,5 @@
 ---
-- name: Remove the recorded active controller revision
+- name: Remove the recorded applied platform revision
   hosts: localhost
   connection: local
   gather_facts: false

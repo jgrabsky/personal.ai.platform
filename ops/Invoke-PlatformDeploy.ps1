@@ -65,14 +65,33 @@ if [[ "$checkLiteral" == "true" ]]; then
   check_flag="--check"
 fi
 ansible_dir="`$CONTROLLER_ROOT/revisions/`$REVISION/ansible"
+if [[ ! -t 0 || ! -t 1 ]]; then
+  echo "Interactive TTY is required for privileged deployment." >&2
+  exit 1
+fi
 "`$CONTROLLER_ROOT/venv/bin/ansible-playbook" -i "`$PLATFORM_PRIVATE_DIR/inventory.yml" "`$ansible_dir/playbooks/validate.yml"
-"`$CONTROLLER_ROOT/venv/bin/ansible-playbook" -i "`$PLATFORM_PRIVATE_DIR/inventory.yml" "`$ansible_dir/playbooks/manage-controller.yml" `$check_flag
-sudo -v
+echo "Selected controller revision: `$REVISION"
+if [[ -f "`$CONTROLLER_ROOT/managed/active-revision" ]]; then
+  echo "Applied platform revision: `$(tr -d '\n' < "`$CONTROLLER_ROOT/managed/active-revision")"
+else
+  echo "Applied platform revision: none"
+fi
 (
   cd "`$ansible_dir"
-  "`$CONTROLLER_ROOT/venv/bin/ansible-playbook" -i "`$PLATFORM_PRIVATE_DIR/inventory.yml" --become playbooks/manage-ollama.yml `$check_flag
-  if [[ -z "`$check_flag" ]]; then
-    "`$CONTROLLER_ROOT/venv/bin/ansible-playbook" -i "`$PLATFORM_PRIVATE_DIR/inventory.yml" --become playbooks/validate-ollama.yml
+  if [[ -n "`$check_flag" ]]; then
+    "`$CONTROLLER_ROOT/venv/bin/ansible-playbook" -i "`$PLATFORM_PRIVATE_DIR/inventory.yml" --become --ask-become-pass playbooks/manage-ollama.yml --check
+    echo "Check-mode deployment did not record an applied platform revision."
+  else
+    "`$CONTROLLER_ROOT/venv/bin/ansible-playbook" -i "`$PLATFORM_PRIVATE_DIR/inventory.yml" --become --ask-become-pass playbooks/manage-ollama.yml playbooks/validate-ollama.yml
+    "`$CONTROLLER_ROOT/venv/bin/ansible-playbook" -i "`$PLATFORM_PRIVATE_DIR/inventory.yml" "`$ansible_dir/playbooks/manage-controller.yml"
+    applied=`$(tr -d '\n' < "`$CONTROLLER_ROOT/managed/active-revision")
+    echo "Selected controller revision: `$REVISION"
+    echo "Applied platform revision: `$applied"
+    if [[ "`$applied" != "`$REVISION" ]]; then
+      echo "Applied platform revision does not match the selected controller revision." >&2
+      exit 1
+    fi
+    echo "Platform deployment succeeded."
   fi
 )
 "@

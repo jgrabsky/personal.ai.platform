@@ -96,17 +96,21 @@ New and recovery bootstraps copy `ansible/inventory/localhost.example.yml` only 
 
 Ordinary Ollama validation checks the HTTP service and ROCm GPU discovery. It does not acquire models or run inference.
 
+Privileged playbooks must prompt for the sudo password with `--ask-become-pass`. Do not rely on a previous `sudo -v` timestamp.
+
+The selected controller revision is the `venv` symlink target. The applied platform revision is `managed/active-revision` and is recorded only after Ollama management and validation succeed.
+
 ```
 cd $CONTROLLER_ROOT/revisions/$REVISION/ansible
-$CONTROLLER_ROOT/venv/bin/ansible-playbook -i $PLATFORM_PRIVATE_DIR/inventory.yml --become --check playbooks/manage-ollama.yml
-$CONTROLLER_ROOT/venv/bin/ansible-playbook -i $PLATFORM_PRIVATE_DIR/inventory.yml --become playbooks/manage-ollama.yml
-$CONTROLLER_ROOT/venv/bin/ansible-playbook -i $PLATFORM_PRIVATE_DIR/inventory.yml --become playbooks/validate-ollama.yml
+$CONTROLLER_ROOT/venv/bin/ansible-playbook -i $PLATFORM_PRIVATE_DIR/inventory.yml --become --ask-become-pass --check playbooks/manage-ollama.yml
+$CONTROLLER_ROOT/venv/bin/ansible-playbook -i $PLATFORM_PRIVATE_DIR/inventory.yml --become --ask-become-pass playbooks/manage-ollama.yml
+$CONTROLLER_ROOT/venv/bin/ansible-playbook -i $PLATFORM_PRIVATE_DIR/inventory.yml --become --ask-become-pass playbooks/validate-ollama.yml
 ```
 
 Acquire the approved model separately. Routine deployment does not download or update models.
 
 ```
-$CONTROLLER_ROOT/venv/bin/ansible-playbook -i $PLATFORM_PRIVATE_DIR/inventory.yml --become $CONTROLLER_ROOT/revisions/$REVISION/ansible/playbooks/acquire-ollama-model.yml
+$CONTROLLER_ROOT/venv/bin/ansible-playbook -i $PLATFORM_PRIVATE_DIR/inventory.yml --become --ask-become-pass $CONTROLLER_ROOT/revisions/$REVISION/ansible/playbooks/acquire-ollama-model.yml
 ```
 
 If the published model digest differs from the approved pin, stop. Do not accept a replacement model.
@@ -114,7 +118,7 @@ If the published model digest differs from the approved pin, stop. Do not accept
 After the approved model is present, qualify GPU inference explicitly. This check is not part of ordinary deployment. It fails when the pinned ROCm profile falls back entirely to CPU execution.
 
 ```
-$CONTROLLER_ROOT/venv/bin/ansible-playbook -i $PLATFORM_PRIVATE_DIR/inventory.yml --become $CONTROLLER_ROOT/revisions/$REVISION/ansible/playbooks/qualify-ollama-rocm.yml
+$CONTROLLER_ROOT/venv/bin/ansible-playbook -i $PLATFORM_PRIVATE_DIR/inventory.yml --become --ask-become-pass $CONTROLLER_ROOT/revisions/$REVISION/ansible/playbooks/qualify-ollama-rocm.yml
 ```
 
 ## Rollback
@@ -132,7 +136,7 @@ Do not delete previous revisions automatically. Do not discard uncommitted opera
 Ollama runtime rollback restores the previous versioned runtime when one exists. The first installation rollback deactivates `current` and leaves models in place.
 
 ```
-$CONTROLLER_ROOT/venv/bin/ansible-playbook -i $PLATFORM_PRIVATE_DIR/inventory.yml --become $CONTROLLER_ROOT/revisions/$REVISION/ansible/playbooks/rollback-ollama.yml
+$CONTROLLER_ROOT/venv/bin/ansible-playbook -i $PLATFORM_PRIVATE_DIR/inventory.yml --become --ask-become-pass $CONTROLLER_ROOT/revisions/$REVISION/ansible/playbooks/rollback-ollama.yml
 ```
 
 Failed downloads, checksum mismatches and interrupted extraction leave the active runtime unchanged. Remove only the incomplete staging or mismatched artifact, then rerun installation.
@@ -149,7 +153,7 @@ From an authorized Windows client, after bootstrap and the reviewed private base
 .\ops\Invoke-PlatformDeploy.ps1 -Revision <approved-40-character-git-commit> -Target <user@platform-host>
 ```
 
-The command uses OpenSSH. It does not install Ansible or WSL on the client. Use `-Check` for check-mode validation. Privileged Ollama tasks prompt for interactive sudo.
+The command uses OpenSSH with a remote TTY. It does not install Ansible or WSL on the client. Use `-Check` for check-mode validation. Privileged Ollama tasks prompt for the interactive Ansible become password.
 
 ## Recovery from a clean installation
 

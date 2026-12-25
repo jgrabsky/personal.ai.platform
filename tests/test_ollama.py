@@ -170,6 +170,30 @@ class GpuFallbackTest(unittest.TestCase):
         self.assertNotIn("acquire-ollama-model.yml", deploy)
         self.assertIn("validate-ollama.yml", deploy)
 
+    def test_deploy_uses_interactive_become_password_and_records_applied_revision_last(self) -> None:
+        deploy = (ROOT / "ops" / "Invoke-PlatformDeploy.ps1").read_text(encoding="utf-8")
+        self.assertIn("ssh -t -o StrictHostKeyChecking=yes", deploy)
+        self.assertIn("--become --ask-become-pass", deploy)
+        self.assertNotIn("sudo -v", deploy)
+        self.assertIn("Interactive TTY is required for privileged deployment.", deploy)
+        self.assertLess(deploy.index("playbooks/validate-ollama.yml"), deploy.index("playbooks/manage-controller.yml"))
+        self.assertIn("Applied platform revision:", deploy)
+        self.assertIn("Platform deployment succeeded.", deploy)
+        cfg = (ROOT / "ansible" / "ansible.cfg").read_text(encoding="utf-8")
+        self.assertIn("become_ask_pass = False", cfg)
+        operate = (ROOT / "docs" / "operate.md").read_text(encoding="utf-8")
+        self.assertIn("--ask-become-pass", operate)
+        for relative in [
+            "ansible/playbooks/manage-ollama.yml",
+            "ansible/playbooks/validate-ollama.yml",
+            "ansible/playbooks/acquire-ollama-model.yml",
+            "ansible/playbooks/rollback-ollama.yml",
+            "ansible/playbooks/qualify-ollama-rocm.yml",
+        ]:
+            text = (ROOT / relative).read_text(encoding="utf-8")
+            self.assertIn("id", text)
+            self.assertIn('ollama_become_uid.stdout == "0"', text)
+
     def test_privileged_playbooks_override_inventory_become_false(self) -> None:
         example = (ROOT / "ansible" / "inventory" / "localhost.example.yml").read_text(encoding="utf-8")
         self.assertNotIn("ansible_become", example)
