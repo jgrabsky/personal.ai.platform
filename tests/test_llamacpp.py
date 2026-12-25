@@ -202,9 +202,13 @@ class ArchitectureAndRecoveryTest(unittest.TestCase):
         )
         self.assertIn("--host {{ llamacpp_host }}", unit)
         self.assertIn("--port {{ llamacpp_port }}", unit)
+        self.assertIn("-lv 4", unit)
         self.assertIn("Conflicts=ollama.service", unit)
         self.assertIn("LD_LIBRARY_PATH=", unit)
         self.assertNotIn("HSA_OVERRIDE_GFX_VERSION", unit)
+        helper = (ROOT / "ops" / "platform_llamacpp.py").read_text(encoding="utf-8")
+        self.assertIn('["journalctl", "-u", unit, "-b", "--no-pager", "--output=cat"]', helper)
+        self.assertNotIn('"-n", "400"', helper)
         ollama = (ROOT / "ansible" / "roles" / "ollama_rocm" / "templates" / "ollama.service.j2").read_text(
             encoding="utf-8"
         )

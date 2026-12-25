@@ -831,6 +831,7 @@ def inspect_cli(pins: dict[str, Any], backend: str) -> dict[str, str]:
         "--host",
         "--port",
         "--metrics",
+        "-lv",
     ]
     missing = [flag for flag in required if flag not in output]
     if missing:
@@ -950,7 +951,7 @@ def validate_install(pins: dict[str, Any], expected: pathlib.Path) -> list[str]:
 
 
 def service_journal(unit: str) -> str:
-    result = run(["journalctl", "-u", unit, "--no-pager", "--output=cat", "-n", "400"])
+    result = run(["journalctl", "-u", unit, "-b", "--no-pager", "--output=cat"])
     if result.returncode != 0:
         raise LlamaCppError(result.stderr.strip() or f"Unable to read the {unit} journal")
     return result.stdout
