@@ -485,11 +485,21 @@ def manifest_path(pins: dict[str, Any]) -> pathlib.Path:
 def installed_model_matches(pins: dict[str, Any]) -> bool:
     model = pins["ollama_model"]
     manifest = manifest_path(pins)
+    registry_manifest = blob_path(pins, str(model["manifest_sha256"]))
     weight = blob_path(pins, str(model["weight_sha256"]))
     projector = blob_path(pins, str(model["projector_sha256"]))
-    if not manifest.is_file() or not weight.is_file() or not projector.is_file():
+    if not manifest.is_file() or not registry_manifest.is_file() or not weight.is_file() or not projector.is_file():
         return False
-    if sha256_file(manifest) != model["manifest_sha256"]:
+    if sha256_file(registry_manifest) != model["manifest_sha256"]:
+        return False
+    try:
+        local = json.loads(manifest.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return False
+    layers = {item.get("digest"): item for item in local.get("layers") or [] if isinstance(item, dict)}
+    if f"sha256:{model['weight_sha256']}" not in layers:
+        return False
+    if f"sha256:{model['projector_sha256']}" not in layers:
         return False
     if weight.stat().st_size != int(model["weight_size"]):
         return False
