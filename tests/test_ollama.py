@@ -148,6 +148,14 @@ class GpuFallbackTest(unittest.TestCase):
         with self.assertRaises(platform_ollama.OllamaError):
             platform_ollama.loaded_model_memory({"models": []}, "qwen4:35b-a3b-q4_K_M")
 
+    def test_qualification_accepts_thinking_only_generation(self) -> None:
+        self.assertTrue(
+            platform_ollama.qualification_generated(
+                {"done": True, "response": "", "thinking": "The user wants me to reply with the", "eval_count": 8}
+            )
+        )
+        self.assertFalse(platform_ollama.qualification_generated({"done": True, "response": "", "eval_count": 0}))
+
     def test_service_unit_does_not_force_rocm_library_name(self) -> None:
         unit = (ROOT / "ansible" / "roles" / "ollama_rocm" / "templates" / "ollama.service.j2").read_text(
             encoding="utf-8"

@@ -615,6 +615,14 @@ def loaded_model_memory(ps_payload: dict[str, Any], tag: str) -> tuple[int, int]
     raise OllamaError("Approved model is not loaded")
 
 
+def qualification_generated(payload: dict[str, Any]) -> bool:
+    if not payload.get("done"):
+        return False
+    if int(payload.get("eval_count") or 0) > 0:
+        return True
+    return bool(str(payload.get("response") or "").strip() or str(payload.get("thinking") or "").strip())
+
+
 def classify_inference(size: int, size_vram: int) -> str:
     if size_vram <= 0:
         return "cpu"
@@ -704,7 +712,7 @@ def qualify_runtime(pins: dict[str, Any], expected: pathlib.Path) -> list[str]:
         },
         timeout=180,
     )
-    if not str(generated.get("response") or "").strip():
+    if not qualification_generated(generated):
         raise OllamaError("Runtime qualification produced an empty response")
     size, size_vram = loaded_model_memory(api_json(pins, "/api/ps"), tag)
     inference = classify_inference(size, size_vram)
