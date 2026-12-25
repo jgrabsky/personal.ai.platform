@@ -131,6 +131,7 @@
 
 - name: Apply pending service changes before validation
   ansible.builtin.meta: flush_handlers
+  when: not ansible_check_mode
 
 - name: Verify service account GPU device access
   ansible.builtin.command:
