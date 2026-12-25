@@ -335,7 +335,7 @@ def activate_version(pins: dict[str, Any]) -> None:
         temp_link.unlink()
     temp_link.symlink_to(target.name, target_is_directory=True)
     os.replace(temp_link, link)
-    if hasattr(os, "lchown"):
+    if hasattr(os, "geteuid") and os.geteuid() == 0 and hasattr(os, "lchown"):
         os.lchown(link, 0, 0)
     if not current_points_to_pin(pins):
         if previous is not None:
@@ -403,7 +403,7 @@ def restore_runtime(pins: dict[str, Any]) -> str:
             temp_link.unlink()
         temp_link.symlink_to(previous, target_is_directory=True)
         os.replace(temp_link, link)
-        if hasattr(os, "lchown"):
+        if hasattr(os, "geteuid") and os.geteuid() == 0 and hasattr(os, "lchown"):
             os.lchown(link, 0, 0)
         return f"CHANGED runtime restored to {previous}"
     if link.is_symlink() or link.exists():
