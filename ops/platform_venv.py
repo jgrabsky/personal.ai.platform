@@ -68,13 +68,23 @@ def verify_environment(venv_dir: pathlib.Path, checkout: pathlib.Path) -> None:
         raise VenvError(playbook_version.stderr.strip() or "ansible-playbook is not available")
     env = os.environ.copy()
     env["ANSIBLE_CONFIG"] = str(checkout / "ansible" / "ansible.cfg")
-    for name in ("discover-storage.yml", "validate.yml", "manage-controller.yml", "rollback-controller.yml"):
+    for name in (
+        "discover-storage.yml",
+        "validate.yml",
+        "manage-controller.yml",
+        "rollback-controller.yml",
+        "manage-ollama.yml",
+        "validate-ollama.yml",
+        "acquire-ollama-model.yml",
+        "rollback-ollama.yml",
+    ):
         syntax = subprocess.run(
             [str(playbook), "--syntax-check", str(checkout / "ansible" / "playbooks" / name)],
             check=False,
             capture_output=True,
             text=True,
             env=env,
+            cwd=checkout / "ansible",
         )
         if syntax.returncode != 0:
             raise VenvError(syntax.stderr.strip() or f"Playbook syntax check failed for {name}")

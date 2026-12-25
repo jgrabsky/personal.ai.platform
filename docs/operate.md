@@ -90,6 +90,23 @@ Validation is read-only, requires a complete reviewed baseline, and remains read
 
 After validation passes, apply managed configuration from the same approved revision checkout. Check mode, a second unchanged run, and independent validation are required before treating a change as accepted.
 
+Ollama ROCm installation is part of ordinary deployment. Privileged tasks use interactive sudo. The service listens only on `127.0.0.1:11434`.
+
+```
+cd $CONTROLLER_ROOT/revisions/$REVISION/ansible
+$CONTROLLER_ROOT/venv/bin/ansible-playbook -i $PLATFORM_PRIVATE_DIR/inventory.yml --become --check playbooks/manage-ollama.yml
+$CONTROLLER_ROOT/venv/bin/ansible-playbook -i $PLATFORM_PRIVATE_DIR/inventory.yml --become playbooks/manage-ollama.yml
+$CONTROLLER_ROOT/venv/bin/ansible-playbook -i $PLATFORM_PRIVATE_DIR/inventory.yml --become playbooks/validate-ollama.yml
+```
+
+Acquire the approved model separately. Routine deployment does not download or update models.
+
+```
+$CONTROLLER_ROOT/venv/bin/ansible-playbook -i $PLATFORM_PRIVATE_DIR/inventory.yml --become $CONTROLLER_ROOT/revisions/$REVISION/ansible/playbooks/acquire-ollama-model.yml
+```
+
+If the published model digest differs from the approved pin, stop. Do not accept a replacement model.
+
 ## Rollback
 
 If a replacement controller environment fails, the previous environment remains selected. To return to an earlier successful revision:
@@ -101,6 +118,14 @@ export ANSIBLE_CONFIG=$CONTROLLER_ROOT/revisions/$REVISION/ansible/ansible.cfg
 ```
 
 Do not delete previous revisions automatically. Do not discard uncommitted operator changes in a deployment checkout.
+
+Ollama runtime rollback restores the previous versioned runtime when one exists. The first installation rollback deactivates `current` and leaves models in place.
+
+```
+$CONTROLLER_ROOT/venv/bin/ansible-playbook -i $PLATFORM_PRIVATE_DIR/inventory.yml --become $CONTROLLER_ROOT/revisions/$REVISION/ansible/playbooks/rollback-ollama.yml
+```
+
+Failed downloads, checksum mismatches and interrupted extraction leave the active runtime unchanged. Remove only the incomplete staging or mismatched artifact, then rerun installation.
 
 ## Recovery
 
@@ -114,7 +139,7 @@ From an authorized Windows client, after bootstrap and the reviewed private base
 .\ops\Invoke-PlatformDeploy.ps1 -Revision <approved-40-character-git-commit> -Target <user@platform-host>
 ```
 
-The command uses OpenSSH. It does not install Ansible or WSL on the client.
+The command uses OpenSSH. It does not install Ansible or WSL on the client. Use `-Check` for check-mode validation. Privileged Ollama tasks prompt for interactive sudo.
 
 ## Recovery from a clean installation
 

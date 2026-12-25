@@ -1,0 +1,8 @@
+---
+- name: Install and activate the pinned Ollama ROCm runtime
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: true
+  roles:
+    - role: ollama_rocm

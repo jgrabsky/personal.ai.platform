@@ -1,0 +1,30 @@
+# Public Ollama ROCm pins. Host identities stay in server-local private files.
+---
+ollama_version: "0.40.26"
+ollama_release: "v0.40.26"
+ollama_user: ollama
+ollama_group: ollama
+ollama_gpu_groups:
+  - render
+ollama_runtime_root: /srv/ai/runtimes/ollama
+ollama_models_dir: /srv/ai/models/ollama
+ollama_cache_dir: /srv/ai/cache/ollama
+ollama_host: "127.0.0.1:11434"
+ollama_artifacts:
+  - name: ollama-linux-amd64.tar.zst
+    url: https://github.com/ollama/ollama/releases/download/v0.40.26/ollama-linux-amd64.tar.zst
+    sha256: af4d3fd9162092b20626fcf1c28903d45fffe4b32a58a10343121467122a802d
+  - name: ollama-linux-amd64-rocm.tar.zst
+    url: https://github.com/ollama/ollama/releases/download/v0.40.26/ollama-linux-amd64-rocm.tar.zst
+    sha256: 989e254f25f70c16662db7b0119b919900c4b1a693c8bc83de38e0fcf935ea30
+ollama_model:
+  tag: "qwen4:35b-a3b-q4_K_M"
+  registry: https://registry.ollama.ai
+  repository: library/qwen4
+  reference: "35b-a3b-q4_K_M"
+  manifest_sha256: 2590105c1e3ff8b0af8a47323af2ad954b1d4d547ff93b56ec765f9967d397cd
+  weight_sha256: daea797ee6a0390bb39e5326cc8655400d2adaff038a9ef663991723546af1f5
+  weight_size: 36078191648
+  projector_sha256: fa3362663e3f003bf4b5af85b263beab3f9ca2deb1375b4237445cba3e159b2e
+  projector_size: 902822112
+  quantization: q4_K_M

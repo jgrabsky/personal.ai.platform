@@ -21,7 +21,7 @@ UUID_RE = re.compile(
 )
 PRIVATE_NET_RE = re.compile(r"\b192\.168\.\d{1,3}\.\d{1,3}\b")
 SKIP_DIRS = {".git", ".venv", "__pycache__"}
-TEXT_SUFFIXES = {".md", ".yml", ".yaml", ".json", ".txt", ".cfg", ".sh", ".py", ".ps1"}
+TEXT_SUFFIXES = {".md", ".yml", ".yaml", ".json", ".txt", ".cfg", ".sh", ".py", ".ps1", ".j2", ".service"}
 
 
 class RepoHygieneTest(unittest.TestCase):
@@ -56,6 +56,12 @@ class RepoHygieneTest(unittest.TestCase):
             "ansible/playbooks/discover-storage.yml",
             "ansible/playbooks/manage-controller.yml",
             "ansible/playbooks/rollback-controller.yml",
+            "ansible/playbooks/manage-ollama.yml",
+            "ansible/playbooks/validate-ollama.yml",
+            "ansible/playbooks/acquire-ollama-model.yml",
+            "ansible/playbooks/rollback-ollama.yml",
+            "config/ollama.example.yml",
+            "ops/platform_ollama.py",
             "ops/Invoke-PlatformDeploy.ps1",
             "ops/bootstrap-controller.sh",
             "ops/platform_storage.py",

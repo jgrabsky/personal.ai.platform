@@ -25,7 +25,7 @@ Infrastructure-as-code in this repository is limited to Personal AI Platform inf
 
 Applications that consume the platform keep independent repositories and infrastructure definitions.
 
-Disk partitioning, GPU runtimes, inference servers, containers and model downloads are later workstreams. Routine playbooks never partition or format disks.
+This increment manages the pinned Ollama ROCm runtime on native `/srv/ai` storage. Additional inference frameworks remain independent later work. Routine playbooks never partition or format disks. Model acquisition is a separate operator action and is not part of ordinary deployment.
 
 The reusable implementation checks mount presence, filesystem type, independence from root, reviewed identity, and both device and usable capacity. Host-specific identities and capacities stay outside Git.
 
@@ -50,6 +50,17 @@ Minimal bootstrap identity lives on the root filesystem:
 ```
 
 That directory is owned by root. The identity file is root-owned and readable by the deployment operator.
+
+Ollama runtime files live on the native AI filesystem:
+
+```
+/srv/ai/runtimes/ollama/<version>/
+/srv/ai/runtimes/ollama/current
+/srv/ai/models/ollama/
+/srv/ai/cache/ollama/
+```
+
+The `/srv/ai` mount root remains root-owned. Runtime binaries stay root-owned. The dedicated `ollama` service account owns the model and cache directories. `/mnt/models` is unused by this increment.
 
 Ordinary controller layout, used only after `/srv/platform` matches that reviewed identity:
 

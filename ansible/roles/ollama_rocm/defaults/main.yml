@@ -1,0 +1,6 @@
+---
+ollama_pins_file: "{{ playbook_dir }}/../../config/ollama.example.yml"
+ollama_private_dir: "{{ lookup('ansible.builtin.env', 'PLATFORM_PRIVATE_DIR') | default('/srv/platform/controller/private', true) }}"
+ollama_expected_file: "{{ ollama_private_dir }}/expected.yml"
+ollama_helper: "{{ playbook_dir }}/../../ops/platform_ollama.py"
+ollama_unit_path: /etc/systemd/system/ollama.service

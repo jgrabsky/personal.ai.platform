@@ -1,0 +1,140 @@
+---
+- name: Read-only Ollama ROCm validation
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: true
+  vars:
+    ollama_pins_file: "{{ playbook_dir }}/../../config/ollama.example.yml"
+    ollama_private_dir: "{{ lookup('ansible.builtin.env', 'PLATFORM_PRIVATE_DIR') | default('/srv/platform/controller/private', true) }}"
+    ollama_expected_file: "{{ ollama_private_dir }}/expected.yml"
+    ollama_helper: "{{ playbook_dir }}/../../ops/platform_ollama.py"
+  tasks:
+    - name: Load public Ollama pins
+      ansible.builtin.include_vars:
+        file: "{{ ollama_pins_file }}"
+
+    - name: Validate enrolled storage
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ playbook_dir }}/../../ops/platform_storage.py"
+          - validate
+          - --expected
+          - "{{ ollama_expected_file }}"
+      changed_when: false
+      check_mode: false
+
+    - name: Confirm the service account exists
+      ansible.builtin.command:
+        argv:
+          - getent
+          - passwd
+          - "{{ ollama_user }}"
+      register: ollama_passwd
+      changed_when: false
+      check_mode: false
+
+    - name: Confirm the service account is non-login
+      ansible.builtin.assert:
+        that:
+          - "'/usr/sbin/nologin' in ollama_passwd.stdout or '/bin/false' in ollama_passwd.stdout"
+        fail_msg: Ollama service account must be non-login.
+
+    - name: Confirm supplementary GPU groups
+      ansible.builtin.command:
+        argv:
+          - id
+          - -nG
+          - "{{ ollama_user }}"
+      register: ollama_groups
+      changed_when: false
+      check_mode: false
+
+    - name: Require render membership and reject operator GPU membership changes
+      ansible.builtin.assert:
+        that:
+          - "'render' in ollama_groups.stdout.split()"
+        fail_msg: Ollama service account is missing render group membership.
+
+    - name: Confirm GPU device access as the service account
+      ansible.builtin.command:
+        argv:
+          - runuser
+          - -u
+          - "{{ ollama_user }}"
+          - --
+          - test
+          - -r
+          - "{{ item }}"
+      loop:
+        - /dev/kfd
+        - /dev/dri/renderD128
+      changed_when: false
+      check_mode: false
+
+    - name: Confirm the service is enabled and active
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - is-enabled
+          - ollama
+      changed_when: false
+      check_mode: false
+
+    - name: Confirm the service is active
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - is-active
+          - ollama
+      changed_when: false
+      check_mode: false
+
+    - name: Confirm the effective service identity
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - show
+          - ollama
+          - --property=User,Group,FragmentPath,RequiresMountsFor,ActiveState
+      register: ollama_unit
+      changed_when: false
+      check_mode: false
+
+    - name: Require the dedicated identity and storage dependency
+      ansible.builtin.assert:
+        that:
+          - "'User=ollama' in ollama_unit.stdout"
+          - "'Group=ollama' in ollama_unit.stdout"
+          - "'/srv/ai' in ollama_unit.stdout"
+        fail_msg: Ollama service identity or storage dependency is incorrect.
+
+    - name: Validate runtime, listener and storage
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ ollama_helper }}"
+          - validate-runtime
+          - --expected
+          - "{{ ollama_expected_file }}"
+      register: ollama_runtime_validate
+      changed_when: false
+      check_mode: false
+
+    - name: Show runtime validation
+      ansible.builtin.debug:
+        var: ollama_runtime_validate.stdout_lines
+
+    - name: Query the local API version
+      ansible.builtin.uri:
+        url: "http://{{ ollama_host }}/api/version"
+        return_content: true
+      register: ollama_api_version
+      check_mode: false
+
+    - name: Require the pinned API version
+      ansible.builtin.assert:
+        that:
+          - ollama_api_version.json.version is search(ollama_version)
+        fail_msg: Local Ollama API did not report the pinned version.

@@ -1,0 +1,31 @@
+---
+- name: Roll back the Ollama runtime without deleting models
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: true
+  vars:
+    ollama_private_dir: "{{ lookup('ansible.builtin.env', 'PLATFORM_PRIVATE_DIR') | default('/srv/platform/controller/private', true) }}"
+    ollama_expected_file: "{{ ollama_private_dir }}/expected.yml"
+    ollama_helper: "{{ playbook_dir }}/../../ops/platform_ollama.py"
+  tasks:
+    - name: Stop the inference service before runtime rollback
+      ansible.builtin.systemd:
+        name: ollama
+        state: stopped
+      failed_when: false
+
+    - name: Restore the previous runtime or deactivate the initial install
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ ollama_helper }}"
+          - rollback
+          - --expected
+          - "{{ ollama_expected_file }}"
+      register: ollama_rollback
+      changed_when: "'CHANGED' in ollama_rollback.stdout"
+
+    - name: Show rollback result
+      ansible.builtin.debug:
+        var: ollama_rollback.stdout

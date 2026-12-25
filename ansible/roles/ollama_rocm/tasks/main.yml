@@ -1,0 +1,162 @@
+---
+- name: Load public Ollama pins
+  ansible.builtin.include_vars:
+    file: "{{ ollama_pins_file }}"
+
+- name: Require the reviewed private baseline
+  ansible.builtin.stat:
+    path: "{{ ollama_expected_file }}"
+  register: ollama_expected_stat
+
+- name: Fail when the private baseline is missing
+  ansible.builtin.assert:
+    that:
+      - ollama_expected_stat.stat.exists
+    fail_msg: Reviewed private baseline is missing. Discover and review identities before installing Ollama.
+
+- name: Validate enrolled storage before writing beneath /srv/ai
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ playbook_dir }}/../../ops/platform_storage.py"
+      - validate
+      - --expected
+      - "{{ ollama_expected_file }}"
+  register: ollama_storage_validate
+  changed_when: false
+  check_mode: false
+
+- name: Require extraction tools from Ubuntu
+  ansible.builtin.command:
+    argv:
+      - dpkg
+      - -s
+      - "{{ item }}"
+  loop:
+    - zstd
+    - curl
+    - tar
+    - ca-certificates
+  changed_when: false
+  check_mode: false
+
+- name: Create the Ollama system group
+  ansible.builtin.group:
+    name: "{{ ollama_group }}"
+    system: true
+    state: present
+
+- name: Create runtime parent directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - /srv/ai/runtimes
+    - "{{ ollama_runtime_root }}"
+    - /srv/ai/models
+    - /srv/ai/cache
+
+- name: Create the Ollama system account
+  ansible.builtin.user:
+    name: "{{ ollama_user }}"
+    group: "{{ ollama_group }}"
+    groups: "{{ ollama_gpu_groups }}"
+    append: true
+    system: true
+    shell: /usr/sbin/nologin
+    home: "{{ ollama_cache_dir }}"
+    create_home: false
+    password_lock: true
+    state: present
+
+- name: Create model and cache directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ ollama_user }}"
+    group: "{{ ollama_group }}"
+    mode: "0750"
+  loop:
+    - "{{ ollama_models_dir }}"
+    - "{{ ollama_cache_dir }}"
+    - "{{ ollama_cache_dir }}/tmp"
+
+- name: Install the pinned Ollama runtime
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ ollama_helper }}"
+      - install
+      - --expected
+      - "{{ ollama_expected_file }}"
+  register: ollama_install
+  changed_when: "'CHANGED' in ollama_install.stdout"
+  check_mode: false
+  notify: Reload systemd and restart ollama
+  when: not ansible_check_mode
+
+- name: Report intended runtime installation in check mode
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ ollama_helper }}"
+      - install
+      - --expected
+      - "{{ ollama_expected_file }}"
+      - --check
+  register: ollama_install_check
+  changed_when: "'CHANGED' in ollama_install_check.stdout"
+  check_mode: false
+  when: ansible_check_mode
+
+- name: Install the Ollama systemd unit
+  ansible.builtin.template:
+    src: ollama.service.j2
+    dest: "{{ ollama_unit_path }}"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload systemd and restart ollama
+
+- name: Enable and start the Ollama service
+  ansible.builtin.systemd:
+    name: ollama
+    enabled: true
+    state: started
+    daemon_reload: true
+  when: not ansible_check_mode
+
+- name: Apply pending service changes before validation
+  ansible.builtin.meta: flush_handlers
+
+- name: Verify service account GPU device access
+  ansible.builtin.command:
+    argv:
+      - runuser
+      - -u
+      - "{{ ollama_user }}"
+      - --
+      - test
+      - -r
+      - "{{ item }}"
+  loop:
+    - /dev/kfd
+    - /dev/dri/renderD128
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Validate the active runtime and loopback listener
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ ollama_helper }}"
+      - validate-runtime
+      - --expected
+      - "{{ ollama_expected_file }}"
+  register: ollama_runtime_validate
+  changed_when: false
+  check_mode: false
+  when: not ansible_check_mode

@@ -1,0 +1,52 @@
+---
+- name: Acquire the approved Ollama model
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: true
+  vars:
+    ollama_pins_file: "{{ playbook_dir }}/../../config/ollama.example.yml"
+    ollama_private_dir: "{{ lookup('ansible.builtin.env', 'PLATFORM_PRIVATE_DIR') | default('/srv/platform/controller/private', true) }}"
+    ollama_expected_file: "{{ ollama_private_dir }}/expected.yml"
+    ollama_helper: "{{ playbook_dir }}/../../ops/platform_ollama.py"
+  tasks:
+    - name: Load public Ollama pins
+      ansible.builtin.include_vars:
+        file: "{{ ollama_pins_file }}"
+
+    - name: Acquire or confirm the approved model
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ ollama_helper }}"
+          - acquire-model
+          - --expected
+          - "{{ ollama_expected_file }}"
+      register: ollama_acquire
+      changed_when: "'CHANGED' in ollama_acquire.stdout"
+      check_mode: false
+      when: not ansible_check_mode
+
+    - name: Report intended model acquisition in check mode
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ ollama_helper }}"
+          - acquire-model
+          - --expected
+          - "{{ ollama_expected_file }}"
+          - --check
+      register: ollama_acquire_check
+      changed_when: "'CHANGED' in ollama_acquire_check.stdout"
+      check_mode: false
+      when: ansible_check_mode
+
+    - name: Verify the installed model identity
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ ollama_helper }}"
+          - verify-model
+      changed_when: false
+      check_mode: false
+      when: not ansible_check_mode

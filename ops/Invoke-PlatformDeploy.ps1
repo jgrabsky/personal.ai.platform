@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$Revision,
     [Parameter(Mandatory = $true)]
-    [string]$Target
+    [string]$Target,
+    [switch]$Check
 )
 
 $ErrorActionPreference = 'Stop'
@@ -37,6 +38,7 @@ if ($LASTEXITCODE -ne 0) {
     throw "Bundle transfer failed with exit code $LASTEXITCODE"
 }
 
+$checkLiteral = if ($Check) { 'true' } else { 'false' }
 $remote = @"
 set -euo pipefail
 revision=$Revision
@@ -58,8 +60,21 @@ if [[ ! -f "`$PLATFORM_PRIVATE_DIR/expected.yml" ]]; then
   echo "Reviewed private baseline is missing. Discover and review identities before validation." >&2
   exit 1
 fi
-"`$CONTROLLER_ROOT/venv/bin/ansible-playbook" -i "`$PLATFORM_PRIVATE_DIR/inventory.yml" "`$CONTROLLER_ROOT/revisions/`$REVISION/ansible/playbooks/validate.yml"
-"`$CONTROLLER_ROOT/venv/bin/ansible-playbook" -i "`$PLATFORM_PRIVATE_DIR/inventory.yml" "`$CONTROLLER_ROOT/revisions/`$REVISION/ansible/playbooks/manage-controller.yml"
+check_flag=""
+if [[ "$checkLiteral" == "true" ]]; then
+  check_flag="--check"
+fi
+ansible_dir="`$CONTROLLER_ROOT/revisions/`$REVISION/ansible"
+"`$CONTROLLER_ROOT/venv/bin/ansible-playbook" -i "`$PLATFORM_PRIVATE_DIR/inventory.yml" "`$ansible_dir/playbooks/validate.yml"
+"`$CONTROLLER_ROOT/venv/bin/ansible-playbook" -i "`$PLATFORM_PRIVATE_DIR/inventory.yml" "`$ansible_dir/playbooks/manage-controller.yml" `$check_flag
+sudo -v
+(
+  cd "`$ansible_dir"
+  "`$CONTROLLER_ROOT/venv/bin/ansible-playbook" -i "`$PLATFORM_PRIVATE_DIR/inventory.yml" --become playbooks/manage-ollama.yml `$check_flag
+  if [[ -z "`$check_flag" ]]; then
+    "`$CONTROLLER_ROOT/venv/bin/ansible-playbook" -i "`$PLATFORM_PRIVATE_DIR/inventory.yml" --become playbooks/validate-ollama.yml
+  fi
+)
 "@
 
 $remoteLf = $remote.Replace("`r`n", "`n").Replace("`r", "`n")
@@ -68,7 +83,11 @@ if (-not $remoteLf.EndsWith("`n")) {
 }
 $remotePath = Join-Path $env:TEMP "platform-deploy-$Revision.sh"
 [System.IO.File]::WriteAllText($remotePath, $remoteLf, (New-Object System.Text.UTF8Encoding $false))
-cmd.exe /c "ssh -o StrictHostKeyChecking=yes $Target bash -s < `"$remotePath`""
+scp -o StrictHostKeyChecking=yes $remotePath "${Target}:/tmp/platform-deploy-$Revision.sh"
+if ($LASTEXITCODE -ne 0) {
+    throw "Deployment script transfer failed with exit code $LASTEXITCODE"
+}
+ssh -t -o StrictHostKeyChecking=yes $Target "bash /tmp/platform-deploy-$Revision.sh"
 if ($LASTEXITCODE -ne 0) {
     throw "Deployment command failed with exit code $LASTEXITCODE"
 }
