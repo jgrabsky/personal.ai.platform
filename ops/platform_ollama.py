@@ -1426,6 +1426,7 @@ def main(argv: list[str] | None = None) -> int:
     qualify = sub.add_parser("qualify-runtime")
     qualify.add_argument("--expected", required=True)
     qualify.add_argument("--profile", choices=ALLOWED_PROFILES)
+    sub.add_parser("unload-model")
     observe = sub.add_parser("observe-backend")
     observe.add_argument("--expected", required=True)
     observe.add_argument("--profile", required=True, choices=ALLOWED_PROFILES)
@@ -1479,6 +1480,10 @@ def main(argv: list[str] | None = None) -> int:
             for message in qualify_runtime(pins, pathlib.Path(args.expected), profile):
                 print(message)
             print(f"Ollama {profile} runtime qualification passed")
+            return 0
+        if args.command == "unload-model":
+            unload_model(pins, str(pins["ollama_model"]["tag"]))
+            print("Approved Ollama model unloaded")
             return 0
         if args.command == "observe-backend":
             for message in observe_backend(pins, pathlib.Path(args.expected), args.profile):

@@ -66,6 +66,14 @@
           ansible.builtin.debug:
             var: ollama_rocm_qualify_before.stdout_lines
 
+        - name: Unload the approved Ollama model before switching
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ ollama_helper }}"
+              - unload-model
+          changed_when: false
+
         - name: Activate the standalone HIP profile
           ansible.builtin.include_tasks: switch-standalone.yml
           vars:
