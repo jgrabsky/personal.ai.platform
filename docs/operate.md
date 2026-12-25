@@ -98,13 +98,16 @@ Ordinary Ollama validation checks the HTTP service, the ROCm profile, ROCm GPU d
 
 Privileged playbooks must prompt for the sudo password with `--ask-become-pass`. Do not rely on a previous `sudo -v` timestamp.
 
-The selected controller revision is the `venv` symlink target. The applied platform revision is `managed/active-revision` and is recorded only after Ollama management and validation succeed.
+The selected controller revision is the `venv` symlink target. The applied platform revision is `managed/active-revision` and is recorded only after Ollama and llama.cpp management and validation succeed.
 
 ```
 cd $CONTROLLER_ROOT/revisions/$REVISION/ansible
 $CONTROLLER_ROOT/venv/bin/ansible-playbook -i $PLATFORM_PRIVATE_DIR/inventory.yml --become --ask-become-pass --check playbooks/manage-ollama.yml
+$CONTROLLER_ROOT/venv/bin/ansible-playbook -i $PLATFORM_PRIVATE_DIR/inventory.yml --become --ask-become-pass --check playbooks/manage-llamacpp.yml
 $CONTROLLER_ROOT/venv/bin/ansible-playbook -i $PLATFORM_PRIVATE_DIR/inventory.yml --become --ask-become-pass playbooks/manage-ollama.yml
+$CONTROLLER_ROOT/venv/bin/ansible-playbook -i $PLATFORM_PRIVATE_DIR/inventory.yml --become --ask-become-pass playbooks/manage-llamacpp.yml
 $CONTROLLER_ROOT/venv/bin/ansible-playbook -i $PLATFORM_PRIVATE_DIR/inventory.yml --become --ask-become-pass playbooks/validate-ollama.yml
+$CONTROLLER_ROOT/venv/bin/ansible-playbook -i $PLATFORM_PRIVATE_DIR/inventory.yml --become --ask-become-pass playbooks/validate-llamacpp.yml
 ```
 
 Acquire the approved model separately. Routine deployment does not download or update models.
@@ -132,6 +135,14 @@ From an authorized Windows client:
 `EnableVulkan` qualifies ROCm, collects matched observations, switches to Vulkan, qualifies Vulkan, restores ROCm even after failure, and qualifies ROCm again. Individual actions are `ValidateVulkanEnv`, `SwitchVulkan`, `SwitchRocm`, `QualifyVulkan`, `QualifyRocm`, `ObserveVulkan`, `ObserveRocm` and `RestoreRocm`. Ordinary deployment returns the service to ROCm if a previous operator action left Vulkan active.
 
 Vulkan memory reporting can be approximate for the unprivileged service identity. Qualification then uses independent GPU telemetry. Do not grant `CAP_PERFMON` or run Ollama as root without separate approval.
+
+Standalone llama.cpp uses the same approved Qwen4 GGUF through a read-only exposure. Ordinary deployment installs the pinned HIP and Vulkan archives and a framework-private ROCm 10.0 userspace, then leaves llama.cpp stopped. From an authorized Windows client:
+
+```
+.\ops\Invoke-PlatformLlamaCpp.ps1 -Revision <approved-40-character-git-commit> -Target <user@platform-host> -Action EnableLlamaCpp
+```
+
+`EnableLlamaCpp` qualifies Ollama ROCm, switches to llama.cpp HIP, qualifies and observes HIP, switches to llama.cpp Vulkan, qualifies and observes Vulkan, then restores Ollama ROCm even after failure. Individual actions are `SwitchHip`, `SwitchVulkan`, `SwitchRocm`, `QualifyHip`, `QualifyVulkan`, `ObserveHip`, `ObserveVulkan`, `RestoreRocm` and `Rollback`. Ordinary deployment returns the host to Ollama ROCm if a previous operator action left a standalone profile active.
 
 To roll back Vulkan configuration, restore the ROCm profile and redeploy the accepted previous revision if needed. Leave the Vulkan packages installed unless a later authorized change removes them. Do not remove pre-existing packages, models or the accepted ROCm runtime.
 
@@ -167,7 +178,7 @@ From an authorized Windows client, after bootstrap and the reviewed private base
 .\ops\Invoke-PlatformDeploy.ps1 -Revision <approved-40-character-git-commit> -Target <user@platform-host>
 ```
 
-The command uses OpenSSH with a remote TTY. It does not install Ansible or WSL on the client. Use `-Check` for check-mode validation. Privileged Ollama tasks prompt for the interactive Ansible become password.
+The command uses OpenSSH with a remote TTY. It does not install Ansible or WSL on the client. Use `-Check` for check-mode validation. Privileged Ollama and llama.cpp tasks prompt for the interactive Ansible become password.
 
 ## Recovery from a clean installation
 

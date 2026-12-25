@@ -22,5 +22,13 @@
         that:
           - ollama_become_uid.stdout == "0"
         fail_msg: Privilege escalation did not take effect. Privileged Ollama tasks must run as root.
+
+    - name: Stop the standalone llama.cpp runtime before restoring Ollama
+      ansible.builtin.systemd:
+        name: llamacpp
+        enabled: false
+        state: stopped
+      failed_when: false
+      when: not ansible_check_mode
   roles:
     - role: ollama_rocm

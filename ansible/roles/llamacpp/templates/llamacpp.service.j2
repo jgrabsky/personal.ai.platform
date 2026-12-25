@@ -1,0 +1,43 @@
+[Unit]
+Description=Standalone llama.cpp inference service
+After=local-fs.target
+RequiresMountsFor=/srv/ai
+ConditionPathIsMountPoint=/srv/ai
+Conflicts=ollama.service
+
+[Service]
+Type=simple
+User={{ llamacpp_user }}
+Group={{ llamacpp_group }}
+SupplementaryGroups={{ llamacpp_gpu_groups | join(' ') }}
+WorkingDirectory={{ llamacpp_cache_dir }}
+ExecStartPre=/usr/bin/findmnt --mountpoint /srv/ai
+ExecStart={{ llamacpp_runtime_root }}/{{ llamacpp_version }}/{{ llamacpp_backend }}/llama-server --model {{ llamacpp_model_link }} --host {{ llamacpp_host }} --port {{ llamacpp_port }} --ctx-size {{ llamacpp_context_size }} --n-gpu-layers {{ llamacpp_gpu_layers }} --parallel {{ llamacpp_parallel }} --device {{ llamacpp_device }} --jinja --metrics --no-webui
+Restart=on-failure
+RestartSec=3
+TimeoutStartSec=180
+Environment=HOME={{ llamacpp_cache_dir }}
+Environment=TMPDIR={{ llamacpp_cache_dir }}/tmp
+{% if llamacpp_backend == 'hip' %}
+Environment=LD_LIBRARY_PATH={{ llamacpp_runtime_root }}/{{ llamacpp_version }}/hip:{{ llamacpp_rocm_core_lib }}:{{ llamacpp_rocm_libraries_lib }}
+{% else %}
+Environment=LD_LIBRARY_PATH={{ llamacpp_runtime_root }}/{{ llamacpp_version }}/vulkan
+{% endif %}
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadOnlyPaths={{ llamacpp_runtime_root }} {{ llamacpp_model_dir }}
+ReadWritePaths={{ llamacpp_cache_dir }}
+DeviceAllow=/dev/kfd rw
+DeviceAllow=char-drm rw
+
+[Install]
+WantedBy=multi-user.target

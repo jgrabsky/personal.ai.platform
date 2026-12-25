@@ -222,13 +222,19 @@ class DeployAndBootstrapTest(unittest.TestCase):
         return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=directory, text=True).strip()
 
     def bash(self) -> str:
-        git_bash = pathlib.Path(r"D:\Program Files\Git\bin\bash.exe")
-        if git_bash.exists():
-            return str(git_bash)
+        candidates = [
+            pathlib.Path(r"C:\Program Files\Git\bin\bash.exe"),
+            pathlib.Path("/usr/bin/bash"),
+            pathlib.Path("/bin/bash"),
+        ]
+        for candidate in candidates:
+            if candidate.is_file():
+                return str(candidate)
         found = shutil.which("bash")
-        if not found:
-            self.skipTest("bash is required for bootstrap behavior tests")
-        return found
+        if found and "system32" not in found.lower() and "windowsapps" not in found.lower():
+            return found
+        self.skipTest("bash is required for bootstrap behavior tests")
+        raise unittest.SkipTest("bash is required for bootstrap behavior tests")
 
     def test_incorrect_git_revision(self) -> None:
         with self.assertRaises(platform_deploy.DeployError):

@@ -25,7 +25,7 @@ Infrastructure-as-code in this repository is limited to Personal AI Platform inf
 
 Applications that consume the platform keep independent repositories and infrastructure definitions.
 
-This increment manages the pinned Ollama runtime on native `/srv/ai` storage. ROCm remains the default production profile. Vulkan is an independently selectable alternate profile that uses the same installation, model store and loopback service. Ordinary deployment restores the ROCm profile. Additional inference frameworks remain independent later work. Routine playbooks never partition or format disks. Model acquisition, backend switching and explicit GPU qualification are separate operator actions and are not part of ordinary deployment.
+This increment manages the pinned Ollama runtime and a pinned standalone llama.cpp runtime on native `/srv/ai` storage. Ollama ROCm remains the default production profile. Ollama Vulkan, llama.cpp HIP and llama.cpp Vulkan are independently selectable alternate profiles. Ordinary deployment installs the standalone runtime, keeps it stopped, and restores the Ollama ROCm profile. Only one inference runtime is active at a time. Routine playbooks never partition or format disks. Model acquisition, backend switching and explicit GPU qualification are separate operator actions and are not part of ordinary deployment.
 
 The reusable implementation checks mount presence, filesystem type, independence from root, reviewed identity, and both device and usable capacity. Host-specific identities and capacities stay outside Git.
 
@@ -56,11 +56,16 @@ Ollama runtime files live on the native AI filesystem:
 ```
 /srv/ai/runtimes/ollama/<version>/
 /srv/ai/runtimes/ollama/current
+/srv/ai/runtimes/llamacpp/<version>/hip/
+/srv/ai/runtimes/llamacpp/<version>/vulkan/
+/srv/ai/runtimes/llamacpp/<version>/rocm/
 /srv/ai/models/ollama/
+/srv/ai/models/llamacpp/
 /srv/ai/cache/ollama/
+/srv/ai/cache/llamacpp/
 ```
 
-The `/srv/ai` mount root remains root-owned. Runtime binaries stay root-owned. The dedicated `ollama` service account owns the model and cache directories. `/mnt/models` is unused by this increment.
+The `/srv/ai` mount root remains root-owned. Runtime binaries stay root-owned. The dedicated `ollama` service account owns the Ollama model and cache directories. The dedicated `llamacpp` service account owns the llama.cpp cache directory and receives read-only access to the approved Qwen4 weight blob. `/mnt/models` is unused by this increment.
 
 Ordinary controller layout, used only after `/srv/platform` matches that reviewed identity:
 

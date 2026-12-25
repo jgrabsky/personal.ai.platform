@@ -1,0 +1,29 @@
+---
+- name: Stop the standalone runtime
+  ansible.builtin.systemd:
+    name: llamacpp
+    enabled: false
+    state: stopped
+  failed_when: false
+
+- name: Restore the Ollama ROCm profile
+  ansible.builtin.include_role:
+    name: ollama_rocm
+    tasks_from: profile.yml
+  vars:
+    ollama_active_profile: ollama-rocm
+
+- name: Start the Ollama service
+  ansible.builtin.systemd:
+    name: ollama
+    enabled: true
+    state: started
+    daemon_reload: true
+
+- name: Record the restored Ollama ROCm inference profile
+  ansible.builtin.copy:
+    dest: /srv/platform/controller/managed/inference-profile
+    content: "ollama-rocm\n"
+    owner: root
+    group: root
+    mode: "0644"

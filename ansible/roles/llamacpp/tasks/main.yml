@@ -1,0 +1,180 @@
+---
+- name: Load public llama.cpp pins
+  ansible.builtin.include_vars:
+    file: "{{ llamacpp_pins_file }}"
+
+- name: Require the reviewed private baseline
+  ansible.builtin.stat:
+    path: "{{ llamacpp_expected_file }}"
+  register: llamacpp_expected_stat
+
+- name: Fail when the private baseline is missing
+  ansible.builtin.assert:
+    that:
+      - llamacpp_expected_stat.stat.exists
+    fail_msg: Reviewed private baseline is missing. Discover and review identities before installing llama.cpp.
+
+- name: Validate enrolled storage before writing beneath /srv/ai
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ playbook_dir }}/../../ops/platform_storage.py"
+      - validate
+      - --expected
+      - "{{ llamacpp_expected_file }}"
+  changed_when: false
+  check_mode: false
+
+- name: Install Ubuntu runtime packages required by llama.cpp
+  ansible.builtin.apt:
+    name: "{{ llamacpp_ubuntu_packages }}"
+    state: present
+    install_recommends: false
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Create the llama.cpp system group
+  ansible.builtin.group:
+    name: "{{ llamacpp_group }}"
+    system: true
+    state: present
+
+- name: Create runtime parent directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - /srv/ai/runtimes
+    - "{{ llamacpp_runtime_root }}"
+    - /srv/ai/models
+    - /srv/ai/cache
+
+- name: Create the llama.cpp system account
+  ansible.builtin.user:
+    name: "{{ llamacpp_user }}"
+    group: "{{ llamacpp_group }}"
+    groups: "{{ llamacpp_gpu_groups }}"
+    append: true
+    system: true
+    shell: /usr/sbin/nologin
+    home: "{{ llamacpp_cache_dir }}"
+    create_home: false
+    password_lock: true
+    state: present
+
+- name: Create cache and model exposure directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner }}"
+    group: "{{ item.group }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - path: "{{ llamacpp_cache_dir }}"
+      owner: "{{ llamacpp_user }}"
+      group: "{{ llamacpp_group }}"
+      mode: "0750"
+    - path: "{{ llamacpp_cache_dir }}/tmp"
+      owner: "{{ llamacpp_user }}"
+      group: "{{ llamacpp_group }}"
+      mode: "0750"
+    - path: "{{ llamacpp_model_dir }}"
+      owner: root
+      group: "{{ llamacpp_group }}"
+      mode: "0750"
+
+- name: Install the pinned llama.cpp runtimes
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ llamacpp_helper }}"
+      - install
+      - --expected
+      - "{{ llamacpp_expected_file }}"
+  register: llamacpp_install
+  changed_when: "'CHANGED' in llamacpp_install.stdout"
+  check_mode: false
+  when: not ansible_check_mode
+
+- name: Report intended runtime installation in check mode
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ llamacpp_helper }}"
+      - install
+      - --expected
+      - "{{ llamacpp_expected_file }}"
+      - --check
+  register: llamacpp_install_check
+  changed_when: "'CHANGED' in llamacpp_install_check.stdout"
+  check_mode: false
+  when: ansible_check_mode
+
+- name: Expose the approved GGUF read-only
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ llamacpp_helper }}"
+      - expose-model
+      - --expected
+      - "{{ llamacpp_expected_file }}"
+  register: llamacpp_expose
+  changed_when: "'CHANGED' in llamacpp_expose.stdout"
+  when: not ansible_check_mode
+
+- name: Discover private ROCm library directories
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - -c
+      - |
+        import pathlib, sys
+        sys.path.insert(0, "{{ playbook_dir }}/../../ops")
+        import platform_llamacpp
+        pins = platform_llamacpp.load_pins()
+        dirs = platform_llamacpp.rocm_library_dirs(pins)
+        print(dirs[0])
+        print(dirs[1])
+  register: llamacpp_rocm_libs
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Record private ROCm library directories
+  ansible.builtin.set_fact:
+    llamacpp_rocm_core_lib: "{{ llamacpp_rocm_libs.stdout_lines[0] }}"
+    llamacpp_rocm_libraries_lib: "{{ llamacpp_rocm_libs.stdout_lines[1] }}"
+  when: not ansible_check_mode
+
+- name: Use placeholder ROCm library directories in check mode
+  ansible.builtin.set_fact:
+    llamacpp_rocm_core_lib: "{{ llamacpp_runtime_root }}/{{ llamacpp_version }}/rocm/lib/core"
+    llamacpp_rocm_libraries_lib: "{{ llamacpp_runtime_root }}/{{ llamacpp_version }}/rocm/lib/libraries"
+  when: ansible_check_mode
+
+- name: Install a stopped standalone unit for later profile switches
+  ansible.builtin.template:
+    src: llamacpp.service.j2
+    dest: "{{ llamacpp_unit_path }}"
+    owner: root
+    group: root
+    mode: "0644"
+  vars:
+    llamacpp_backend: hip
+    llamacpp_device: ROCm0
+
+- name: Keep ordinary deployment on the Ollama ROCm profile
+  ansible.builtin.include_tasks: profile.yml
+  vars:
+    llamacpp_active_profile: ollama-rocm
+
+- name: Stop and disable the standalone runtime during ordinary deployment
+  ansible.builtin.systemd:
+    name: llamacpp
+    enabled: false
+    state: stopped
+    daemon_reload: true
+  failed_when: false
+  when: not ansible_check_mode

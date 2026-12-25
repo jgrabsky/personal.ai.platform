@@ -1,0 +1,35 @@
+---
+- name: Validate the requested standalone profile
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ llamacpp_helper }}"
+      - validate-switch
+      - --profile
+      - "{{ llamacpp_target_profile }}"
+  changed_when: false
+
+- name: Stop Ollama before starting standalone llama.cpp
+  ansible.builtin.systemd:
+    name: ollama
+    state: stopped
+
+- name: Stop any previous standalone backend
+  ansible.builtin.systemd:
+    name: llamacpp
+    state: stopped
+  failed_when: false
+
+- name: Apply the standalone llama.cpp profile
+  ansible.builtin.include_role:
+    name: llamacpp
+    tasks_from: profile.yml
+  vars:
+    llamacpp_active_profile: "{{ llamacpp_target_profile }}"
+
+- name: Start the standalone llama.cpp service
+  ansible.builtin.systemd:
+    name: llamacpp
+    enabled: false
+    state: started
+    daemon_reload: true

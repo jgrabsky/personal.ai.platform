@@ -209,6 +209,8 @@ class GpuFallbackTest(unittest.TestCase):
         self.assertNotIn("qualify-runtime", deploy)
         self.assertNotIn("acquire-ollama-model.yml", deploy)
         self.assertIn("validate-ollama.yml", deploy)
+        self.assertIn("manage-llamacpp.yml", deploy)
+        self.assertNotIn("enable-llamacpp.yml", deploy)
         manage = (ROOT / "ansible" / "playbooks" / "manage-ollama.yml").read_text(encoding="utf-8")
         self.assertIn("ollama_active_profile: ollama-rocm", manage)
 

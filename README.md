@@ -14,7 +14,7 @@ Public reference implementation for a local AI server. The platform host operate
 - [x] Apply the first managed configuration, prove check mode, idempotence and rollback.
 - [x] Provide one operator command that starts deployment through SSH.
 
-Pinned Ollama installation, the default ROCm profile and the explicit Vulkan profile are the current runtime increment. Additional frameworks remain later work. Application repositories keep their own infrastructure definitions.
+Pinned Ollama installation, the default ROCm profile, the explicit Vulkan profile and standalone llama.cpp HIP and Vulkan runtimes are the current runtime increment. Ordinary deployment keeps Ollama ROCm active. Application repositories keep their own infrastructure definitions.
 
 Use this checklist until an item becomes a GitHub issue. Replace that line with its issue link. Track status in one place. No project board required.
 

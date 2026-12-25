@@ -1,0 +1,26 @@
+---
+- name: Install the pinned standalone llama.cpp runtime without changing the default Ollama profile
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: true
+  vars:
+    ansible_become: true
+    llamacpp_active_profile: ollama-rocm
+  pre_tasks:
+    - name: Confirm privilege escalation
+      ansible.builtin.command:
+        argv:
+          - id
+          - -u
+      register: llamacpp_become_uid
+      changed_when: false
+      check_mode: false
+
+    - name: Require root for privileged llama.cpp tasks
+      ansible.builtin.assert:
+        that:
+          - llamacpp_become_uid.stdout == "0"
+        fail_msg: Privilege escalation did not take effect. Privileged llama.cpp tasks must run as root.
+  roles:
+    - role: llamacpp

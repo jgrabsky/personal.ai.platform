@@ -1,0 +1,10 @@
+---
+llamacpp_pins_file: "{{ playbook_dir }}/../../config/llamacpp.example.yml"
+llamacpp_private_dir: "{{ lookup('ansible.builtin.env', 'PLATFORM_PRIVATE_DIR') | default('/srv/platform/controller/private', true) }}"
+llamacpp_expected_file: "{{ llamacpp_private_dir }}/expected.yml"
+llamacpp_helper: "{{ playbook_dir }}/../../ops/platform_llamacpp.py"
+llamacpp_unit_path: /etc/systemd/system/llamacpp.service
+llamacpp_profile_path: /srv/platform/controller/managed/inference-profile
+llamacpp_active_profile: ollama-rocm
+llamacpp_backend: hip
+llamacpp_device: ROCm0

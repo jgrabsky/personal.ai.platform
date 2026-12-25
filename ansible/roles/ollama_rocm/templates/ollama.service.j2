@@ -3,6 +3,7 @@ Description=Ollama inference service
 After=local-fs.target
 RequiresMountsFor=/srv/ai
 ConditionPathIsMountPoint=/srv/ai
+Conflicts=llamacpp.service
 
 [Service]
 Type=simple

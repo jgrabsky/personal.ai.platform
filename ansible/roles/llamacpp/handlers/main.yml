@@ -1,0 +1,9 @@
+---
+- name: Reload systemd and restart llamacpp
+  ansible.builtin.systemd:
+    name: llamacpp
+    state: restarted
+    daemon_reload: true
+  when:
+    - not ansible_check_mode
+    - llamacpp_active_profile in ['llamacpp-hip', 'llamacpp-vulkan']

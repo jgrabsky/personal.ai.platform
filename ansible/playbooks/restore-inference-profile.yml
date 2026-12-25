@@ -1,0 +1,46 @@
+---
+- name: Stop the standalone runtime during restoration
+  ansible.builtin.systemd:
+    name: llamacpp
+    enabled: false
+    state: stopped
+  failed_when: false
+
+- name: Restore an Ollama profile
+  ansible.builtin.include_role:
+    name: ollama_rocm
+    tasks_from: profile.yml
+  vars:
+    ollama_active_profile: "{{ llamacpp_previous_profile if llamacpp_previous_profile in ['ollama-rocm', 'ollama-vulkan'] else 'ollama-rocm' }}"
+  when: llamacpp_previous_profile in ['ollama-rocm', 'ollama-vulkan']
+
+- name: Start Ollama after restoration
+  ansible.builtin.systemd:
+    name: ollama
+    enabled: true
+    state: started
+    daemon_reload: true
+  when: llamacpp_previous_profile in ['ollama-rocm', 'ollama-vulkan']
+
+- name: Restore a standalone llama.cpp profile
+  ansible.builtin.include_role:
+    name: llamacpp
+    tasks_from: profile.yml
+  vars:
+    llamacpp_active_profile: "{{ llamacpp_previous_profile }}"
+  when: llamacpp_previous_profile in ['llamacpp-hip', 'llamacpp-vulkan']
+
+- name: Start llama.cpp after restoration
+  ansible.builtin.systemd:
+    name: llamacpp
+    state: started
+    daemon_reload: true
+  when: llamacpp_previous_profile in ['llamacpp-hip', 'llamacpp-vulkan']
+
+- name: Record the restored inference profile
+  ansible.builtin.copy:
+    dest: /srv/platform/controller/managed/inference-profile
+    content: "{{ llamacpp_previous_profile }}\n"
+    owner: root
+    group: root
+    mode: "0644"

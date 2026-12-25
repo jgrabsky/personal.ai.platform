@@ -1,0 +1,171 @@
+---
+- name: Qualify standalone llama.cpp backends and restore Ollama ROCm
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: true
+  vars:
+    ansible_become: true
+    llamacpp_pins_file: "{{ playbook_dir }}/../../config/llamacpp.example.yml"
+    llamacpp_private_dir: "{{ lookup('ansible.builtin.env', 'PLATFORM_PRIVATE_DIR') | default('/srv/platform/controller/private', true) }}"
+    llamacpp_expected_file: "{{ llamacpp_private_dir }}/expected.yml"
+    llamacpp_helper: "{{ playbook_dir }}/../../ops/platform_llamacpp.py"
+    ollama_pins_file: "{{ playbook_dir }}/../../config/ollama.example.yml"
+    ollama_helper: "{{ playbook_dir }}/../../ops/platform_ollama.py"
+    ollama_expected_file: "{{ llamacpp_expected_file }}"
+    ollama_unit_path: /etc/systemd/system/ollama.service
+    ollama_profile_path: /srv/platform/controller/managed/ollama-profile
+    ollama_vulkan_device_path: /srv/platform/controller/managed/ollama-vulkan-device
+  tasks:
+    - name: Confirm privilege escalation
+      ansible.builtin.command:
+        argv:
+          - id
+          - -u
+      register: llamacpp_become_uid
+      changed_when: false
+      check_mode: false
+
+    - name: Require root for privileged llama.cpp tasks
+      ansible.builtin.assert:
+        that:
+          - llamacpp_become_uid.stdout == "0"
+        fail_msg: Privilege escalation did not take effect. Privileged llama.cpp tasks must run as root.
+
+    - name: Qualify standalone backends and restore Ollama ROCm
+      block:
+        - name: Confirm the ordinary profile is Ollama ROCm before switching
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ llamacpp_helper }}"
+              - active-profile
+          register: llamacpp_starting_profile
+          changed_when: false
+
+        - name: Require the starting profile to be Ollama ROCm
+          ansible.builtin.assert:
+            that:
+              - llamacpp_starting_profile.stdout | trim == "ollama-rocm"
+            fail_msg: Standalone qualification must start from the Ollama ROCm profile.
+
+        - name: Qualify the current Ollama ROCm profile
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ ollama_helper }}"
+              - qualify-runtime
+              - --expected
+              - "{{ ollama_expected_file }}"
+              - --profile
+              - ollama-rocm
+          register: ollama_rocm_qualify_before
+          changed_when: false
+
+        - name: Show Ollama ROCm qualification before switching
+          ansible.builtin.debug:
+            var: ollama_rocm_qualify_before.stdout_lines
+
+        - name: Activate the standalone HIP profile
+          ansible.builtin.include_tasks: switch-standalone.yml
+          vars:
+            llamacpp_target_profile: llamacpp-hip
+
+        - name: Qualify HIP inference
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ llamacpp_helper }}"
+              - qualify-runtime
+              - --expected
+              - "{{ llamacpp_expected_file }}"
+              - --profile
+              - llamacpp-hip
+          register: llamacpp_hip_qualify
+          changed_when: false
+
+        - name: Show HIP qualification
+          ansible.builtin.debug:
+            var: llamacpp_hip_qualify.stdout_lines
+
+        - name: Collect HIP observations
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ llamacpp_helper }}"
+              - observe-backend
+              - --expected
+              - "{{ llamacpp_expected_file }}"
+              - --profile
+              - llamacpp-hip
+          register: llamacpp_hip_observe
+          changed_when: false
+
+        - name: Show HIP observation summary
+          ansible.builtin.debug:
+            var: llamacpp_hip_observe.stdout_lines
+
+        - name: Activate the standalone Vulkan profile
+          ansible.builtin.include_tasks: switch-standalone.yml
+          vars:
+            llamacpp_target_profile: llamacpp-vulkan
+
+        - name: Qualify Vulkan inference
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ llamacpp_helper }}"
+              - qualify-runtime
+              - --expected
+              - "{{ llamacpp_expected_file }}"
+              - --profile
+              - llamacpp-vulkan
+          register: llamacpp_vulkan_qualify
+          changed_when: false
+
+        - name: Show Vulkan qualification
+          ansible.builtin.debug:
+            var: llamacpp_vulkan_qualify.stdout_lines
+
+        - name: Collect Vulkan observations
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ llamacpp_helper }}"
+              - observe-backend
+              - --expected
+              - "{{ llamacpp_expected_file }}"
+              - --profile
+              - llamacpp-vulkan
+          register: llamacpp_vulkan_observe
+          changed_when: false
+
+        - name: Show Vulkan observation summary
+          ansible.builtin.debug:
+            var: llamacpp_vulkan_observe.stdout_lines
+      rescue:
+        - name: Restore Ollama ROCm after a standalone qualification failure
+          ansible.builtin.include_tasks: restore-ollama-rocm.yml
+        - name: Report the original standalone qualification failure
+          ansible.builtin.fail:
+            msg: Standalone llama.cpp qualification failed. The Ollama ROCm profile was restored.
+      always:
+        - name: Restore the default Ollama ROCm profile
+          ansible.builtin.include_tasks: restore-ollama-rocm.yml
+
+        - name: Qualify the restored Ollama ROCm profile
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ ollama_helper }}"
+              - qualify-runtime
+              - --expected
+              - "{{ ollama_expected_file }}"
+              - --profile
+              - ollama-rocm
+          register: ollama_rocm_qualify_after
+          changed_when: false
+
+        - name: Show restored Ollama ROCm qualification
+          ansible.builtin.debug:
+            var: ollama_rocm_qualify_after.stdout_lines
