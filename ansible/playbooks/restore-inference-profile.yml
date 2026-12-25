@@ -1,4 +1,12 @@
 ---
+- name: Keep restoration from restarting the standalone runtime
+  ansible.builtin.set_fact:
+    llamacpp_active_profile: "{{ llamacpp_previous_profile }}"
+
+- name: Apply pending service changes before restoring the previous profile
+  ansible.builtin.meta: flush_handlers
+  when: not ansible_check_mode
+
 - name: Stop the standalone runtime during restoration
   ansible.builtin.systemd:
     name: llamacpp
@@ -36,6 +44,10 @@
     state: started
     daemon_reload: true
   when: llamacpp_previous_profile in ['llamacpp-hip', 'llamacpp-vulkan']
+
+- name: Apply pending restoration service changes
+  ansible.builtin.meta: flush_handlers
+  when: not ansible_check_mode
 
 - name: Record the restored inference profile
   ansible.builtin.copy:

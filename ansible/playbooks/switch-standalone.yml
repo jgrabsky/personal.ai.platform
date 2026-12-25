@@ -33,3 +33,11 @@
     enabled: false
     state: started
     daemon_reload: true
+
+- name: Record the standalone profile before applying service changes
+  ansible.builtin.set_fact:
+    llamacpp_active_profile: "{{ llamacpp_target_profile }}"
+
+- name: Apply pending standalone service changes before qualification
+  ansible.builtin.meta: flush_handlers
+  when: not ansible_check_mode

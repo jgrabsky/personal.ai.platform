@@ -125,6 +125,14 @@
             - llamacpp_target_profile in ['llamacpp-hip', 'llamacpp-vulkan']
             - not ansible_check_mode
 
+        - name: Record the requested profile before applying service changes
+          ansible.builtin.set_fact:
+            llamacpp_active_profile: "{{ llamacpp_target_profile }}"
+
+        - name: Apply pending inference service changes
+          ansible.builtin.meta: flush_handlers
+          when: not ansible_check_mode
+
         - name: Record the standalone inference profile
           ansible.builtin.include_role:
             name: llamacpp

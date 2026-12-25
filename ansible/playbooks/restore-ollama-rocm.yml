@@ -1,4 +1,12 @@
 ---
+- name: Keep restoration from restarting the standalone runtime
+  ansible.builtin.set_fact:
+    llamacpp_active_profile: ollama-rocm
+
+- name: Apply pending service changes before restoring Ollama
+  ansible.builtin.meta: flush_handlers
+  when: not ansible_check_mode
+
 - name: Stop the standalone runtime
   ansible.builtin.systemd:
     name: llamacpp
@@ -19,6 +27,10 @@
     enabled: true
     state: started
     daemon_reload: true
+
+- name: Apply pending Ollama restoration before qualification
+  ansible.builtin.meta: flush_handlers
+  when: not ansible_check_mode
 
 - name: Record the restored Ollama ROCm inference profile
   ansible.builtin.copy:
