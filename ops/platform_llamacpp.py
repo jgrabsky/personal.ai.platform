@@ -671,6 +671,22 @@ def verify_model(pins: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def llamacpp_group_id(pins: dict[str, Any]) -> int:
+    import grp
+
+    try:
+        return grp.getgrnam(str(pins["llamacpp_group"])).gr_gid
+    except KeyError as exc:
+        raise LlamaCppError("llama.cpp group is missing") from exc
+
+
+def require_acl(path: pathlib.Path, spec: str) -> None:
+    result = run(["setfacl", "-m", spec, str(path)])
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()
+        raise LlamaCppError(detail or f"Unable to set ACL {spec} on {path}")
+
+
 def expose_model(pins: dict[str, Any]) -> str:
     verify_model(pins)
     model = pins["llamacpp_model"]
@@ -678,15 +694,16 @@ def expose_model(pins: dict[str, Any]) -> str:
     model_dir = pathlib.Path(str(pins["llamacpp_model_dir"]))
     link = pathlib.Path(str(pins["llamacpp_model_link"]))
     model_dir.mkdir(parents=True, exist_ok=True)
-    os.chown(model_dir, 0, 0)
+    os.chown(model_dir, 0, llamacpp_group_id(pins))
     os.chmod(model_dir, 0o750)
     for parent in (
         pathlib.Path("/srv/ai/models"),
+        model_dir,
         weight.parent.parent,
         weight.parent,
     ):
-        run(["setfacl", "-m", f"u:{pins['llamacpp_user']}:x", str(parent)])
-    run(["setfacl", "-m", f"u:{pins['llamacpp_user']}:r", str(weight)])
+        require_acl(parent, f"u:{pins['llamacpp_user']}:x")
+    require_acl(weight, f"u:{pins['llamacpp_user']}:r")
     if link.exists() or link.is_symlink():
         link.unlink()
     link.symlink_to(weight)

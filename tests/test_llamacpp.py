@@ -166,6 +166,18 @@ class ClassificationTest(unittest.TestCase):
             with self.assertRaises(platform_llamacpp.LlamaCppError):
                 platform_llamacpp.reject_test_overrides()
 
+    def test_model_exposure_keeps_service_group_access(self) -> None:
+        helper = (ROOT / "ops" / "platform_llamacpp.py").read_text(encoding="utf-8")
+        self.assertIn("os.chown(model_dir, 0, llamacpp_group_id(pins))", helper)
+        self.assertNotIn("os.chown(model_dir, 0, 0)", helper)
+        self.assertIn("require_acl(parent, f\"u:{pins['llamacpp_user']}:x\")", helper)
+        if os.name != "nt":
+            pins = platform_llamacpp.load_pins()
+            group = mock.Mock(gr_gid=4242)
+            with mock.patch("grp.getgrnam", return_value=group) as lookup:
+                self.assertEqual(platform_llamacpp.llamacpp_group_id(pins), 4242)
+            lookup.assert_called_once_with("llamacpp")
+
 
 class ArchitectureAndRecoveryTest(unittest.TestCase):
     def test_service_unit_is_loopback_and_backend_specific(self) -> None:
