@@ -238,6 +238,8 @@ class ArchitectureAndRecoveryTest(unittest.TestCase):
         operator = (ROOT / "ops" / "Invoke-PlatformLlamaCpp.ps1").read_text(encoding="utf-8")
         self.assertIn("--ask-become-pass", operator)
         self.assertIn("ssh -t -o StrictHostKeyChecking=yes", operator)
+        self.assertIn("ServerAliveInterval=30", operator)
+        self.assertIn("ServerAliveCountMax=20", operator)
         self.assertNotIn("sudo -v", operator)
 
     def test_privileged_playbooks_override_inventory_become_false(self) -> None:

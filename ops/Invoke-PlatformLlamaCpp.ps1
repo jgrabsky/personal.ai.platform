@@ -88,11 +88,11 @@ if (-not $remoteLf.EndsWith("`n")) {
 }
 $remotePath = Join-Path $env:TEMP "platform-llamacpp-$Action-$Revision.sh"
 [System.IO.File]::WriteAllText($remotePath, $remoteLf, (New-Object System.Text.UTF8Encoding $false))
-scp -o StrictHostKeyChecking=yes $remotePath "${Target}:/tmp/platform-llamacpp-$Action-$Revision.sh"
+scp -o StrictHostKeyChecking=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=20 $remotePath "${Target}:/tmp/platform-llamacpp-$Action-$Revision.sh"
 if ($LASTEXITCODE -ne 0) {
     throw "Operator script transfer failed with exit code $LASTEXITCODE"
 }
-ssh -t -o StrictHostKeyChecking=yes $Target "bash /tmp/platform-llamacpp-$Action-$Revision.sh"
+ssh -t -o StrictHostKeyChecking=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=20 $Target "bash /tmp/platform-llamacpp-$Action-$Revision.sh"
 if ($LASTEXITCODE -ne 0) {
     throw "llama.cpp operator action failed with exit code $LASTEXITCODE"
 }

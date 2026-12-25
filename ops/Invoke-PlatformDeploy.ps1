@@ -33,7 +33,7 @@ if ($LASTEXITCODE -ne 0) {
     throw 'Unable to create the Git bundle.'
 }
 
-scp -o StrictHostKeyChecking=yes $bundlePath "${Target}:/tmp/$bundleName"
+scp -o StrictHostKeyChecking=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=20 $bundlePath "${Target}:/tmp/$bundleName"
 if ($LASTEXITCODE -ne 0) {
     throw "Bundle transfer failed with exit code $LASTEXITCODE"
 }
@@ -103,11 +103,11 @@ if (-not $remoteLf.EndsWith("`n")) {
 }
 $remotePath = Join-Path $env:TEMP "platform-deploy-$Revision.sh"
 [System.IO.File]::WriteAllText($remotePath, $remoteLf, (New-Object System.Text.UTF8Encoding $false))
-scp -o StrictHostKeyChecking=yes $remotePath "${Target}:/tmp/platform-deploy-$Revision.sh"
+scp -o StrictHostKeyChecking=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=20 $remotePath "${Target}:/tmp/platform-deploy-$Revision.sh"
 if ($LASTEXITCODE -ne 0) {
     throw "Deployment script transfer failed with exit code $LASTEXITCODE"
 }
-ssh -t -o StrictHostKeyChecking=yes $Target "bash /tmp/platform-deploy-$Revision.sh"
+ssh -t -o StrictHostKeyChecking=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=20 $Target "bash /tmp/platform-deploy-$Revision.sh"
 if ($LASTEXITCODE -ne 0) {
     throw "Deployment command failed with exit code $LASTEXITCODE"
 }
