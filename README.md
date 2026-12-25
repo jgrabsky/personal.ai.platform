@@ -7,12 +7,12 @@ Public reference implementation for a local AI server. The platform host operate
 ## Work in order
 
 - [x] Install Ubuntu Server and apply the approved storage layout.
-- [ ] Enroll the reviewed `/srv/platform` identity on the root filesystem.
-- [ ] Bootstrap the local Ansible controller from an approved Git commit.
-- [ ] Discover and review filesystem identities, then store them only in server-local private configuration.
-- [ ] Run read-only infrastructure validation.
-- [ ] Apply the first managed configuration, prove check mode, idempotence and rollback.
-- [ ] Provide one operator command that starts deployment through SSH.
+- [x] Enroll the reviewed `/srv/platform` identity on the root filesystem.
+- [x] Bootstrap the local Ansible controller from an approved Git commit.
+- [x] Discover and review filesystem identities, then store them only in server-local private configuration.
+- [x] Run read-only infrastructure validation.
+- [x] Apply the first managed configuration, prove check mode, idempotence and rollback.
+- [x] Provide one operator command that starts deployment through SSH.
 
 GPU runtime selection and local inference belong to the next workstream. Application repositories keep their own infrastructure definitions.
 
