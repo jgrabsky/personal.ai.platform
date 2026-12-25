@@ -48,6 +48,15 @@ class PinAndChecksumTest(unittest.TestCase):
             self.assertIn("absent", str(raised.exception).lower())
             self.assertFalse(path.exists())
 
+    def test_versioned_rocm_directory_is_accepted(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            libraries = pathlib.Path(temp) / "lib" / "ollama"
+            rocm = libraries / "rocm_v7_2"
+            rocm.mkdir(parents=True)
+            (rocm / "libggml-hip.so").write_bytes(b"hip")
+            found = platform_ollama.find_rocm_dir(libraries)
+            self.assertEqual(found, rocm)
+
     def test_matching_checksum_skips_download(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             directory = pathlib.Path(temp)

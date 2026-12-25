@@ -192,11 +192,24 @@ def installed_marker(pins: dict[str, Any]) -> dict[str, Any] | None:
     return loaded if isinstance(loaded, dict) else None
 
 
+def find_rocm_dir(libraries: pathlib.Path) -> pathlib.Path | None:
+    if not libraries.is_dir():
+        return None
+    candidates = []
+    direct = libraries / "rocm"
+    if direct.is_dir():
+        candidates.append(direct)
+    candidates.extend(sorted(path for path in libraries.glob("rocm_*") if path.is_dir()))
+    for candidate in candidates:
+        if (candidate / "libggml-hip.so").is_file() or any(candidate.glob("libggml-hip.so*")):
+            return candidate
+    return candidates[0] if candidates else None
+
+
 def runtime_complete(pins: dict[str, Any]) -> bool:
     directory = version_dir(pins)
     binary = directory / "bin" / "ollama"
     libraries = directory / "lib" / "ollama"
-    rocm = libraries / "rocm"
     marker = installed_marker(pins)
     if marker is None:
         return False
@@ -205,7 +218,12 @@ def runtime_complete(pins: dict[str, Any]) -> bool:
     expected = {item["name"]: item["sha256"] for item in pins["ollama_artifacts"]}
     if marker.get("artifacts") != expected:
         return False
-    return binary.is_file() and os.access(binary, os.X_OK) and libraries.is_dir() and rocm.is_dir()
+    return (
+        binary.is_file()
+        and os.access(binary, os.X_OK)
+        and libraries.is_dir()
+        and find_rocm_dir(libraries) is not None
+    )
 
 
 def current_points_to_pin(pins: dict[str, Any]) -> bool:
@@ -296,12 +314,11 @@ def protect_runtime_tree(directory: pathlib.Path) -> None:
 def validate_extracted_runtime(directory: pathlib.Path, version: str) -> None:
     binary = directory / "bin" / "ollama"
     libraries = directory / "lib" / "ollama"
-    rocm = libraries / "rocm"
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise OllamaError("Extracted runtime is missing the Ollama binary")
     if not libraries.is_dir():
         raise OllamaError("Extracted runtime is missing lib/ollama")
-    if not rocm.is_dir():
+    if find_rocm_dir(libraries) is None:
         raise OllamaError("Extracted runtime is missing bundled ROCm libraries")
     probe = run([str(binary), "--version"])
     output = (probe.stdout + probe.stderr).strip()
@@ -540,8 +557,8 @@ def validate_service(pins: dict[str, Any]) -> list[str]:
     if pins["ollama_version"] not in output:
         raise OllamaError(output or "Active runtime version does not match the pin")
     messages.append(f"Runtime version: {pins['ollama_version']}")
-    rocm = version_dir(pins) / "lib" / "ollama" / "rocm"
-    if not rocm.is_dir():
+    rocm = find_rocm_dir(version_dir(pins) / "lib" / "ollama")
+    if rocm is None:
         raise OllamaError("Bundled ROCm libraries are missing")
     messages.append("Bundled ROCm libraries present")
     listeners = run(["ss", "-ltn"])
