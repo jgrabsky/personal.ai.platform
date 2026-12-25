@@ -160,6 +160,26 @@ class GpuFallbackTest(unittest.TestCase):
         with self.assertRaises(platform_ollama.OllamaError):
             platform_ollama.loaded_model_memory({"models": []}, "qwen4:35b-a3b-q4_K_M")
 
+    def test_observation_accepts_thinking_channel_cpp(self) -> None:
+        thinking = (
+            "I will write the component.\n"
+            "#pragma once\n"
+            "UCLASS()\n"
+            "class UInventoryTransferComponent {\n"
+            "  GENERATED_BODY()\n"
+            "  bool TransferResource(int32 Quantity);\n"
+            "};\n"
+        )
+        self.assertTrue(platform_ollama.meaningful_cpp_output("", thinking))
+        self.assertFalse(platform_ollama.meaningful_cpp_output("", "The user wants a transfer method."))
+        self.assertFalse(platform_ollama.meaningful_cpp_output("", ""))
+        self.assertTrue(
+            platform_ollama.meaningful_cpp_output(
+                "#include \"InventoryTransfer.h\"\nbool UInventoryTransferComponent::TransferResource(int32 Quantity) { return Quantity > 0; }\n",
+                "",
+            )
+        )
+
     def test_qualification_accepts_thinking_only_generation(self) -> None:
         self.assertTrue(
             platform_ollama.qualification_generated(

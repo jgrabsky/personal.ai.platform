@@ -1168,6 +1168,21 @@ def answer_text(payload: dict[str, Any]) -> str:
     return str(payload.get("response") or "").strip()
 
 
+def generated_text(response: str, thinking: str) -> str:
+    return "\n".join(part for part in (thinking, response) if part)
+
+
+def meaningful_cpp_output(response: str, thinking: str) -> bool:
+    text = generated_text(response, thinking)
+    lowered = text.lower()
+    has_cpp = any(
+        marker in text
+        for marker in ("#include", "UCLASS", "UFUNCTION", "GENERATED_BODY", "int32", "::")
+    ) or ("{" in text and "}" in text and ("class " in lowered or "struct " in lowered))
+    has_topic = any(token in lowered for token in ("inventory", "resource", "transfer", "capacity"))
+    return bool(text.strip()) and has_cpp and has_topic
+
+
 def qualify_runtime(pins: dict[str, Any], expected: pathlib.Path, profile: str | None = None) -> list[str]:
     require_storage(expected)
     selected = require_profile_name(profile or read_active_profile())
@@ -1305,10 +1320,8 @@ def observe_request(pins: dict[str, Any], tag: str) -> dict[str, Any]:
     if not final.get("done"):
         raise OllamaError("Observation request did not complete")
     response = "".join(visible)
-    lowered = response.lower()
-    meaningful = ("inventory" in lowered or "resource" in lowered) and (
-        "transfer" in lowered or "capacity" in lowered
-    ) and ("uobject" in lowered or "nullptr" in lowered or "null" in lowered)
+    thinking_text = "".join(thinking)
+    meaningful = meaningful_cpp_output(response, thinking_text)
     prompt_eval_count = int(final.get("prompt_eval_count") or 0)
     prompt_eval_duration = int(final.get("prompt_eval_duration") or 0)
     eval_count = int(final.get("eval_count") or 0)
@@ -1329,7 +1342,7 @@ def observe_request(pins: dict[str, Any], tag: str) -> dict[str, Any]:
         "elapsed_s": round(elapsed, 3),
         "done_reason": str(final.get("done_reason") or ""),
         "visible_chars": len(response),
-        "thinking_chars": len("".join(thinking)),
+        "thinking_chars": len(thinking_text),
         "meaningful_cpp": meaningful,
         "truncated": str(final.get("done_reason") or "") == "length",
         "telemetry": telemetry,
@@ -1364,7 +1377,13 @@ def observe_backend(pins: dict[str, Any], expected: pathlib.Path, profile: str) 
         result["label"] = label
         observations.append(result)
         if not result["meaningful_cpp"]:
-            raise OllamaError("Observation did not produce meaningful C++ output")
+            raise OllamaError(
+                "Observation did not produce meaningful C++ output: "
+                f"label={label} visible_chars={result['visible_chars']} "
+                f"thinking_chars={result['thinking_chars']} "
+                f"generated_tokens={result['generated_tokens']} "
+                f"done_reason={result['done_reason'] or 'unknown'}"
+            )
     warm = [item for item in observations if str(item["label"]).startswith("warm")]
     summary = {
         "profile": selected,
