@@ -4,3 +4,6 @@ ollama_private_dir: "{{ lookup('ansible.builtin.env', 'PLATFORM_PRIVATE_DIR') | 
 ollama_expected_file: "{{ ollama_private_dir }}/expected.yml"
 ollama_helper: "{{ playbook_dir }}/../../ops/platform_ollama.py"
 ollama_unit_path: /etc/systemd/system/ollama.service
+ollama_profile_path: /srv/platform/controller/managed/ollama-profile
+ollama_vulkan_device_path: /srv/platform/controller/managed/ollama-vulkan-device
+ollama_active_profile: ollama-rocm

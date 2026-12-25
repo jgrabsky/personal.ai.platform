@@ -25,6 +25,8 @@ class PinAndChecksumTest(unittest.TestCase):
         self.assertTrue(all("/v0.40.26/" in url for url in urls))
         self.assertTrue(all("latest" not in url for url in urls))
         self.assertEqual(pins["ollama_model"]["tag"], "qwen4:35b-a3b-q4_K_M")
+        self.assertEqual(pins["ollama_default_profile"], "ollama-rocm")
+        self.assertEqual(pins["ollama_profiles"], ["ollama-rocm", "ollama-vulkan"])
         self.assertNotIn("/mnt/models", str(pins))
 
     def test_floating_release_is_rejected(self) -> None:
@@ -56,6 +58,16 @@ class PinAndChecksumTest(unittest.TestCase):
             (rocm / "libggml-hip.so").write_bytes(b"hip")
             found = platform_ollama.find_rocm_dir(libraries)
             self.assertEqual(found, rocm)
+
+    def test_bundled_vulkan_library_is_detected(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            libraries = pathlib.Path(temp) / "lib" / "ollama"
+            vulkan = libraries / "vulkan"
+            vulkan.mkdir(parents=True)
+            library = vulkan / "libggml-vulkan.so"
+            library.write_bytes(b"vulkan")
+            self.assertEqual(platform_ollama.find_vulkan_lib(libraries), library)
+            self.assertIsNone(platform_ollama.find_vulkan_lib(pathlib.Path(temp) / "missing"))
 
     def test_matching_checksum_skips_download(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -162,13 +174,23 @@ class GpuFallbackTest(unittest.TestCase):
         )
         self.assertNotIn("OLLAMA_LLM_LIBRARY", unit)
         self.assertIn("OLLAMA_LIBRARY_PATH=", unit)
+        self.assertIn("ollama-vulkan", unit)
+        self.assertIn("OLLAMA_IGPU_ENABLE=1", unit)
+        self.assertIn("ROCR_VISIBLE_DEVICES=-1", unit)
+        self.assertIn("GGML_VK_VISIBLE_DEVICES=", unit)
+        self.assertIn("OLLAMA_VULKAN=0", unit)
 
     def test_ordinary_deploy_does_not_qualify_or_acquire_models(self) -> None:
         deploy = (ROOT / "ops" / "Invoke-PlatformDeploy.ps1").read_text(encoding="utf-8")
         self.assertNotIn("qualify-ollama-rocm.yml", deploy)
+        self.assertNotIn("qualify-ollama-vulkan.yml", deploy)
+        self.assertNotIn("enable-ollama-vulkan.yml", deploy)
+        self.assertNotIn("observe-backend", deploy)
         self.assertNotIn("qualify-runtime", deploy)
         self.assertNotIn("acquire-ollama-model.yml", deploy)
         self.assertIn("validate-ollama.yml", deploy)
+        manage = (ROOT / "ansible" / "playbooks" / "manage-ollama.yml").read_text(encoding="utf-8")
+        self.assertIn("ollama_active_profile: ollama-rocm", manage)
 
     def test_deploy_uses_interactive_become_password_and_records_applied_revision_last(self) -> None:
         deploy = (ROOT / "ops" / "Invoke-PlatformDeploy.ps1").read_text(encoding="utf-8")
@@ -189,6 +211,11 @@ class GpuFallbackTest(unittest.TestCase):
             "ansible/playbooks/acquire-ollama-model.yml",
             "ansible/playbooks/rollback-ollama.yml",
             "ansible/playbooks/qualify-ollama-rocm.yml",
+            "ansible/playbooks/qualify-ollama-vulkan.yml",
+            "ansible/playbooks/switch-ollama-profile.yml",
+            "ansible/playbooks/validate-ollama-vulkan-env.yml",
+            "ansible/playbooks/observe-ollama-backend.yml",
+            "ansible/playbooks/enable-ollama-vulkan.yml",
         ]:
             text = (ROOT / relative).read_text(encoding="utf-8")
             self.assertIn("id", text)
@@ -203,6 +230,11 @@ class GpuFallbackTest(unittest.TestCase):
             "ansible/playbooks/acquire-ollama-model.yml",
             "ansible/playbooks/rollback-ollama.yml",
             "ansible/playbooks/qualify-ollama-rocm.yml",
+            "ansible/playbooks/qualify-ollama-vulkan.yml",
+            "ansible/playbooks/switch-ollama-profile.yml",
+            "ansible/playbooks/validate-ollama-vulkan-env.yml",
+            "ansible/playbooks/observe-ollama-backend.yml",
+            "ansible/playbooks/enable-ollama-vulkan.yml",
         ]:
             text = (ROOT / relative).read_text(encoding="utf-8")
             self.assertIn("become: true", text)
@@ -216,6 +248,134 @@ class GpuFallbackTest(unittest.TestCase):
             text = (ROOT / relative).read_text(encoding="utf-8")
             self.assertIn("become: false", text)
             self.assertNotIn("ansible_become: true", text)
+
+
+class VulkanProfileTest(unittest.TestCase):
+    def test_unsupported_profile_is_rejected(self) -> None:
+        with self.assertRaises(platform_ollama.OllamaError):
+            platform_ollama.require_profile_name("ollama-cpu")
+
+    def test_vulkaninfo_distinguishes_amd_hardware_from_software(self) -> None:
+        summary = """
+GPU0:
+	deviceType         = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
+	deviceName         = AMD Radeon 8060S Graphics (RADV GFX1151)
+	driverName         = radv
+GPU1:
+	deviceType         = PHYSICAL_DEVICE_TYPE_CPU
+	deviceName         = llvmpipe (LLVM 19.1.0, 256 bits)
+	driverName         = llvmpipe
+"""
+        devices = platform_ollama.parse_vulkaninfo_summary(summary)
+        self.assertEqual(platform_ollama.classify_vulkan_device(devices[0]), "amd-hardware")
+        self.assertEqual(platform_ollama.classify_vulkan_device(devices[1]), "software")
+        selected = platform_ollama.select_amd_vulkan_device(devices)
+        self.assertEqual(selected["index"], "0")
+
+    def test_software_only_vulkan_is_rejected(self) -> None:
+        devices = platform_ollama.parse_vulkaninfo_summary(
+            "GPU0:\n\tdeviceName = llvmpipe\n\tdriverName = llvmpipe\n\tdeviceType = PHYSICAL_DEVICE_TYPE_CPU\n"
+        )
+        with self.assertRaises(platform_ollama.OllamaError) as raised:
+            platform_ollama.select_amd_vulkan_device(devices)
+        self.assertIn("software", str(raised.exception).lower())
+
+    def test_missing_vulkan_library_is_detected(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            self.assertIsNone(platform_ollama.find_vulkan_lib(pathlib.Path(temp)))
+
+    def test_vulkan_discovery_is_distinguished_from_rocm_and_cpu(self) -> None:
+        vulkan = 'msg="inference compute" id=0 library=Vulkan name=Vulkan0 description="AMD Radeon 8060S Graphics"\n'
+        rocm = 'msg="inference compute" id=0 library=ROCm compute=gfx1151 name=ROCm0\n'
+        cpu = 'msg="inference compute" id=cpu library=cpu name=cpu\n'
+        mixed = vulkan + rocm
+        self.assertEqual(platform_ollama.classify_discovery(vulkan), "vulkan")
+        self.assertEqual(platform_ollama.classify_discovery(rocm), "rocm")
+        self.assertEqual(platform_ollama.classify_discovery(cpu), "cpu")
+        self.assertEqual(platform_ollama.classify_discovery(mixed), "mixed")
+        self.assertTrue(platform_ollama.journal_identifies_amd_vulkan(vulkan))
+        self.assertFalse(platform_ollama.journal_identifies_software_vulkan(vulkan))
+
+    def test_silent_rocm_selection_during_vulkan_qualification_is_classified(self) -> None:
+        placement = platform_ollama.classify_execution(
+            "ollama-vulkan",
+            'msg="inference compute" library=ROCm compute=gfx1151\n',
+            100,
+            100,
+            "libggml-hip.so",
+            {"peak_gpu_busy_percent": 90},
+        )
+        self.assertEqual(placement, "rocm-fallback")
+
+    def test_cpu_fallback_during_vulkan_qualification_is_classified(self) -> None:
+        placement = platform_ollama.classify_execution(
+            "ollama-vulkan",
+            'msg="inference compute" id=cpu library=cpu name=cpu\n',
+            100,
+            0,
+            "",
+            {"peak_gpu_busy_percent": 0},
+        )
+        self.assertEqual(placement, "cpu-fallback")
+
+    def test_software_vulkan_execution_is_classified(self) -> None:
+        placement = platform_ollama.classify_execution(
+            "ollama-vulkan",
+            'msg="inference compute" library=Vulkan description="llvmpipe"\n',
+            100,
+            100,
+            "libggml-vulkan.so",
+            {"peak_gpu_busy_percent": 40},
+        )
+        self.assertEqual(placement, "software-vulkan")
+
+    def test_rocm_profile_environment_disables_vulkan(self) -> None:
+        messages = platform_ollama.validate_profile_environment(
+            "ollama-rocm",
+            "OLLAMA_HOST=127.0.0.1:11434 OLLAMA_NO_CLOUD=1 OLLAMA_VULKAN=0 "
+            "OLLAMA_MAX_LOADED_MODELS=1 OLLAMA_NUM_PARALLEL=1",
+        )
+        self.assertTrue(messages)
+
+    def test_vulkan_profile_environment_requires_explicit_device_selection(self) -> None:
+        with self.assertRaises(platform_ollama.OllamaError):
+            platform_ollama.validate_profile_environment(
+                "ollama-vulkan",
+                "OLLAMA_HOST=127.0.0.1:11434 OLLAMA_NO_CLOUD=1 OLLAMA_VULKAN=1 "
+                "OLLAMA_IGPU_ENABLE=1 ROCR_VISIBLE_DEVICES=-1 "
+                "OLLAMA_MAX_LOADED_MODELS=1 OLLAMA_NUM_PARALLEL=1",
+            )
+        messages = platform_ollama.validate_profile_environment(
+            "ollama-vulkan",
+            "OLLAMA_HOST=127.0.0.1:11434 OLLAMA_NO_CLOUD=1 OLLAMA_VULKAN=1 "
+            "OLLAMA_IGPU_ENABLE=1 ROCR_VISIBLE_DEVICES=-1 GGML_VK_VISIBLE_DEVICES=0 "
+            "OLLAMA_MAX_LOADED_MODELS=1 OLLAMA_NUM_PARALLEL=1",
+        )
+        self.assertTrue(messages)
+
+    def test_forced_library_name_is_rejected_for_both_profiles(self) -> None:
+        with self.assertRaises(platform_ollama.OllamaError):
+            platform_ollama.validate_profile_environment(
+                "ollama-rocm",
+                "OLLAMA_HOST=127.0.0.1:11434 OLLAMA_NO_CLOUD=1 OLLAMA_VULKAN=0 "
+                "OLLAMA_MAX_LOADED_MODELS=1 OLLAMA_NUM_PARALLEL=1 OLLAMA_LLM_LIBRARY=rocm",
+            )
+
+    def test_enablement_restores_rocm_and_does_not_record_applied_revision(self) -> None:
+        enable = (ROOT / "ansible" / "playbooks" / "enable-ollama-vulkan.yml").read_text(encoding="utf-8")
+        self.assertIn("ollama_active_profile: ollama-rocm", enable)
+        self.assertIn("always:", enable)
+        self.assertNotIn("manage-controller.yml", enable)
+        operator = (ROOT / "ops" / "Invoke-PlatformOllama.ps1").read_text(encoding="utf-8")
+        self.assertIn("--ask-become-pass", operator)
+        self.assertIn("ssh -t -o StrictHostKeyChecking=yes", operator)
+        self.assertNotIn("sudo -v", operator)
+        self.assertIn("Interactive TTY is required for privileged Ollama operations.", operator)
+
+    def test_ordinary_validation_requires_the_rocm_profile(self) -> None:
+        validate = (ROOT / "ansible" / "playbooks" / "validate-ollama.yml").read_text(encoding="utf-8")
+        self.assertIn('ollama_active_profile.stdout | trim == "ollama-rocm"', validate)
+        self.assertIn("validate-vulkan-env", validate)
 
 
 if __name__ == "__main__":

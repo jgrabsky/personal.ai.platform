@@ -1,11 +1,12 @@
 ---
-- name: Install and activate the pinned Ollama ROCm runtime
+- name: Install and activate the pinned Ollama runtime on the default ROCm profile
   hosts: localhost
   connection: local
   gather_facts: false
   become: true
   vars:
     ansible_become: true
+    ollama_active_profile: ollama-rocm
   pre_tasks:
     - name: Confirm privilege escalation
       ansible.builtin.command:

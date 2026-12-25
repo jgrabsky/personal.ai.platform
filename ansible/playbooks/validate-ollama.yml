@@ -155,6 +155,22 @@
           - ollama_api_version.json.version is search(ollama_version)
         fail_msg: Local Ollama API did not report the pinned version.
 
+    - name: Require the ordinary deployment profile to remain ROCm
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ ollama_helper }}"
+          - active-profile
+      register: ollama_active_profile
+      changed_when: false
+      check_mode: false
+
+    - name: Fail when ordinary validation finds a non-default profile
+      ansible.builtin.assert:
+        that:
+          - ollama_active_profile.stdout | trim == "ollama-rocm"
+        fail_msg: Ordinary deployment validation requires the ROCm profile.
+
     - name: Validate ROCm GPU discovery without running inference
       ansible.builtin.command:
         argv:
@@ -163,6 +179,8 @@
           - validate-discovery
           - --expected
           - "{{ ollama_expected_file }}"
+          - --profile
+          - ollama-rocm
       register: ollama_discovery_validate
       changed_when: false
       check_mode: false
@@ -170,3 +188,19 @@
     - name: Show discovery validation
       ansible.builtin.debug:
         var: ollama_discovery_validate.stdout_lines
+
+    - name: Validate retained Vulkan prerequisites without running inference
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ ollama_helper }}"
+          - validate-vulkan-env
+          - --expected
+          - "{{ ollama_expected_file }}"
+      register: ollama_vulkan_env
+      changed_when: false
+      check_mode: false
+
+    - name: Show Vulkan prerequisite validation
+      ansible.builtin.debug:
+        var: ollama_vulkan_env.stdout_lines

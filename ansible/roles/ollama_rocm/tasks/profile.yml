@@ -1,0 +1,70 @@
+---
+- name: Load public Ollama pins
+  ansible.builtin.include_vars:
+    file: "{{ ollama_pins_file }}"
+
+- name: Require a supported backend profile
+  ansible.builtin.assert:
+    that:
+      - ollama_active_profile in ollama_profiles
+    fail_msg: Unsupported Ollama backend profile.
+
+- name: Select the physical AMD Vulkan device
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ ollama_helper }}"
+      - select-vulkan-device
+  register: ollama_vulkan_device_select
+  changed_when: false
+  when:
+    - ollama_active_profile == "ollama-vulkan"
+    - not ansible_check_mode
+
+- name: Record the selected Vulkan device
+  ansible.builtin.set_fact:
+    ollama_vulkan_device: "{{ ollama_vulkan_device_select.stdout | trim }}"
+  when:
+    - ollama_active_profile == "ollama-vulkan"
+    - not ansible_check_mode
+
+- name: Use a placeholder Vulkan device index in check mode
+  ansible.builtin.set_fact:
+    ollama_vulkan_device: "0"
+  when:
+    - ollama_active_profile == "ollama-vulkan"
+    - ansible_check_mode
+
+- name: Ensure the managed profile directory exists
+  ansible.builtin.file:
+    path: "{{ ollama_profile_path | dirname }}"
+    state: directory
+    mode: "0750"
+
+- name: Record the active backend profile
+  ansible.builtin.copy:
+    dest: "{{ ollama_profile_path }}"
+    content: "{{ ollama_active_profile }}\n"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload systemd and restart ollama
+
+- name: Record the selected Vulkan device index
+  ansible.builtin.copy:
+    dest: "{{ ollama_vulkan_device_path }}"
+    content: "{{ ollama_vulkan_device }}\n"
+    owner: root
+    group: root
+    mode: "0644"
+  when: ollama_active_profile == "ollama-vulkan"
+  notify: Reload systemd and restart ollama
+
+- name: Install the Ollama systemd unit
+  ansible.builtin.template:
+    src: ollama.service.j2
+    dest: "{{ ollama_unit_path }}"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload systemd and restart ollama

@@ -33,6 +33,8 @@
           - qualify-runtime
           - --expected
           - "{{ ollama_expected_file }}"
+          - --profile
+          - ollama-rocm
       register: ollama_qualify
       changed_when: false
       check_mode: false

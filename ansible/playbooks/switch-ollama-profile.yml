@@ -1,0 +1,89 @@
+---
+- name: Switch the managed Ollama backend profile
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: true
+  vars:
+    ansible_become: true
+    ollama_pins_file: "{{ playbook_dir }}/../../config/ollama.example.yml"
+    ollama_private_dir: "{{ lookup('ansible.builtin.env', 'PLATFORM_PRIVATE_DIR') | default('/srv/platform/controller/private', true) }}"
+    ollama_expected_file: "{{ ollama_private_dir }}/expected.yml"
+    ollama_helper: "{{ playbook_dir }}/../../ops/platform_ollama.py"
+    ollama_unit_path: /etc/systemd/system/ollama.service
+    ollama_profile_path: /srv/platform/controller/managed/ollama-profile
+    ollama_vulkan_device_path: /srv/platform/controller/managed/ollama-vulkan-device
+    ollama_target_profile: "{{ lookup('ansible.builtin.env', 'OLLAMA_TARGET_PROFILE') | default('ollama-rocm', true) }}"
+    ollama_active_profile: "{{ ollama_target_profile }}"
+  tasks:
+    - name: Confirm privilege escalation
+      ansible.builtin.command:
+        argv:
+          - id
+          - -u
+      register: ollama_become_uid
+      changed_when: false
+
+    - name: Require root for privileged Ollama tasks
+      ansible.builtin.assert:
+        that:
+          - ollama_become_uid.stdout == "0"
+        fail_msg: Privilege escalation did not take effect. Privileged Ollama tasks must run as root.
+
+    - name: Load public Ollama pins
+      ansible.builtin.include_vars:
+        file: "{{ ollama_pins_file }}"
+
+    - name: Require a supported target profile
+      ansible.builtin.assert:
+        that:
+          - ollama_target_profile in ollama_profiles
+        fail_msg: Unsupported Ollama backend profile.
+
+    - name: Validate enrolled storage
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ playbook_dir }}/../../ops/platform_storage.py"
+          - validate
+          - --expected
+          - "{{ ollama_expected_file }}"
+      changed_when: false
+      check_mode: false
+
+    - name: Apply the requested backend profile
+      ansible.builtin.include_role:
+        name: ollama_rocm
+        tasks_from: profile.yml
+
+    - name: Enable and start the Ollama service
+      ansible.builtin.systemd:
+        name: ollama
+        enabled: true
+        state: started
+        daemon_reload: true
+      when: not ansible_check_mode
+
+    - name: Apply pending service changes before validation
+      ansible.builtin.meta: flush_handlers
+      when: not ansible_check_mode
+
+    - name: Validate the selected backend without running inference
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ ollama_helper }}"
+          - validate-discovery
+          - --expected
+          - "{{ ollama_expected_file }}"
+          - --profile
+          - "{{ ollama_target_profile }}"
+      register: ollama_profile_validate
+      changed_when: false
+      check_mode: false
+      when: not ansible_check_mode
+
+    - name: Show profile validation
+      ansible.builtin.debug:
+        var: ollama_profile_validate.stdout_lines
+      when: not ansible_check_mode

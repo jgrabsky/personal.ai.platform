@@ -1,0 +1,45 @@
+---
+- name: Collect preliminary matched observations for the selected Ollama backend
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: true
+  vars:
+    ansible_become: true
+    ollama_private_dir: "{{ lookup('ansible.builtin.env', 'PLATFORM_PRIVATE_DIR') | default('/srv/platform/controller/private', true) }}"
+    ollama_expected_file: "{{ ollama_private_dir }}/expected.yml"
+    ollama_helper: "{{ playbook_dir }}/../../ops/platform_ollama.py"
+    ollama_observe_profile: "{{ lookup('ansible.builtin.env', 'OLLAMA_TARGET_PROFILE') | default('ollama-rocm', true) }}"
+  tasks:
+    - name: Confirm privilege escalation
+      ansible.builtin.command:
+        argv:
+          - id
+          - -u
+      register: ollama_become_uid
+      changed_when: false
+      check_mode: false
+
+    - name: Require root for privileged Ollama tasks
+      ansible.builtin.assert:
+        that:
+          - ollama_become_uid.stdout == "0"
+        fail_msg: Privilege escalation did not take effect. Privileged Ollama tasks must run as root.
+
+    - name: Run the explicit matched observation sequence
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ ollama_helper }}"
+          - observe-backend
+          - --expected
+          - "{{ ollama_expected_file }}"
+          - --profile
+          - "{{ ollama_observe_profile }}"
+      register: ollama_observe
+      changed_when: false
+      check_mode: false
+
+    - name: Show observation summary
+      ansible.builtin.debug:
+        var: ollama_observe.stdout_lines

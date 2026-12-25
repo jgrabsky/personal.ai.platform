@@ -1,0 +1,198 @@
+---
+- name: Qualify Vulkan, collect matched observations and restore ROCm
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: true
+  vars:
+    ansible_become: true
+    ollama_pins_file: "{{ playbook_dir }}/../../config/ollama.example.yml"
+    ollama_private_dir: "{{ lookup('ansible.builtin.env', 'PLATFORM_PRIVATE_DIR') | default('/srv/platform/controller/private', true) }}"
+    ollama_expected_file: "{{ ollama_private_dir }}/expected.yml"
+    ollama_helper: "{{ playbook_dir }}/../../ops/platform_ollama.py"
+    ollama_unit_path: /etc/systemd/system/ollama.service
+    ollama_profile_path: /srv/platform/controller/managed/ollama-profile
+    ollama_vulkan_device_path: /srv/platform/controller/managed/ollama-vulkan-device
+  tasks:
+    - name: Confirm privilege escalation
+      ansible.builtin.command:
+        argv:
+          - id
+          - -u
+      register: ollama_become_uid
+      changed_when: false
+      check_mode: false
+
+    - name: Require root for privileged Ollama tasks
+      ansible.builtin.assert:
+        that:
+          - ollama_become_uid.stdout == "0"
+        fail_msg: Privilege escalation did not take effect. Privileged Ollama tasks must run as root.
+
+    - name: Run Vulkan enablement and restore the ROCm profile
+      block:
+        - name: Confirm the ordinary profile is ROCm before switching
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ ollama_helper }}"
+              - active-profile
+          register: ollama_starting_profile
+          changed_when: false
+
+        - name: Require the starting profile to be ROCm
+          ansible.builtin.assert:
+            that:
+              - ollama_starting_profile.stdout | trim == "ollama-rocm"
+            fail_msg: Vulkan enablement must start from the ROCm profile.
+
+        - name: Validate Vulkan prerequisites
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ ollama_helper }}"
+              - validate-vulkan-env
+              - --expected
+              - "{{ ollama_expected_file }}"
+          register: ollama_vulkan_env
+          changed_when: false
+
+        - name: Show Vulkan prerequisite validation
+          ansible.builtin.debug:
+            var: ollama_vulkan_env.stdout_lines
+
+        - name: Qualify the current ROCm profile
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ ollama_helper }}"
+              - qualify-runtime
+              - --expected
+              - "{{ ollama_expected_file }}"
+              - --profile
+              - ollama-rocm
+          register: ollama_rocm_qualify_before
+          changed_when: false
+
+        - name: Show ROCm qualification before switching
+          ansible.builtin.debug:
+            var: ollama_rocm_qualify_before.stdout_lines
+
+        - name: Collect matched ROCm observations
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ ollama_helper }}"
+              - observe-backend
+              - --expected
+              - "{{ ollama_expected_file }}"
+              - --profile
+              - ollama-rocm
+          register: ollama_rocm_observe
+          changed_when: false
+
+        - name: Show ROCm observation summary
+          ansible.builtin.debug:
+            var: ollama_rocm_observe.stdout_lines
+
+        - name: Activate the Vulkan profile
+          ansible.builtin.include_role:
+            name: ollama_rocm
+            tasks_from: profile.yml
+          vars:
+            ollama_active_profile: ollama-vulkan
+
+        - name: Apply pending Vulkan service changes
+          ansible.builtin.meta: flush_handlers
+
+        - name: Validate Vulkan discovery after the profile switch
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ ollama_helper }}"
+              - validate-discovery
+              - --expected
+              - "{{ ollama_expected_file }}"
+              - --profile
+              - ollama-vulkan
+          register: ollama_vulkan_discovery
+          changed_when: false
+
+        - name: Show Vulkan discovery validation
+          ansible.builtin.debug:
+            var: ollama_vulkan_discovery.stdout_lines
+
+        - name: Qualify Vulkan inference
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ ollama_helper }}"
+              - qualify-runtime
+              - --expected
+              - "{{ ollama_expected_file }}"
+              - --profile
+              - ollama-vulkan
+          register: ollama_vulkan_qualify
+          changed_when: false
+
+        - name: Show Vulkan qualification
+          ansible.builtin.debug:
+            var: ollama_vulkan_qualify.stdout_lines
+
+        - name: Collect matched Vulkan observations
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ ollama_helper }}"
+              - observe-backend
+              - --expected
+              - "{{ ollama_expected_file }}"
+              - --profile
+              - ollama-vulkan
+          register: ollama_vulkan_observe
+          changed_when: false
+
+        - name: Show Vulkan observation summary
+          ansible.builtin.debug:
+            var: ollama_vulkan_observe.stdout_lines
+      rescue:
+        - name: Restore the ROCm profile after a Vulkan enablement failure
+          ansible.builtin.include_role:
+            name: ollama_rocm
+            tasks_from: profile.yml
+          vars:
+            ollama_active_profile: ollama-rocm
+
+        - name: Apply pending ROCm restoration after failure
+          ansible.builtin.meta: flush_handlers
+
+        - name: Report the original Vulkan enablement failure
+          ansible.builtin.fail:
+            msg: Vulkan enablement failed. The ROCm profile was restored.
+      always:
+        - name: Restore the default ROCm profile
+          ansible.builtin.include_role:
+            name: ollama_rocm
+            tasks_from: profile.yml
+          vars:
+            ollama_active_profile: ollama-rocm
+
+        - name: Apply pending ROCm restoration
+          ansible.builtin.meta: flush_handlers
+
+        - name: Qualify the restored ROCm profile
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ ollama_helper }}"
+              - qualify-runtime
+              - --expected
+              - "{{ ollama_expected_file }}"
+              - --profile
+              - ollama-rocm
+          register: ollama_rocm_qualify_after
+          changed_when: false
+
+        - name: Show restored ROCm qualification
+          ansible.builtin.debug:
+            var: ollama_rocm_qualify_after.stdout_lines

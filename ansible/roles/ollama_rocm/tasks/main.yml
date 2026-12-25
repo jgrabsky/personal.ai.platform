@@ -112,14 +112,33 @@
   check_mode: false
   when: ansible_check_mode
 
-- name: Install the Ollama systemd unit
-  ansible.builtin.template:
-    src: ollama.service.j2
-    dest: "{{ ollama_unit_path }}"
-    owner: root
-    group: root
-    mode: "0644"
-  notify: Reload systemd and restart ollama
+- name: Review the Vulkan package transaction
+  ansible.builtin.command:
+    argv:
+      - apt-get
+      - -s
+      - install
+      - --no-install-recommends
+      - "{{ item }}"
+  loop: "{{ ollama_vulkan_packages }}"
+  register: ollama_vulkan_package_review
+  changed_when: false
+  check_mode: false
+
+- name: Show the proposed Vulkan package transaction
+  ansible.builtin.debug:
+    var: ollama_vulkan_package_review.results | map(attribute='stdout_lines') | list
+
+- name: Install the Ubuntu Vulkan loader, Mesa drivers and diagnostics
+  ansible.builtin.apt:
+    name: "{{ ollama_vulkan_packages }}"
+    state: present
+    install_recommends: false
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Apply the default ROCm backend profile
+  ansible.builtin.include_tasks: profile.yml
 
 - name: Enable and start the Ollama service
   ansible.builtin.systemd:

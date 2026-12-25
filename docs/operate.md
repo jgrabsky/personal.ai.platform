@@ -90,11 +90,11 @@ Validation is read-only, requires a complete reviewed baseline, and remains read
 
 After validation passes, apply managed configuration from the same approved revision checkout. Check mode, a second unchanged run, and independent validation are required before treating a change as accepted.
 
-Ollama ROCm installation is part of ordinary deployment. Privileged tasks use interactive sudo. The service listens only on `127.0.0.1:11434`.
+Ollama installation is part of ordinary deployment. Ordinary deployment installs the Ubuntu Vulkan loader, Mesa RADV drivers and `vulkan-tools`, then keeps the ROCm profile active. Privileged tasks use interactive sudo. The service listens only on `127.0.0.1:11434`.
 
 New and recovery bootstraps copy `ansible/inventory/localhost.example.yml` only when the server-local inventory is absent. That example does not set `ansible_become`. Privileged Ollama playbooks set `ansible_become: true` themselves, so a leftover host-level `ansible_become: false` cannot silently keep those tasks unprivileged. Ordinary validation and controller playbooks remain unprivileged.
 
-Ordinary Ollama validation checks the HTTP service and ROCm GPU discovery. It does not acquire models or run inference.
+Ordinary Ollama validation checks the HTTP service, the ROCm profile, ROCm GPU discovery and retained Vulkan prerequisites. It does not acquire models, switch to Vulkan or run inference.
 
 Privileged playbooks must prompt for the sudo password with `--ask-become-pass`. Do not rely on a previous `sudo -v` timestamp.
 
@@ -115,11 +115,25 @@ $CONTROLLER_ROOT/venv/bin/ansible-playbook -i $PLATFORM_PRIVATE_DIR/inventory.ym
 
 If the published model digest differs from the approved pin, stop. Do not accept a replacement model.
 
-After the approved model is present, qualify GPU inference explicitly. This check is not part of ordinary deployment. It fails when the pinned ROCm profile falls back entirely to CPU execution.
+After the approved model is present, qualify GPU inference explicitly. This check is not part of ordinary deployment. It fails when the selected profile falls back entirely to CPU execution, or when a Vulkan qualification silently selects ROCm or a software Vulkan device.
 
 ```
 $CONTROLLER_ROOT/venv/bin/ansible-playbook -i $PLATFORM_PRIVATE_DIR/inventory.yml --become --ask-become-pass $CONTROLLER_ROOT/revisions/$REVISION/ansible/playbooks/qualify-ollama-rocm.yml
 ```
+
+Vulkan uses the same Ollama installation and model store. Enabling `OLLAMA_VULKAN` is not sufficient on this host: Ollama prefers ROCm when both backends see the same GPU, and the Radeon 8060S is an integrated GPU that Vulkan drops unless `OLLAMA_IGPU_ENABLE=1`. The Vulkan profile therefore sets `OLLAMA_VULKAN=1`, `OLLAMA_IGPU_ENABLE=1`, `ROCR_VISIBLE_DEVICES=-1` and an explicit `GGML_VK_VISIBLE_DEVICES` index. Do not set `OLLAMA_LLM_LIBRARY`.
+
+From an authorized Windows client:
+
+```
+.\ops\Invoke-PlatformOllama.ps1 -Revision <approved-40-character-git-commit> -Target <user@platform-host> -Action EnableVulkan
+```
+
+`EnableVulkan` qualifies ROCm, collects matched observations, switches to Vulkan, qualifies Vulkan, restores ROCm even after failure, and qualifies ROCm again. Individual actions are `ValidateVulkanEnv`, `SwitchVulkan`, `SwitchRocm`, `QualifyVulkan`, `QualifyRocm`, `ObserveVulkan`, `ObserveRocm` and `RestoreRocm`. Ordinary deployment returns the service to ROCm if a previous operator action left Vulkan active.
+
+Vulkan memory reporting can be approximate for the unprivileged service identity. Qualification then uses independent GPU telemetry. Do not grant `CAP_PERFMON` or run Ollama as root without separate approval.
+
+To roll back Vulkan configuration, restore the ROCm profile and redeploy the accepted previous revision if needed. Leave the Vulkan packages installed unless a later authorized change removes them. Do not remove pre-existing packages, models or the accepted ROCm runtime.
 
 ## Rollback
 

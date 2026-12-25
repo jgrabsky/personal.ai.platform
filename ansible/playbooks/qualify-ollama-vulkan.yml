@@ -1,0 +1,44 @@
+---
+- name: Qualify Vulkan GPU inference without changing the runtime
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: true
+  vars:
+    ansible_become: true
+    ollama_private_dir: "{{ lookup('ansible.builtin.env', 'PLATFORM_PRIVATE_DIR') | default('/srv/platform/controller/private', true) }}"
+    ollama_expected_file: "{{ ollama_private_dir }}/expected.yml"
+    ollama_helper: "{{ playbook_dir }}/../../ops/platform_ollama.py"
+  tasks:
+    - name: Confirm privilege escalation
+      ansible.builtin.command:
+        argv:
+          - id
+          - -u
+      register: ollama_become_uid
+      changed_when: false
+      check_mode: false
+
+    - name: Require root for privileged Ollama tasks
+      ansible.builtin.assert:
+        that:
+          - ollama_become_uid.stdout == "0"
+        fail_msg: Privilege escalation did not take effect. Privileged Ollama tasks must run as root.
+
+    - name: Run the explicit Vulkan runtime qualification check
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ ollama_helper }}"
+          - qualify-runtime
+          - --expected
+          - "{{ ollama_expected_file }}"
+          - --profile
+          - ollama-vulkan
+      register: ollama_qualify
+      changed_when: false
+      check_mode: false
+
+    - name: Show qualification result
+      ansible.builtin.debug:
+        var: ollama_qualify.stdout_lines

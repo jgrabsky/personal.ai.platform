@@ -6,6 +6,6 @@ The OS comes from verified media. Keep Ansible narrowly scoped to the installed 
 2. Bootstrap the local controller from an approved Git commit.
 3. Run read-only validation. Missing or unexpected mounts fail closed.
 4. Apply managed configuration twice and confirm the second run makes no changes.
-5. Install the pinned Ollama ROCm runtime on `/srv/ai`. Acquire approved models separately. Qualify GPU inference with the explicit runtime check. Keep additional frameworks and the shared NTFS model store in later workstreams.
+5. Install the pinned Ollama runtime on `/srv/ai`. Ordinary deployment keeps the ROCm profile. Acquire approved models separately. Qualify GPU inference with the explicit runtime check. Switch to the Vulkan profile only through the managed operator action, then restore ROCm. Keep additional frameworks and the shared NTFS model store in later workstreams.
 
 Current architecture is in [architecture](architecture.md). Historical rebuild notes, including deferred inference and application checks, are in [history/rebuild.md](history/rebuild.md).

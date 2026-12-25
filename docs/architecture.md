@@ -25,7 +25,7 @@ Infrastructure-as-code in this repository is limited to Personal AI Platform inf
 
 Applications that consume the platform keep independent repositories and infrastructure definitions.
 
-This increment manages the pinned Ollama ROCm runtime on native `/srv/ai` storage. Additional inference frameworks remain independent later work. Routine playbooks never partition or format disks. Model acquisition and explicit GPU qualification are separate operator actions and are not part of ordinary deployment.
+This increment manages the pinned Ollama runtime on native `/srv/ai` storage. ROCm remains the default production profile. Vulkan is an independently selectable alternate profile that uses the same installation, model store and loopback service. Ordinary deployment restores the ROCm profile. Additional inference frameworks remain independent later work. Routine playbooks never partition or format disks. Model acquisition, backend switching and explicit GPU qualification are separate operator actions and are not part of ordinary deployment.
 
 The reusable implementation checks mount presence, filesystem type, independence from root, reviewed identity, and both device and usable capacity. Host-specific identities and capacities stay outside Git.
 

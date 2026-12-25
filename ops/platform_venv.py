@@ -78,6 +78,11 @@ def verify_environment(venv_dir: pathlib.Path, checkout: pathlib.Path) -> None:
         "acquire-ollama-model.yml",
         "rollback-ollama.yml",
         "qualify-ollama-rocm.yml",
+        "qualify-ollama-vulkan.yml",
+        "switch-ollama-profile.yml",
+        "validate-ollama-vulkan-env.yml",
+        "observe-ollama-backend.yml",
+        "enable-ollama-vulkan.yml",
     ):
         syntax = subprocess.run(
             [str(playbook), "--syntax-check", str(checkout / "ansible" / "playbooks" / name)],

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Pinned Ollama ROCm runtime and model acquisition helpers.
+"""Pinned Ollama runtime, backend profiles and model acquisition helpers.
 
 Production commands inspect live storage and refuse test path overrides.
 Model acquisition is a separate command from ordinary runtime installation.
+Ordinary deployment keeps the ROCm profile. Vulkan is an explicit alternate profile.
 """
 
 from __future__ import annotations
@@ -14,8 +15,11 @@ import os
 import pathlib
 import re
 import shutil
+import statistics
 import subprocess
 import sys
+import threading
+import time
 import urllib.error
 import urllib.request
 from typing import Any
@@ -31,6 +35,34 @@ TEST_OVERRIDE_VARS = (
 )
 GITHUB_PREFIX = "https://github.com/ollama/ollama/releases/download/"
 MARKER_NAME = ".platform-install.json"
+PROFILE_ROCM = "ollama-rocm"
+PROFILE_VULKAN = "ollama-vulkan"
+ALLOWED_PROFILES = (PROFILE_ROCM, PROFILE_VULKAN)
+PROFILE_PATH = pathlib.Path("/srv/platform/controller/managed/ollama-profile")
+VULKAN_DEVICE_PATH = pathlib.Path("/srv/platform/controller/managed/ollama-vulkan-device")
+VULKAN_PACKAGES = ("libvulkan1", "mesa-vulkan-drivers", "vulkan-tools")
+SOFTWARE_VULKAN_RE = re.compile(r"llvmpipe|lavapipe|swiftshader|software rasterizer", re.I)
+AMD_VULKAN_RE = re.compile(r"8060S|RADV|AMD Radeon", re.I)
+TEST_A_PROMPT = "What is 2+2? Reply with only the number."
+TEST_B_PROMPT = (
+    "Write Unreal Engine 5.8 C++ for a bounded inventory resource transfer.\n"
+    "Requirements:\n"
+    "- Provide a UCLASS component method that transfers an integer quantity of a resource "
+    "from a source inventory to a destination inventory.\n"
+    "- Reject invalid UObject pointers.\n"
+    "- Reject a null source or destination.\n"
+    "- Reject self-transfer.\n"
+    "- Validate destination capacity before mutating state.\n"
+    "- Prevent integer overflow when adding to the destination or subtracting from the source.\n"
+    "- Apply source and destination changes atomically.\n"
+    "- If the transfer fails, leave both inventories unchanged.\n"
+    "Reply with C++ header and source only."
+)
+OBSERVE_OPTIONS = {
+    "num_ctx": 32768,
+    "num_predict": 16384,
+    "temperature": 0,
+}
 
 
 class OllamaError(Exception):
@@ -119,6 +151,14 @@ def validate_pins(pins: dict[str, Any]) -> None:
             raise OllamaError("Ollama paths must stay beneath /srv/ai")
     if "/mnt/models" in json.dumps(pins):
         raise OllamaError("This increment must not use the shared NTFS model store")
+    if str(pins.get("ollama_default_profile") or "") != PROFILE_ROCM:
+        raise OllamaError("Ordinary deployment must keep the ROCm profile as the default")
+    profiles = pins.get("ollama_profiles")
+    if not isinstance(profiles, list) or tuple(profiles) != ALLOWED_PROFILES:
+        raise OllamaError("Ollama profiles must be the explicit ROCm and Vulkan pair")
+    packages = pins.get("ollama_vulkan_packages")
+    if not isinstance(packages, list) or tuple(packages) != VULKAN_PACKAGES:
+        raise OllamaError("Vulkan package pins must stay limited to the Ubuntu loader, Mesa drivers and tools")
 
 
 def sha256_file(path: pathlib.Path) -> str:
@@ -207,6 +247,16 @@ def find_rocm_dir(libraries: pathlib.Path) -> pathlib.Path | None:
     return candidates[0] if candidates else None
 
 
+def find_vulkan_lib(libraries: pathlib.Path) -> pathlib.Path | None:
+    if not libraries.is_dir():
+        return None
+    direct = libraries / "vulkan" / "libggml-vulkan.so"
+    if direct.is_file():
+        return direct
+    matches = sorted(libraries.rglob("libggml-vulkan.so"))
+    return matches[0] if matches else None
+
+
 def runtime_complete(pins: dict[str, Any]) -> bool:
     directory = version_dir(pins)
     binary = directory / "bin" / "ollama"
@@ -224,6 +274,7 @@ def runtime_complete(pins: dict[str, Any]) -> bool:
         and os.access(binary, os.X_OK)
         and libraries.is_dir()
         and find_rocm_dir(libraries) is not None
+        and find_vulkan_lib(libraries) is not None
     )
 
 
@@ -321,6 +372,8 @@ def validate_extracted_runtime(directory: pathlib.Path, version: str) -> None:
         raise OllamaError("Extracted runtime is missing lib/ollama")
     if find_rocm_dir(libraries) is None:
         raise OllamaError("Extracted runtime is missing bundled ROCm libraries")
+    if find_vulkan_lib(libraries) is None:
+        raise OllamaError("Extracted runtime is missing the bundled Vulkan library")
     probe = run([str(binary), "--version"])
     output = (probe.stdout + probe.stderr).strip()
     if probe.returncode != 0 or version not in output:
@@ -572,6 +625,10 @@ def validate_service(pins: dict[str, Any]) -> list[str]:
     if rocm is None:
         raise OllamaError("Bundled ROCm libraries are missing")
     messages.append("Bundled ROCm libraries present")
+    vulkan_lib = find_vulkan_lib(version_dir(pins) / "lib" / "ollama")
+    if vulkan_lib is None:
+        raise OllamaError("Bundled Vulkan library is missing")
+    messages.append("Bundled Vulkan library present")
     listeners = run(["ss", "-ltn"])
     if listeners.returncode != 0:
         raise OllamaError("Unable to inspect listeners")
@@ -586,13 +643,22 @@ def validate_service(pins: dict[str, Any]) -> list[str]:
 
 
 ROCM_DISCOVERY_RE = re.compile(r"library=ROCm\b")
+VULKAN_DISCOVERY_RE = re.compile(r"library=Vulkan\b")
 CPU_COMPUTE_RE = re.compile(r"library=cpu\b")
 FORCED_LLM_LIBRARY_RE = re.compile(r"OLLAMA_LLM_LIBRARY:([^\s\]]*)")
+OFFLOAD_RE = re.compile(r"offloaded\s+(\d+)/(\d+)\s+layers", re.I)
+ENV_ASSIGN_RE = re.compile(r"(?:^|\s)([A-Z0-9_]+)=([^\s]*)")
 
 
 def classify_discovery(journal: str) -> str:
-    if ROCM_DISCOVERY_RE.search(journal):
+    has_rocm = bool(ROCM_DISCOVERY_RE.search(journal))
+    has_vulkan = bool(VULKAN_DISCOVERY_RE.search(journal))
+    if has_rocm and has_vulkan:
+        return "mixed"
+    if has_rocm:
         return "rocm"
+    if has_vulkan:
+        return "vulkan"
     if CPU_COMPUTE_RE.search(journal):
         return "cpu"
     return "unknown"
@@ -629,6 +695,373 @@ def classify_inference(size: int, size_vram: int) -> str:
     if size > 0 and size_vram < int(size * 0.9):
         return "partial"
     return "gpu"
+
+
+def parse_environment(environment: str) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for match in ENV_ASSIGN_RE.finditer(environment):
+        values[match.group(1)] = match.group(2)
+    return values
+
+
+def require_profile_name(profile: str) -> str:
+    if profile not in ALLOWED_PROFILES:
+        raise OllamaError(f"Unsupported Ollama backend profile: {profile}")
+    return profile
+
+
+def read_active_profile(path: pathlib.Path | None = None) -> str:
+    profile_path = path or PROFILE_PATH
+    if not profile_path.is_file():
+        return PROFILE_ROCM
+    value = profile_path.read_text(encoding="utf-8").strip()
+    return require_profile_name(value)
+
+
+def parse_vulkaninfo_summary(text: str) -> list[dict[str, str]]:
+    devices: list[dict[str, str]] = []
+    current: dict[str, str] | None = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        header = re.match(r"GPU(\d+):$", line)
+        if header:
+            if current is not None:
+                devices.append(current)
+            current = {"index": header.group(1)}
+            continue
+        if current is None or "=" not in line:
+            continue
+        key, value = [part.strip() for part in line.split("=", 1)]
+        current[key] = value
+    if current is not None:
+        devices.append(current)
+    return devices
+
+
+def classify_vulkan_device(device: dict[str, str]) -> str:
+    blob = " ".join(str(value) for value in device.values())
+    driver = str(device.get("driverName") or device.get("driverID") or "")
+    device_type = str(device.get("deviceType") or "")
+    if SOFTWARE_VULKAN_RE.search(blob) or "CPU" in device_type:
+        return "software"
+    if AMD_VULKAN_RE.search(blob) and ("radv" in driver.lower() or "RADV" in blob or "8060S" in blob):
+        return "amd-hardware"
+    if "PHYSICAL_DEVICE_TYPE" in device_type or device.get("deviceName"):
+        return "other-hardware"
+    return "unknown"
+
+
+def select_amd_vulkan_device(devices: list[dict[str, str]]) -> dict[str, str]:
+    hardware = [device for device in devices if classify_vulkan_device(device) == "amd-hardware"]
+    named = [device for device in hardware if "8060S" in " ".join(device.values())]
+    chosen = named or hardware
+    if not chosen:
+        software = [device for device in devices if classify_vulkan_device(device) == "software"]
+        if software and not hardware:
+            raise OllamaError("Vulkan discovery found only a software device")
+        raise OllamaError("Vulkan discovery did not find the physical AMD Radeon 8060S")
+    if len(chosen) > 1 and not named:
+        raise OllamaError("Vulkan discovery found multiple AMD devices without a unique 8060S match")
+    return chosen[0]
+
+
+def package_versions(names: tuple[str, ...] = VULKAN_PACKAGES) -> dict[str, str]:
+    versions: dict[str, str] = {}
+    for name in names:
+        result = run(["dpkg-query", "-W", "-f=${Package} ${Version} ${Status}", name])
+        if result.returncode != 0 or "install ok installed" not in result.stdout:
+            raise OllamaError(f"Required Vulkan package is not installed: {name}")
+        versions[name] = result.stdout.split()[1]
+    return versions
+
+
+def vulkaninfo_summary(user: str | None = None) -> str:
+    argv = ["vulkaninfo", "--summary"]
+    if user:
+        argv = ["runuser", "-u", user, "--", *argv]
+    result = run(argv)
+    output = (result.stdout or "") + (result.stderr or "")
+    if result.returncode != 0 and "GPU0:" not in output:
+        raise OllamaError(output.strip() or "vulkaninfo --summary failed")
+    if "GPU0:" not in output:
+        raise OllamaError("vulkaninfo --summary did not report a Vulkan device")
+    return output
+
+
+def validate_vulkan_environment(pins: dict[str, Any]) -> list[str]:
+    messages: list[str] = []
+    versions = package_versions()
+    for name, version in versions.items():
+        messages.append(f"Package {name}: {version}")
+    libraries = version_dir(pins) / "lib" / "ollama"
+    vulkan_lib = find_vulkan_lib(libraries)
+    if vulkan_lib is None:
+        raise OllamaError("Bundled Vulkan library is missing")
+    messages.append(f"Bundled Vulkan library: {vulkan_lib.name}")
+    loader = run(["ldconfig", "-p"])
+    if "libvulkan.so.1" not in (loader.stdout or ""):
+        raise OllamaError("Vulkan loader libvulkan.so.1 is unavailable")
+    messages.append("Vulkan loader is available")
+    linked = run(["ldd", str(vulkan_lib)])
+    linked_text = (linked.stdout or "") + (linked.stderr or "")
+    if "libvulkan.so.1" not in linked_text:
+        raise OllamaError("Bundled Vulkan library is not linked to the system Vulkan loader")
+    if "not found" in linked_text:
+        raise OllamaError("Bundled Vulkan library has unresolved shared-library dependencies")
+    messages.append("Bundled Vulkan library dependencies resolved")
+    icd_dir = pathlib.Path("/usr/share/vulkan/icd.d")
+    icd_files = list(icd_dir.glob("*")) if icd_dir.is_dir() else []
+    radv = [path.name for path in icd_files if "radeon" in path.name.lower() or "amd" in path.name.lower()]
+    if not radv:
+        raise OllamaError("AMD RADV Vulkan ICD is unavailable")
+    messages.append("AMD RADV ICD present")
+    summary = vulkaninfo_summary(str(pins["ollama_user"]))
+    devices = parse_vulkaninfo_summary(summary)
+    classified = [(device, classify_vulkan_device(device)) for device in devices]
+    hardware = [device for device, kind in classified if kind == "amd-hardware"]
+    software = [device for device, kind in classified if kind == "software"]
+    if software:
+        messages.append("Software Vulkan device present and excluded from acceptance")
+    selected = select_amd_vulkan_device(devices)
+    messages.append(
+        "Physical Vulkan device: "
+        + str(selected.get("deviceName") or "AMD")
+        + f" index {selected.get('index')}"
+    )
+    if not hardware:
+        raise OllamaError("Physical AMD Vulkan hardware was not detected")
+    render = pathlib.Path("/dev/dri/renderD128")
+    access = run(["runuser", "-u", str(pins["ollama_user"]), "--", "test", "-r", str(render)])
+    if access.returncode != 0:
+        raise OllamaError("Ollama service identity cannot read the render device")
+    messages.append("Ollama service identity can access the render device")
+    return messages
+
+
+def select_vulkan_device(pins: dict[str, Any]) -> str:
+    summary = vulkaninfo_summary(str(pins["ollama_user"]))
+    selected = select_amd_vulkan_device(parse_vulkaninfo_summary(summary))
+    index = str(selected.get("index") or "")
+    if not index.isdigit():
+        raise OllamaError("Selected Vulkan device index is invalid")
+    return index
+
+
+def validate_profile_environment(profile: str, environment: str) -> list[str]:
+    require_profile_name(profile)
+    values = parse_environment(environment)
+    messages: list[str] = []
+    if values.get("OLLAMA_HOST") != "127.0.0.1:11434":
+        raise OllamaError("Ollama listener must remain loopback-only")
+    if values.get("OLLAMA_NO_CLOUD") != "1":
+        raise OllamaError("Ollama cloud functionality must remain disabled")
+    if values.get("OLLAMA_MAX_LOADED_MODELS") != "1" or values.get("OLLAMA_NUM_PARALLEL") != "1":
+        raise OllamaError("Ollama must keep one loaded model and one parallel request")
+    if "OLLAMA_LLM_LIBRARY" in values:
+        raise OllamaError("Ollama service forces OLLAMA_LLM_LIBRARY")
+    if profile == PROFILE_ROCM:
+        if values.get("OLLAMA_VULKAN") != "0":
+            raise OllamaError("ROCm profile must disable Vulkan discovery")
+        if values.get("ROCR_VISIBLE_DEVICES") == "-1":
+            raise OllamaError("ROCm profile must not hide AMD ROCm devices")
+        messages.append("ROCm profile environment is active")
+        return messages
+    if values.get("OLLAMA_VULKAN") != "1":
+        raise OllamaError("Vulkan profile must enable Vulkan discovery")
+    if values.get("OLLAMA_IGPU_ENABLE") != "1":
+        raise OllamaError("Vulkan profile must enable the integrated GPU")
+    if values.get("ROCR_VISIBLE_DEVICES") != "-1":
+        raise OllamaError("Vulkan profile must hide ROCm devices so HIP cannot override Vulkan")
+    visible = values.get("GGML_VK_VISIBLE_DEVICES")
+    if visible is None or not visible.isdigit():
+        raise OllamaError("Vulkan profile must select the AMD Vulkan device explicitly")
+    messages.append(f"Vulkan profile environment is active on device {visible}")
+    return messages
+
+
+def journal_identifies_amd_vulkan(journal: str) -> bool:
+    return bool(VULKAN_DISCOVERY_RE.search(journal) and AMD_VULKAN_RE.search(journal))
+
+
+def journal_identifies_software_vulkan(journal: str) -> bool:
+    return bool(SOFTWARE_VULKAN_RE.search(journal))
+
+
+def offloaded_layers(journal: str) -> tuple[int, int] | None:
+    match = OFFLOAD_RE.search(journal)
+    if match is None:
+        return None
+    return int(match.group(1)), int(match.group(2))
+
+
+def runner_maps() -> str:
+    pid = service_main_pid()
+    children = run(["pgrep", "-P", pid])
+    pids = [pid] + [item for item in (children.stdout or "").split() if item]
+    texts: list[str] = []
+    for item in pids:
+        maps = pathlib.Path(f"/proc/{item}/maps")
+        if maps.is_file():
+            texts.append(maps.read_text(encoding="utf-8", errors="replace"))
+    return "\n".join(texts)
+
+
+def classify_loaded_backend(maps: str) -> str:
+    has_vulkan = "libggml-vulkan.so" in maps or "libvulkan.so" in maps
+    has_rocm = "libggml-hip.so" in maps or "libamdhip" in maps
+    if has_vulkan and has_rocm:
+        return "mixed"
+    if has_vulkan:
+        return "vulkan"
+    if has_rocm:
+        return "rocm"
+    return "unknown"
+
+
+def read_int_file(path: pathlib.Path) -> int | None:
+    try:
+        return int(path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+
+
+def drm_card_device() -> pathlib.Path | None:
+    drm = pathlib.Path("/sys/class/drm")
+    if not drm.is_dir():
+        return None
+    for card in sorted(drm.glob("card[0-9]")):
+        device = card / "device"
+        if (device / "gpu_busy_percent").is_file() or (device / "mem_info_vram_used").is_file():
+            return device
+    return None
+
+
+def sample_telemetry() -> dict[str, int | None]:
+    sample: dict[str, int | None] = {
+        "gpu_busy_percent": None,
+        "vram_used_bytes": None,
+        "gtt_used_bytes": None,
+        "mem_available_kib": None,
+        "swap_used_kib": None,
+        "gpu_temp_millicelsius": None,
+        "gpu_power_microwatts": None,
+    }
+    device = drm_card_device()
+    if device is not None:
+        sample["gpu_busy_percent"] = read_int_file(device / "gpu_busy_percent")
+        sample["vram_used_bytes"] = read_int_file(device / "mem_info_vram_used")
+        sample["gtt_used_bytes"] = read_int_file(device / "mem_info_gtt_used")
+        hwmon = device / "hwmon"
+        if hwmon.is_dir():
+            for node in sorted(hwmon.glob("hwmon*")):
+                temp = read_int_file(node / "temp1_input")
+                power = read_int_file(node / "power1_average")
+                if temp is not None:
+                    sample["gpu_temp_millicelsius"] = temp
+                if power is not None:
+                    sample["gpu_power_microwatts"] = power
+                if temp is not None or power is not None:
+                    break
+    meminfo = pathlib.Path("/proc/meminfo")
+    if meminfo.is_file():
+        values = {}
+        for line in meminfo.read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0].endswith(":"):
+                try:
+                    values[parts[0][:-1]] = int(parts[1])
+                except ValueError:
+                    continue
+        sample["mem_available_kib"] = values.get("MemAvailable")
+        swap_total = values.get("SwapTotal")
+        swap_free = values.get("SwapFree")
+        if swap_total is not None and swap_free is not None:
+            sample["swap_used_kib"] = swap_total - swap_free
+    return sample
+
+
+class TelemetrySampler:
+    def __init__(self) -> None:
+        self.samples: list[dict[str, int | None]] = []
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            self.samples.append(sample_telemetry())
+            self._stop.wait(0.5)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> dict[str, int | None]:
+        self._stop.set()
+        self._thread.join(timeout=2)
+        summary: dict[str, int | None] = {
+            "peak_gpu_busy_percent": None,
+            "peak_vram_used_bytes": None,
+            "peak_gtt_used_bytes": None,
+            "min_mem_available_kib": None,
+            "peak_swap_used_kib": None,
+            "peak_gpu_temp_millicelsius": None,
+            "peak_gpu_power_microwatts": None,
+        }
+        mapping = {
+            "peak_gpu_busy_percent": ("gpu_busy_percent", max),
+            "peak_vram_used_bytes": ("vram_used_bytes", max),
+            "peak_gtt_used_bytes": ("gtt_used_bytes", max),
+            "min_mem_available_kib": ("mem_available_kib", min),
+            "peak_swap_used_kib": ("swap_used_kib", max),
+            "peak_gpu_temp_millicelsius": ("gpu_temp_millicelsius", max),
+            "peak_gpu_power_microwatts": ("gpu_power_microwatts", max),
+        }
+        for dest, (source, reducer) in mapping.items():
+            values = [sample[source] for sample in self.samples if sample.get(source) is not None]
+            if values:
+                summary[dest] = reducer(values)  # type: ignore[arg-type]
+        return summary
+
+
+def classify_execution(
+    profile: str,
+    journal: str,
+    size: int,
+    size_vram: int,
+    maps: str,
+    telemetry: dict[str, int | None],
+) -> str:
+    discovery = classify_discovery(journal)
+    backend = classify_loaded_backend(maps)
+    busy = telemetry.get("peak_gpu_busy_percent") or 0
+    layers = offloaded_layers(journal)
+    if journal_identifies_software_vulkan(journal):
+        return "software-vulkan"
+    if profile == PROFILE_VULKAN:
+        if discovery == "rocm" or backend == "rocm":
+            return "rocm-fallback"
+        if discovery == "cpu" or (size_vram <= 0 and busy <= 0 and backend != "vulkan"):
+            return "cpu-fallback"
+        if discovery != "vulkan" or not journal_identifies_amd_vulkan(journal):
+            return "unverified"
+        if layers is not None and layers[0] == layers[1] and layers[1] > 0:
+            return "full-vulkan-gpu-offload"
+        if size > 0 and size_vram >= int(size * 0.9):
+            return "full-vulkan-gpu-offload"
+        if busy > 0 and backend == "vulkan":
+            if layers is not None and layers[0] < layers[1]:
+                return "partial-vulkan-gpu-offload"
+            return "full-vulkan-gpu-offload" if layers is None or layers[0] == layers[1] else "partial-vulkan-gpu-offload"
+        if size_vram > 0:
+            return "partial-vulkan-gpu-offload"
+        return "unverified"
+    inference = classify_inference(size, size_vram)
+    if discovery == "cpu" or inference == "cpu":
+        return "cpu-fallback"
+    if discovery != "rocm":
+        return "unverified"
+    if inference == "partial":
+        return "partial-rocm-gpu-offload"
+    return "full-rocm-gpu-offload"
 
 
 def service_main_pid() -> str:
@@ -669,64 +1102,268 @@ def api_json(pins: dict[str, Any], path: str, payload: dict[str, Any] | None = N
     return loaded
 
 
-def validate_discovery(pins: dict[str, Any]) -> list[str]:
+def validate_discovery(pins: dict[str, Any], profile: str | None = None) -> list[str]:
+    selected = require_profile_name(profile or read_active_profile())
     messages = validate_service(pins)
     version = api_json(pins, "/api/version")
     if pins["ollama_version"] not in str(version.get("version") or ""):
         raise OllamaError("Local Ollama API did not report the pinned version")
     messages.append("HTTP service is healthy")
     environment = service_environment()
-    if re.search(r"(^|\s)OLLAMA_LLM_LIBRARY=\S+", environment):
-        raise OllamaError("Ollama service forces OLLAMA_LLM_LIBRARY and can skip the bundled ROCm libraries")
-    messages.append("Service environment does not force OLLAMA_LLM_LIBRARY")
+    messages.extend(validate_profile_environment(selected, environment))
     journal = service_journal(service_main_pid())
     forced = forced_llm_library(journal)
     discovery = classify_discovery(journal)
     if forced:
         raise OllamaError(
-            f"Ollama reported OLLAMA_LLM_LIBRARY={forced}; the pinned ROCm profile must leave library selection automatic"
+            f"Ollama reported OLLAMA_LLM_LIBRARY={forced}; backend selection must remain automatic"
         )
+    if selected == PROFILE_ROCM:
+        if discovery == "cpu":
+            raise OllamaError("ROCm profile fell back to CPU-only GPU discovery")
+        if discovery != "rocm":
+            raise OllamaError("Ollama did not report ROCm GPU discovery")
+        messages.append("ROCm GPU discovery succeeded")
+        return messages
+    if discovery == "rocm":
+        raise OllamaError("Vulkan qualification selected ROCm instead of Vulkan")
     if discovery == "cpu":
-        raise OllamaError("ROCm profile fell back to CPU-only GPU discovery")
-    if discovery != "rocm":
-        raise OllamaError("Ollama did not report ROCm GPU discovery")
-    messages.append("ROCm GPU discovery succeeded")
+        raise OllamaError("Vulkan profile fell back to CPU-only GPU discovery")
+    if discovery == "mixed":
+        raise OllamaError("Vulkan profile discovered both ROCm and Vulkan devices")
+    if journal_identifies_software_vulkan(journal):
+        raise OllamaError("Vulkan profile selected a software Vulkan device")
+    if discovery != "vulkan" or not journal_identifies_amd_vulkan(journal):
+        raise OllamaError("Ollama did not report physical AMD Vulkan GPU discovery")
+    messages.append("Vulkan GPU discovery succeeded")
     return messages
 
 
-def qualify_runtime(pins: dict[str, Any], expected: pathlib.Path) -> list[str]:
+def answer_text(payload: dict[str, Any]) -> str:
+    return str(payload.get("response") or "").strip()
+
+
+def qualify_runtime(pins: dict[str, Any], expected: pathlib.Path, profile: str | None = None) -> list[str]:
     require_storage(expected)
-    messages = validate_discovery(pins)
+    selected = require_profile_name(profile or read_active_profile())
+    if read_active_profile() != selected:
+        raise OllamaError("Active Ollama profile does not match the requested qualification profile")
+    messages = validate_discovery(pins, selected)
     fetch_registry_manifest(pins)
     if not installed_model_matches(pins):
         raise OllamaError("Installed model does not match the approved digests")
     tag = str(pins["ollama_model"]["tag"])
+    sampler = TelemetrySampler()
+    sampler.start()
     generated = api_json(
         pins,
         "/api/generate",
         {
             "model": tag,
-            "prompt": "Reply with the single digit 4.",
+            "prompt": TEST_A_PROMPT,
             "stream": False,
-            "options": {"num_predict": 8},
+            "think": "high",
+            "options": {"num_predict": 256, "temperature": 0},
         },
-        timeout=180,
+        timeout=300,
     )
+    telemetry = sampler.stop()
     if not qualification_generated(generated):
         raise OllamaError("Runtime qualification produced an empty response")
+    if answer_text(generated) != "4":
+        raise OllamaError("Runtime qualification did not return the expected basic answer")
     size, size_vram = loaded_model_memory(api_json(pins, "/api/ps"), tag)
-    inference = classify_inference(size, size_vram)
-    if inference == "cpu":
-        raise OllamaError("ROCm profile fell back entirely to CPU execution")
-    if inference != "gpu":
-        raise OllamaError("Runtime qualification did not keep the approved model resident on the GPU")
-    messages.append("GPU inference succeeded")
+    journal = service_journal(service_main_pid())
+    maps = runner_maps()
+    placement = classify_execution(selected, journal, size, size_vram, maps, telemetry)
+    if selected == PROFILE_ROCM:
+        if placement == "cpu-fallback":
+            raise OllamaError("ROCm profile fell back entirely to CPU execution")
+        if placement != "full-rocm-gpu-offload":
+            raise OllamaError("Runtime qualification did not keep the approved model resident on the GPU")
+        messages.append("GPU inference succeeded")
+        messages.append(f"Loaded model VRAM bytes: {size_vram}")
+        messages.append(f"Placement: {placement}")
+        return messages
+    if placement == "rocm-fallback":
+        raise OllamaError("Vulkan qualification executed on ROCm")
+    if placement == "cpu-fallback":
+        raise OllamaError("Vulkan profile fell back entirely to CPU execution")
+    if placement == "software-vulkan":
+        raise OllamaError("Vulkan qualification executed on a software Vulkan device")
+    if placement not in {"full-vulkan-gpu-offload", "partial-vulkan-gpu-offload"}:
+        raise OllamaError("Vulkan execution on the physical AMD GPU was not verified")
+    messages.append("Vulkan inference succeeded")
+    messages.append(f"Placement: {placement}")
     messages.append(f"Loaded model VRAM bytes: {size_vram}")
+    if telemetry.get("peak_gpu_busy_percent") is not None:
+        messages.append(f"Peak GPU busy percent: {telemetry['peak_gpu_busy_percent']}")
+    layers = offloaded_layers(journal)
+    if layers is not None:
+        messages.append(f"Offloaded layers: {layers[0]}/{layers[1]}")
+    if size_vram <= 0:
+        messages.append("Vulkan memory reporting is approximate without additional capabilities")
+    return messages
+
+
+def unload_model(pins: dict[str, Any], tag: str) -> None:
+    api_json(
+        pins,
+        "/api/generate",
+        {"model": tag, "prompt": "", "stream": False, "keep_alive": 0},
+        timeout=120,
+    )
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        payload = api_json(pins, "/api/ps")
+        names = []
+        for model in payload.get("models") or []:
+            if isinstance(model, dict):
+                names.extend([str(model.get("name") or ""), str(model.get("model") or "")])
+        if tag not in names:
+            return
+        time.sleep(1)
+    raise OllamaError("Approved model remained loaded after the unload request")
+
+
+def api_stream(pins: dict[str, Any], path: str, payload: dict[str, Any], timeout: int) -> Any:
+    url = f"http://{pins['ollama_host']}{path}"
+    data = json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(url, data=data, method="POST")
+    request.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            for raw in response:
+                line = raw.decode("utf-8").strip()
+                if line:
+                    loaded = json.loads(line)
+                    if isinstance(loaded, dict):
+                        yield loaded
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        raise OllamaError(f"Local Ollama streaming request failed: {exc}") from exc
+
+
+def observe_request(pins: dict[str, Any], tag: str) -> dict[str, Any]:
+    started = time.monotonic()
+    first_token = None
+    first_visible = None
+    final: dict[str, Any] = {}
+    visible = []
+    thinking = []
+    sampler = TelemetrySampler()
+    sampler.start()
+    for chunk in api_stream(
+        pins,
+        "/api/generate",
+        {
+            "model": tag,
+            "prompt": TEST_B_PROMPT,
+            "stream": True,
+            "think": "high",
+            "options": OBSERVE_OPTIONS,
+        },
+        timeout=7200,
+    ):
+        now = time.monotonic()
+        if first_token is None and (str(chunk.get("response") or "") or str(chunk.get("thinking") or "")):
+            first_token = now
+        if str(chunk.get("thinking") or ""):
+            thinking.append(str(chunk.get("thinking")))
+        if str(chunk.get("response") or ""):
+            if first_visible is None:
+                first_visible = now
+            visible.append(str(chunk.get("response")))
+        if chunk.get("done"):
+            final = chunk
+    telemetry = sampler.stop()
+    elapsed = time.monotonic() - started
+    if not final.get("done"):
+        raise OllamaError("Observation request did not complete")
+    response = "".join(visible)
+    lowered = response.lower()
+    meaningful = ("inventory" in lowered or "resource" in lowered) and (
+        "transfer" in lowered or "capacity" in lowered
+    ) and ("uobject" in lowered or "nullptr" in lowered or "null" in lowered)
+    prompt_eval_count = int(final.get("prompt_eval_count") or 0)
+    prompt_eval_duration = int(final.get("prompt_eval_duration") or 0)
+    eval_count = int(final.get("eval_count") or 0)
+    eval_duration = int(final.get("eval_duration") or 0)
+    load_duration = int(final.get("load_duration") or 0)
+    return {
+        "load_duration_ns": load_duration,
+        "ttft_s": None if first_token is None else round(first_token - started, 3),
+        "first_visible_s": None if first_visible is None else round(first_visible - started, 3),
+        "prompt_tokens": prompt_eval_count,
+        "prompt_tokens_per_s": None
+        if prompt_eval_duration <= 0
+        else round(prompt_eval_count / (prompt_eval_duration / 1_000_000_000), 3),
+        "generated_tokens": eval_count,
+        "generation_tokens_per_s": None
+        if eval_duration <= 0
+        else round(eval_count / (eval_duration / 1_000_000_000), 3),
+        "elapsed_s": round(elapsed, 3),
+        "done_reason": str(final.get("done_reason") or ""),
+        "visible_chars": len(response),
+        "thinking_chars": len("".join(thinking)),
+        "meaningful_cpp": meaningful,
+        "truncated": str(final.get("done_reason") or "") == "length",
+        "telemetry": telemetry,
+        "response_sha256": sha256_bytes(response.encode("utf-8")),
+    }
+
+
+def median_or_none(values: list[float | None]) -> float | None:
+    present = [value for value in values if value is not None]
+    if not present:
+        return None
+    return float(statistics.median(present))
+
+
+def observe_backend(pins: dict[str, Any], expected: pathlib.Path, profile: str) -> list[str]:
+    require_storage(expected)
+    selected = require_profile_name(profile)
+    messages = qualify_runtime(pins, expected, selected)
+    tag = str(pins["ollama_model"]["tag"])
+    unload_model(pins, tag)
+    observations = []
+    for label in ("cold", "warm-1", "warm-2"):
+        if label != "cold":
+            loaded = api_json(pins, "/api/ps")
+            names = []
+            for model in loaded.get("models") or []:
+                if isinstance(model, dict):
+                    names.extend([str(model.get("name") or ""), str(model.get("model") or "")])
+            if tag not in names:
+                raise OllamaError("Warm observation did not reuse the loaded model")
+        result = observe_request(pins, tag)
+        result["label"] = label
+        observations.append(result)
+        if not result["meaningful_cpp"]:
+            raise OllamaError("Observation did not produce meaningful C++ output")
+    warm = [item for item in observations if str(item["label"]).startswith("warm")]
+    summary = {
+        "profile": selected,
+        "model": tag,
+        "observations": [
+            {key: value for key, value in item.items() if key != "telemetry"} | {"telemetry": item["telemetry"]}
+            for item in observations
+        ],
+        "warm_median_generation_tokens_per_s": median_or_none(
+            [item.get("generation_tokens_per_s") for item in warm]
+        ),
+        "warm_median_elapsed_s": median_or_none([item.get("elapsed_s") for item in warm]),
+        "prompt_cache_effect": any(
+            (observations[0].get("prompt_tokens_per_s") or 0) * 1.2
+            < (item.get("prompt_tokens_per_s") or 0)
+            for item in warm
+        ),
+    }
+    messages.append(json.dumps(summary, indent=2))
     return messages
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Pinned Ollama ROCm operations")
+    parser = argparse.ArgumentParser(description="Pinned Ollama runtime and backend profile operations")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("pins")
     install = sub.add_parser("install")
@@ -741,8 +1378,17 @@ def main(argv: list[str] | None = None) -> int:
     validate.add_argument("--expected", required=True)
     discovery = sub.add_parser("validate-discovery")
     discovery.add_argument("--expected", required=True)
+    discovery.add_argument("--profile", choices=ALLOWED_PROFILES)
     qualify = sub.add_parser("qualify-runtime")
     qualify.add_argument("--expected", required=True)
+    qualify.add_argument("--profile", choices=ALLOWED_PROFILES)
+    observe = sub.add_parser("observe-backend")
+    observe.add_argument("--expected", required=True)
+    observe.add_argument("--profile", required=True, choices=ALLOWED_PROFILES)
+    vulkan_env = sub.add_parser("validate-vulkan-env")
+    vulkan_env.add_argument("--expected", required=True)
+    sub.add_parser("select-vulkan-device")
+    sub.add_parser("active-profile")
     verify_model = sub.add_parser("verify-model")
     args = parser.parse_args(argv)
     try:
@@ -755,6 +1401,7 @@ def main(argv: list[str] | None = None) -> int:
                     "artifacts": pins["ollama_artifacts"],
                     "model": pins["ollama_model"]["tag"],
                     "manifest_sha256": pins["ollama_model"]["manifest_sha256"],
+                    "default_profile": pins["ollama_default_profile"],
                 },
                 sys.stdout,
                 indent=2,
@@ -778,14 +1425,33 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "validate-discovery":
             require_storage(pathlib.Path(args.expected))
-            for message in validate_discovery(pins):
+            profile = args.profile or read_active_profile()
+            for message in validate_discovery(pins, profile):
                 print(message)
-            print("Ollama ROCm discovery validation passed")
+            print(f"Ollama {profile} discovery validation passed")
             return 0
         if args.command == "qualify-runtime":
-            for message in qualify_runtime(pins, pathlib.Path(args.expected)):
+            profile = args.profile or read_active_profile()
+            for message in qualify_runtime(pins, pathlib.Path(args.expected), profile):
                 print(message)
-            print("Ollama ROCm runtime qualification passed")
+            print(f"Ollama {profile} runtime qualification passed")
+            return 0
+        if args.command == "observe-backend":
+            for message in observe_backend(pins, pathlib.Path(args.expected), args.profile):
+                print(message)
+            print(f"Ollama {args.profile} matched observation passed")
+            return 0
+        if args.command == "validate-vulkan-env":
+            require_storage(pathlib.Path(args.expected))
+            for message in validate_vulkan_environment(pins):
+                print(message)
+            print("Vulkan environment validation passed")
+            return 0
+        if args.command == "select-vulkan-device":
+            print(select_vulkan_device(pins))
+            return 0
+        if args.command == "active-profile":
+            print(read_active_profile())
             return 0
         fetch_registry_manifest(pins)
         if not installed_model_matches(pins):
