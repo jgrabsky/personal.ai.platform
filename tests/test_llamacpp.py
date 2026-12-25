@@ -178,6 +178,14 @@ class ClassificationTest(unittest.TestCase):
                 self.assertEqual(platform_llamacpp.llamacpp_group_id(pins), 4242)
             lookup.assert_called_once_with("llamacpp")
 
+    def test_model_exposure_closes_ollama_store_listings(self) -> None:
+        helper = (ROOT / "ops" / "platform_llamacpp.py").read_text(encoding="utf-8")
+        self.assertIn("os.chmod(manifests, 0o750)", helper)
+        self.assertIn("os.chmod(blobs, 0o750)", helper)
+        self.assertIn("os.chmod(weight, 0o640)", helper)
+        self.assertIn('store / "manifests"', helper)
+        self.assertIn("weight.parent", helper)
+
 
 class ArchitectureAndRecoveryTest(unittest.TestCase):
     def test_service_unit_is_loopback_and_backend_specific(self) -> None:

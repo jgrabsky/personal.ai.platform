@@ -687,23 +687,41 @@ def require_acl(path: pathlib.Path, spec: str) -> None:
         raise LlamaCppError(detail or f"Unable to set ACL {spec} on {path}")
 
 
+def restrict_ollama_store(store: pathlib.Path, weight: pathlib.Path) -> None:
+    manifests = store / "manifests"
+    blobs = weight.parent
+    if not manifests.is_dir():
+        raise LlamaCppError("Ollama manifests directory is missing")
+    os.chmod(store, 0o750)
+    os.chmod(manifests, 0o750)
+    os.chmod(blobs, 0o750)
+    os.chmod(weight, 0o640)
+
+
+def llamacpp_can_list(user: str, path: pathlib.Path) -> bool:
+    listing = run(["runuser", "-u", user, "--", "ls", str(path)])
+    return listing.returncode == 0
+
+
 def expose_model(pins: dict[str, Any]) -> str:
     verify_model(pins)
     model = pins["llamacpp_model"]
     weight = ollama_blob_path(str(model["weight_sha256"]))
     model_dir = pathlib.Path(str(pins["llamacpp_model_dir"]))
     link = pathlib.Path(str(pins["llamacpp_model_link"]))
+    store = pathlib.Path(str(load_ollama_pins()["ollama_models_dir"]))
     model_dir.mkdir(parents=True, exist_ok=True)
     os.chown(model_dir, 0, llamacpp_group_id(pins))
     os.chmod(model_dir, 0o750)
     for parent in (
         pathlib.Path("/srv/ai/models"),
         model_dir,
-        weight.parent.parent,
+        store,
         weight.parent,
     ):
         require_acl(parent, f"u:{pins['llamacpp_user']}:x")
     require_acl(weight, f"u:{pins['llamacpp_user']}:r")
+    restrict_ollama_store(store, weight)
     if link.exists() or link.is_symlink():
         link.unlink()
     link.symlink_to(weight)
@@ -711,9 +729,11 @@ def expose_model(pins: dict[str, Any]) -> str:
     access = run(["runuser", "-u", str(pins["llamacpp_user"]), "--", "test", "-r", str(link)])
     if access.returncode != 0:
         raise LlamaCppError("llama.cpp service identity cannot read the approved GGUF")
-    store = pathlib.Path(str(load_ollama_pins()["ollama_models_dir"]))
-    listing = run(["runuser", "-u", str(pins["llamacpp_user"]), "--", "ls", str(store / "manifests")])
-    if listing.returncode == 0:
+    user = str(pins["llamacpp_user"])
+    if any(
+        llamacpp_can_list(user, path)
+        for path in (store, store / "manifests", weight.parent)
+    ):
         raise LlamaCppError("llama.cpp identity has unrestricted access to the Ollama model store")
     return "CHANGED approved GGUF exposed read-only"
 
