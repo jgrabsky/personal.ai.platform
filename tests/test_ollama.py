@@ -220,6 +220,8 @@ class GpuFallbackTest(unittest.TestCase):
             text = (ROOT / relative).read_text(encoding="utf-8")
             self.assertIn("id", text)
             self.assertIn('ollama_become_uid.stdout == "0"', text)
+            privilege = text.split("Confirm privilege escalation", 1)[1].split("Require root for privileged Ollama tasks", 1)[0]
+            self.assertIn("check_mode: false", privilege)
 
     def test_privileged_playbooks_override_inventory_become_false(self) -> None:
         example = (ROOT / "ansible" / "inventory" / "localhost.example.yml").read_text(encoding="utf-8")

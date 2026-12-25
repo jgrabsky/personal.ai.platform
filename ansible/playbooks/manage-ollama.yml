@@ -15,6 +15,7 @@
           - -u
       register: ollama_become_uid
       changed_when: false
+      check_mode: false
 
     - name: Require root for privileged Ollama tasks
       ansible.builtin.assert:
