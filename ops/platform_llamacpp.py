@@ -1846,7 +1846,6 @@ def wait_until_idle(pins: dict[str, Any], timeout_s: float = 30) -> list[str]:
         ollama_ready_for_restore = ollama["state"] in {
             ACTIVITY_INACTIVE,
             ACTIVITY_IDLE,
-            ACTIVITY_RESIDENT,
             ACTIVITY_UNKNOWN,
             ACTIVITY_UNAVAILABLE,
         }
@@ -1872,11 +1871,35 @@ def validate_restore(pins: dict[str, Any]) -> list[str]:
         refuse_if_disruptive(llamacpp, "restore the previous runtime")
     if llamacpp["state"] in {ACTIVITY_UNKNOWN, ACTIVITY_UNAVAILABLE}:
         messages.append("Standalone runtime is unhealthy or unready; restoration may stop the failed startup")
-    if ollama["state"] in {ACTIVITY_ACTIVE, ACTIVITY_QUEUED}:
+    if ollama["state"] in {ACTIVITY_ACTIVE, ACTIVITY_QUEUED, ACTIVITY_RESIDENT}:
         refuse_if_disruptive(ollama, "restore Ollama")
     if ollama["state"] in {ACTIVITY_UNKNOWN, ACTIVITY_UNAVAILABLE}:
         messages.append("Ollama runtime is unhealthy or unready; restoration may recover the failed startup")
     messages.append("Restoration activity checks passed")
+    return messages
+
+
+def release_owned_residency(pins: dict[str, Any]) -> list[str]:
+    messages = ["Releasing owned Ollama residency before restoration"]
+    ollama = ollama_activity()
+    llamacpp = llamacpp_activity(pins)
+    messages.append(f"Ollama activity: {ollama['state']}")
+    messages.append(f"llama.cpp activity: {llamacpp['state']}")
+    if llamacpp["state"] in {ACTIVITY_ACTIVE, ACTIVITY_QUEUED}:
+        refuse_if_disruptive(llamacpp, "release owned Ollama residency")
+    if ollama["state"] in {ACTIVITY_UNKNOWN, ACTIVITY_UNAVAILABLE}:
+        refuse_if_disruptive(ollama, "release owned Ollama residency")
+    if ollama["state"] == ACTIVITY_RESIDENT:
+        from platform_ollama import load_pins as load_ollama_runtime_pins
+        from platform_ollama import unload_model
+
+        ollama_pins = load_ollama_runtime_pins()
+        unload_model(ollama_pins, str(ollama_pins["ollama_model"]["tag"]))
+        messages.append("Released the resident Ollama model after the owned enablement request completed")
+        ollama = ollama_activity()
+        messages.append(f"Ollama activity after release: {ollama['state']}")
+        if ollama["state"] not in {ACTIVITY_INACTIVE, ACTIVITY_IDLE}:
+            refuse_if_disruptive(ollama, "restore after releasing owned residency")
     return messages
 
 
@@ -2028,6 +2051,7 @@ def main(argv: list[str] | None = None) -> int:
     idle.add_argument("--action", default="disrupt the runtime")
     owned = sub.add_parser("prepare-owned-switch")
     owned.add_argument("--profile", required=True, choices=ALLOWED_PROFILES)
+    sub.add_parser("release-owned-residency")
     sub.add_parser("validate-restore")
     idle_wait = sub.add_parser("wait-idle")
     idle_wait.add_argument("--timeout", type=float, default=30)
@@ -2112,6 +2136,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "prepare-owned-switch":
             for message in prepare_owned_switch(pins, args.profile):
+                print(message)
+            return 0
+        if args.command == "release-owned-residency":
+            for message in release_owned_residency(pins):
                 print(message)
             return 0
         if args.command == "validate-restore":

@@ -214,6 +214,14 @@
           ansible.builtin.debug:
             var: llamacpp_vulkan_observe.stdout_lines
       rescue:
+        - name: Release owned Ollama residency after a standalone qualification failure
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ llamacpp_helper }}"
+              - release-owned-residency
+          changed_when: false
+          when: platform_transition_started | bool
         - name: Restore Ollama ROCm after a standalone qualification failure
           ansible.builtin.include_tasks: restore-ollama-rocm.yml
           when: platform_transition_started | bool
@@ -221,6 +229,14 @@
           ansible.builtin.fail:
             msg: Standalone llama.cpp qualification failed. The Ollama ROCm profile was restored.
       always:
+        - name: Release owned Ollama residency before restoring the default profile
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ llamacpp_helper }}"
+              - release-owned-residency
+          changed_when: false
+          when: platform_transition_started | bool
         - name: Restore the default Ollama ROCm profile
           ansible.builtin.include_tasks: restore-ollama-rocm.yml
           when: platform_transition_started | bool

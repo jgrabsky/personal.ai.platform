@@ -439,6 +439,28 @@ class JournalBindingTest(unittest.TestCase):
         unload.assert_called_once()
         self.assertTrue(any("Released the resident Ollama model" in item for item in messages))
 
+    def test_release_owned_residency_unloads_before_restore(self) -> None:
+        pins = platform_llamacpp.load_pins()
+        states = [
+            {"runtime": "ollama", "state": "resident", "detail": "Ollama has a resident model", "limitation": "x"},
+            {"runtime": "ollama", "state": "idle", "detail": "Ollama is active with no resident model", "limitation": ""},
+        ]
+
+        def fake_ollama():
+            return states.pop(0)
+
+        with mock.patch.object(platform_llamacpp, "ollama_activity", side_effect=fake_ollama):
+            with mock.patch.object(
+                platform_llamacpp,
+                "llamacpp_activity",
+                return_value={"runtime": "llamacpp", "state": "inactive", "detail": "", "limitation": ""},
+            ):
+                with mock.patch("platform_ollama.load_pins", return_value={"ollama_model": {"tag": "qwen4"}}):
+                    with mock.patch("platform_ollama.unload_model") as unload:
+                        messages = platform_llamacpp.release_owned_residency(pins)
+        unload.assert_called_once()
+        self.assertTrue(any("Released the resident Ollama model" in item for item in messages))
+
     def test_restore_allows_unready_standalone_startup(self) -> None:
         pins = platform_llamacpp.load_pins()
         with mock.patch.object(
@@ -478,6 +500,46 @@ class JournalBindingTest(unittest.TestCase):
             ):
                 messages = platform_llamacpp.wait_until_idle(pins, timeout_s=1)
         self.assertTrue(any("idle enough" in item for item in messages))
+
+    def test_restore_refuses_resident_ollama(self) -> None:
+        pins = platform_llamacpp.load_pins()
+        with mock.patch.object(
+            platform_llamacpp,
+            "ollama_activity",
+            return_value={
+                "runtime": "ollama",
+                "state": "resident",
+                "detail": "Ollama has a resident model",
+                "limitation": "cannot distinguish generation",
+            },
+        ):
+            with mock.patch.object(
+                platform_llamacpp,
+                "llamacpp_activity",
+                return_value={"runtime": "llamacpp", "state": "inactive", "detail": "", "limitation": ""},
+            ):
+                with self.assertRaises(platform_llamacpp.LlamaCppError):
+                    platform_llamacpp.validate_restore(pins)
+
+    def test_wait_idle_does_not_treat_resident_ollama_as_idle(self) -> None:
+        pins = platform_llamacpp.load_pins()
+        with mock.patch.object(
+            platform_llamacpp,
+            "ollama_activity",
+            return_value={
+                "runtime": "ollama",
+                "state": "resident",
+                "detail": "Ollama has a resident model",
+                "limitation": "cannot distinguish generation",
+            },
+        ):
+            with mock.patch.object(
+                platform_llamacpp,
+                "llamacpp_activity",
+                return_value={"runtime": "llamacpp", "state": "inactive", "detail": "", "limitation": ""},
+            ):
+                with self.assertRaises(platform_llamacpp.LlamaCppError):
+                    platform_llamacpp.wait_until_idle(pins, timeout_s=0.2)
 
     def test_restore_allows_unknown_ollama_startup(self) -> None:
         pins = platform_llamacpp.load_pins()
@@ -569,6 +631,12 @@ class PlaybookContractTest(unittest.TestCase):
         self.assertLess(
             ollama.index("Validate runtime activity before Vulkan enablement"),
             ollama.index("Run Vulkan enablement and restore the ROCm profile"),
+        )
+        self.assertIn("release-owned-residency", enable)
+        self.assertIn("release-owned-residency", ollama)
+        self.assertLess(
+            ollama.index("Release owned Ollama residency before restoring the default ROCm profile"),
+            ollama.index("Restore the default ROCm profile"),
         )
 
     def test_ollama_switch_records_inference_profile(self) -> None:

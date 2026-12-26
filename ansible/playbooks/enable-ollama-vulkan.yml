@@ -234,6 +234,35 @@
           failed_when: false
           when: platform_transition_started | bool
 
+        - name: Release owned Ollama residency after a Vulkan enablement failure
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ llamacpp_helper }}"
+              - release-owned-residency
+          changed_when: false
+          when: platform_transition_started | bool
+
+        - name: Wait until runtime activity is idle before restoring ROCm after failure
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ llamacpp_helper }}"
+              - wait-idle
+              - --timeout
+              - "180"
+          changed_when: false
+          when: platform_transition_started | bool
+
+        - name: Assess runtime activity before restoring ROCm after failure
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ llamacpp_helper }}"
+              - validate-restore
+          changed_when: false
+          when: platform_transition_started | bool
+
         - name: Restore the ROCm profile after a Vulkan enablement failure
           ansible.builtin.include_role:
             name: ollama_rocm
@@ -260,6 +289,35 @@
           ansible.builtin.fail:
             msg: Vulkan enablement failed. The ROCm profile was restored.
       always:
+        - name: Release owned Ollama residency before restoring the default ROCm profile
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ llamacpp_helper }}"
+              - release-owned-residency
+          changed_when: false
+          when: platform_transition_started | bool
+
+        - name: Wait until runtime activity is idle before restoring the default ROCm profile
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ llamacpp_helper }}"
+              - wait-idle
+              - --timeout
+              - "180"
+          changed_when: false
+          when: platform_transition_started | bool
+
+        - name: Assess runtime activity before restoring the default ROCm profile
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ llamacpp_helper }}"
+              - validate-restore
+          changed_when: false
+          when: platform_transition_started | bool
+
         - name: Restore the default ROCm profile
           ansible.builtin.include_role:
             name: ollama_rocm
