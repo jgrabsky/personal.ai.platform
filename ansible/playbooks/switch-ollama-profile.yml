@@ -138,14 +138,6 @@
             name: ollama_rocm
             tasks_from: profile.yml
 
-        - name: Enable and start the Ollama service
-          ansible.builtin.systemd:
-            name: ollama
-            enabled: true
-            state: started
-            daemon_reload: true
-          when: not ansible_check_mode
-
         - name: Recheck runtime activity before applying pending Ollama service changes
           ansible.builtin.command:
             argv:
@@ -155,6 +147,14 @@
               - --profile
               - "{{ ollama_target_profile }}"
           changed_when: false
+          when: not ansible_check_mode
+
+        - name: Enable and start the Ollama service
+          ansible.builtin.systemd:
+            name: ollama
+            enabled: true
+            state: started
+            daemon_reload: true
           when: not ansible_check_mode
 
         - name: Apply pending service changes before validation

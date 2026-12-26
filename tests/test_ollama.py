@@ -224,7 +224,11 @@ class GpuFallbackTest(unittest.TestCase):
     def test_ordinary_deploy_rechecks_activity_before_handler_restart(self) -> None:
         role = (ROOT / "ansible" / "roles" / "ollama_rocm" / "tasks" / "main.yml").read_text(encoding="utf-8")
         self.assertLess(
-            role.index("Recheck runtime activity before applying pending Ollama service changes"),
+            role.index("Recheck runtime activity before restarting Ollama"),
+            role.index("Enable and start the Ollama service"),
+        )
+        self.assertLess(
+            role.index("Enable and start the Ollama service"),
             role.index("Apply pending service changes before validation"),
         )
 

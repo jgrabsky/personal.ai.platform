@@ -472,6 +472,9 @@ def install_runtime(pins: dict[str, Any], expected: pathlib.Path, check: bool) -
         from platform_llamacpp import validate_profile_switch
 
         validate_profile_switch(load_llamacpp_pins(), "ollama-rocm")
+        stop = run(["systemctl", "stop", "ollama"])
+        if stop.returncode != 0:
+            raise OllamaError(stop.stderr.strip() or "Unable to stop Ollama before runtime replacement")
         if target.exists():
             shutil.rmtree(target)
         staging.rename(target)

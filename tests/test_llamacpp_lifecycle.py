@@ -820,12 +820,14 @@ class PlaybookContractTest(unittest.TestCase):
                 if relative.endswith("switch-inference-profile.yml")
                 else "Recheck runtime activity before applying pending Ollama service changes"
             )
-            self.assertLess(block.index(recheck_name), block.index(flush_name))
+            start_name = (
+                "Start the Ollama service"
+                if relative.endswith("switch-inference-profile.yml")
+                else "Enable and start the Ollama service"
+            )
+            self.assertLess(block.index(recheck_name), block.index(start_name))
+            self.assertLess(block.index(start_name), block.index(flush_name))
             if relative.endswith("switch-inference-profile.yml"):
-                self.assertLess(
-                    block.index("Recheck runtime activity before applying pending inference service changes"),
-                    block.index("Start the standalone llama.cpp service"),
-                )
                 self.assertLess(
                     block.index("Start the standalone llama.cpp service"),
                     block.index("Wait for standalone llama.cpp readiness"),

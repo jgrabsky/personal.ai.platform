@@ -102,7 +102,6 @@
     name: llamacpp
     enabled: false
     state: stopped
-  failed_when: false
   when: not ansible_check_mode
 
 - name: Install the pinned llama.cpp runtimes
