@@ -5,7 +5,7 @@
       - "{{ llamacpp_helper }}"
       - wait-idle
       - --timeout
-      - "30"
+      - "180"
   changed_when: false
   when: not ansible_check_mode | default(false)
 

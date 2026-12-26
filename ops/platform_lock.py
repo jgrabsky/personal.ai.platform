@@ -15,7 +15,8 @@ import pathlib
 import sys
 import threading
 import time
-from typing import Any
+from contextlib import contextmanager
+from typing import Any, Iterator
 
 DEFAULT_LOCK_DIR = pathlib.Path("/run/personal-ai-platform")
 DEFAULT_LOCK_NAME = "mutation.lock"
@@ -108,6 +109,34 @@ def current_owner_pid() -> int:
     return os.getppid() if os.getppid() > 1 else os.getpid()
 
 
+@contextmanager
+def mutation_guard(directory: pathlib.Path, timeout_s: float) -> Iterator[None]:
+    if os.name == "nt":
+        yield
+        return
+    import fcntl
+
+    guard = directory / "mutation.guard"
+    fd = os.open(str(guard), os.O_CREAT | os.O_RDWR, 0o644)
+    deadline = time.monotonic() + max(timeout_s, 0)
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise LockError("Platform mutation lock guardian is busy")
+                time.sleep(0.05)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+
+
 def reclaim_stale_lock(path: pathlib.Path, directory: pathlib.Path, expected: dict[str, Any]) -> None:
     stale = directory / f"mutation.stale.{os.getpid()}.{threading.get_ident()}.{time.monotonic_ns()}"
     try:
@@ -143,93 +172,93 @@ def acquire_lock(
     deadline = time.monotonic() + max(timeout_s, 0)
     last_holder = "none"
     while True:
-        existing = read_lock(path)
-        if existing:
-            if existing.get("incomplete"):
-                age_s = time.time() - path.stat().st_mtime if path.exists() else 0
-                if age_s < 5:
-                    last_holder = "incomplete lock publication"
-                    if time.monotonic() >= deadline:
-                        raise LockError(
-                            "Platform mutation lock is held by another operation: " + last_holder
+        with mutation_guard(directory, max(0.1, deadline - time.monotonic())):
+            existing = read_lock(path)
+            if existing:
+                if existing.get("incomplete"):
+                    age_s = time.time() - path.stat().st_mtime if path.exists() else 0
+                    if age_s < 5:
+                        last_holder = "incomplete lock publication"
+                    else:
+                        reclaim_stale_lock(path, directory, existing)
+                        continue
+                else:
+                    holder_pid = int(existing.get("holder_pid") or 0)
+                    existing_owner = int(existing.get("owner_pid") or 0)
+                    existing_token = str(existing.get("token") or "")
+                    alive = owner_alive(existing_owner, str(existing.get("owner_starttime") or "")) or pid_alive(
+                        holder_pid
+                    )
+                    if alive and existing_owner == owner:
+                        return existing
+                    if alive:
+                        last_holder = (
+                            f"token={existing_token or 'unknown'} "
+                            f"owner_pid={existing_owner} holder_pid={holder_pid}"
                         )
-                    time.sleep(0.1)
-                    continue
-                reclaim_stale_lock(path, directory, existing)
-                continue
-            holder_pid = int(existing.get("holder_pid") or 0)
-            existing_owner = int(existing.get("owner_pid") or 0)
-            existing_token = str(existing.get("token") or "")
-            alive = owner_alive(existing_owner, str(existing.get("owner_starttime") or "")) or pid_alive(holder_pid)
-            if alive and existing_owner == owner:
-                return existing
-            if alive:
-                last_holder = (
-                    f"token={existing_token or 'unknown'} "
-                    f"owner_pid={existing_owner} holder_pid={holder_pid}"
-                )
-                if time.monotonic() >= deadline:
-                    raise LockError(
-                        "Platform mutation lock is held by another operation: " + last_holder
-                    )
-                time.sleep(0.1)
-                continue
-            confirmed = read_lock(path)
-            if confirmed == existing:
-                reclaim_stale_lock(path, directory, existing)
-            continue
-        payload = {
-            "token": token,
-            "owner_pid": owner,
-            "owner_starttime": pid_starttime(owner),
-            "holder_pid": os.getpid(),
-            "acquired_monotonic": time.monotonic(),
-        }
-        temporary = directory / f"mutation.{os.getpid()}.{threading.get_ident()}.{time.monotonic_ns()}.publish"
-        temporary.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        if os.name != "nt":
-            os.chmod(temporary, 0o644)
-        try:
-            os.link(str(temporary), str(path))
-        except FileExistsError:
-            try:
-                temporary.unlink()
-            except FileNotFoundError:
-                pass
-            if time.monotonic() >= deadline:
-                raise LockError(
-                    "Platform mutation lock is held by another operation: " + last_holder
-                )
-            time.sleep(0.1)
-            continue
-        except OSError:
-            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
-            try:
-                fd = os.open(str(path), flags, 0o644)
-            except FileExistsError:
+                    else:
+                        confirmed = read_lock(path)
+                        if confirmed == existing:
+                            reclaim_stale_lock(path, directory, existing)
+                        continue
+            else:
+                payload = {
+                    "token": token,
+                    "owner_pid": owner,
+                    "owner_starttime": pid_starttime(owner),
+                    "holder_pid": os.getpid(),
+                    "acquired_monotonic": time.monotonic(),
+                }
+                temporary = directory / f"mutation.{os.getpid()}.{threading.get_ident()}.{time.monotonic_ns()}.publish"
+                temporary.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+                if os.name != "nt":
+                    os.chmod(temporary, 0o644)
                 try:
-                    temporary.unlink()
-                except FileNotFoundError:
-                    pass
-                if time.monotonic() >= deadline:
-                    raise LockError(
-                        "Platform mutation lock is held by another operation: " + last_holder
-                    )
-                time.sleep(0.1)
-                continue
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(payload, handle, indent=2)
-                handle.write("\n")
-        try:
-            temporary.unlink()
-        except FileNotFoundError:
-            pass
-        if os.name != "nt":
-            try:
-                os.chown(path, 0, 0)
-            except OSError:
-                pass
-        return payload
+                    os.link(str(temporary), str(path))
+                except FileExistsError:
+                    try:
+                        temporary.unlink()
+                    except FileNotFoundError:
+                        pass
+                    last_holder = "lock published by another operation"
+                except OSError:
+                    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+                    try:
+                        fd = os.open(str(path), flags, 0o644)
+                    except FileExistsError:
+                        try:
+                            temporary.unlink()
+                        except FileNotFoundError:
+                            pass
+                        last_holder = "lock published by another operation"
+                    else:
+                        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                            json.dump(payload, handle, indent=2)
+                            handle.write("\n")
+                        try:
+                            temporary.unlink()
+                        except FileNotFoundError:
+                            pass
+                        if os.name != "nt":
+                            try:
+                                os.chown(path, 0, 0)
+                            except OSError:
+                                pass
+                        return payload
+                else:
+                    try:
+                        temporary.unlink()
+                    except FileNotFoundError:
+                        pass
+                    if os.name != "nt":
+                        try:
+                            os.chown(path, 0, 0)
+                        except OSError:
+                            pass
+                    return payload
+        if time.monotonic() >= deadline:
+            raise LockError("Platform mutation lock is held by another operation: " + last_holder)
+        time.sleep(0.1)
 
 
 def release_lock(
@@ -238,22 +267,23 @@ def release_lock(
     lock_dir: pathlib.Path | None = None,
     owner_pid: int | None = None,
 ) -> str:
-    _, path = lock_paths(lock_dir)
-    existing = read_lock(path)
-    if existing is None:
-        return "OK mutation lock already released"
-    owner = owner_pid or current_owner_pid()
-    existing_token = str(existing.get("token") or "")
-    existing_owner = int(existing.get("owner_pid") or 0)
-    if existing_owner != owner:
-        raise LockError("Refusing to release a mutation lock owned by another operation")
-    if existing_token != token:
-        return "OK nested mutation lock remains held by the outer operation"
-    try:
-        path.unlink()
-    except FileNotFoundError:
-        return "OK mutation lock already released"
-    return "CHANGED mutation lock released"
+    directory, path = lock_paths(lock_dir)
+    with mutation_guard(directory, DEFAULT_TIMEOUT_S):
+        existing = read_lock(path)
+        if existing is None:
+            return "OK mutation lock already released"
+        owner = owner_pid or current_owner_pid()
+        existing_token = str(existing.get("token") or "")
+        existing_owner = int(existing.get("owner_pid") or 0)
+        if existing_owner != owner:
+            raise LockError("Refusing to release a mutation lock owned by another operation")
+        if existing_token != token:
+            return "OK nested mutation lock remains held by the outer operation"
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            return "OK mutation lock already released"
+        return "CHANGED mutation lock released"
 
 
 def main(argv: list[str] | None = None) -> int:
