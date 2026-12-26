@@ -556,10 +556,18 @@ class PlaybookContractTest(unittest.TestCase):
         enable = (ROOT / "ansible" / "playbooks" / "enable-llamacpp.yml").read_text(encoding="utf-8")
         block_at = enable.index("Qualify standalone backends and restore Ollama ROCm")
         assert_at = enable.index("Require the starting profile to be Ollama ROCm")
+        activity_at = enable.index("Validate runtime activity before standalone qualification")
+        locked_activity_at = enable.index("Revalidate runtime activity after acquiring the mutation lock")
         self.assertLess(assert_at, block_at)
+        self.assertLess(activity_at, block_at)
+        self.assertLess(locked_activity_at, block_at)
         ollama = (ROOT / "ansible" / "playbooks" / "enable-ollama-vulkan.yml").read_text(encoding="utf-8")
         self.assertLess(
             ollama.index("Require the starting profile to be ROCm"),
+            ollama.index("Run Vulkan enablement and restore the ROCm profile"),
+        )
+        self.assertLess(
+            ollama.index("Validate runtime activity before Vulkan enablement"),
             ollama.index("Run Vulkan enablement and restore the ROCm profile"),
         )
 
