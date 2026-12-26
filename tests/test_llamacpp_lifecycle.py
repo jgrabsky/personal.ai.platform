@@ -459,7 +459,7 @@ class JournalBindingTest(unittest.TestCase):
                 messages = platform_llamacpp.validate_restore(pins)
         self.assertTrue(any("failed startup" in item for item in messages))
 
-    def test_restore_refuses_unknown_ollama_activity(self) -> None:
+    def test_restore_allows_unknown_ollama_startup(self) -> None:
         pins = platform_llamacpp.load_pins()
         with mock.patch.object(
             platform_llamacpp,
@@ -476,8 +476,30 @@ class JournalBindingTest(unittest.TestCase):
                 "llamacpp_activity",
                 return_value={"runtime": "llamacpp", "state": "inactive", "detail": "", "limitation": ""},
             ):
-                with self.assertRaises(platform_llamacpp.LlamaCppError):
-                    platform_llamacpp.validate_restore(pins)
+                messages = platform_llamacpp.validate_restore(pins)
+        self.assertTrue(any("failed startup" in item for item in messages))
+
+    def test_ordinary_deploy_refuses_resident_ollama(self) -> None:
+        pins = platform_llamacpp.load_pins()
+        with mock.patch.object(platform_llamacpp, "concurrent_runtimes", return_value=False):
+            with mock.patch.object(
+                platform_llamacpp,
+                "ollama_activity",
+                return_value={
+                    "runtime": "ollama",
+                    "state": "resident",
+                    "detail": "Ollama has a resident model",
+                    "limitation": "cannot distinguish generation",
+                },
+            ):
+                with mock.patch.object(
+                    platform_llamacpp,
+                    "llamacpp_activity",
+                    return_value={"runtime": "llamacpp", "state": "inactive", "detail": "", "limitation": ""},
+                ):
+                    with mock.patch.object(platform_llamacpp, "read_active_profile", return_value="ollama-rocm"):
+                        with self.assertRaises(platform_llamacpp.LlamaCppError):
+                            platform_llamacpp.validate_profile_switch(pins, "ollama-rocm")
 
     def test_qualification_journal_is_scoped_to_invocation(self) -> None:
         identity = {"pid": "42", "invocation_id": "inv-current"}

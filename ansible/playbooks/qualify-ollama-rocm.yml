@@ -9,6 +9,7 @@
     ollama_private_dir: "{{ lookup('ansible.builtin.env', 'PLATFORM_PRIVATE_DIR') | default('/srv/platform/controller/private', true) }}"
     ollama_expected_file: "{{ ollama_private_dir }}/expected.yml"
     ollama_helper: "{{ playbook_dir }}/../../ops/platform_ollama.py"
+    platform_mutation_lock_token: qualify-ollama-rocm
   tasks:
     - name: Confirm privilege escalation
       ansible.builtin.command:
@@ -24,6 +25,9 @@
         that:
           - ollama_become_uid.stdout == "0"
         fail_msg: Privilege escalation did not take effect. Privileged Ollama tasks must run as root.
+
+    - name: Acquire the mutation lock
+      ansible.builtin.include_tasks: acquire-mutation-lock.yml
 
     - name: Run the explicit ROCm runtime qualification check
       ansible.builtin.command:
@@ -42,3 +46,6 @@
     - name: Show qualification result
       ansible.builtin.debug:
         var: ollama_qualify.stdout_lines
+
+    - name: Release the mutation lock
+      ansible.builtin.include_tasks: release-mutation-lock.yml

@@ -9,6 +9,7 @@
     llamacpp_private_dir: "{{ lookup('ansible.builtin.env', 'PLATFORM_PRIVATE_DIR') | default('/srv/platform/controller/private', true) }}"
     llamacpp_expected_file: "{{ llamacpp_private_dir }}/expected.yml"
     llamacpp_helper: "{{ playbook_dir }}/../../ops/platform_llamacpp.py"
+    platform_mutation_lock_token: qualify-llamacpp-vulkan
   tasks:
     - name: Confirm privilege escalation
       ansible.builtin.command:
@@ -24,6 +25,9 @@
         that:
           - llamacpp_become_uid.stdout == "0"
         fail_msg: Privilege escalation did not take effect. Privileged llama.cpp tasks must run as root.
+
+    - name: Acquire the mutation lock
+      ansible.builtin.include_tasks: acquire-mutation-lock.yml
 
     - name: Run the explicit Vulkan runtime qualification check
       ansible.builtin.command:
@@ -42,3 +46,6 @@
     - name: Show qualification result
       ansible.builtin.debug:
         var: llamacpp_qualify.stdout_lines
+
+    - name: Release the mutation lock
+      ansible.builtin.include_tasks: release-mutation-lock.yml

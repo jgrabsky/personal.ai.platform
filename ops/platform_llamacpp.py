@@ -1833,8 +1833,10 @@ def validate_restore(pins: dict[str, Any]) -> list[str]:
         refuse_if_disruptive(llamacpp, "restore the previous runtime")
     if llamacpp["state"] in {ACTIVITY_UNKNOWN, ACTIVITY_UNAVAILABLE}:
         messages.append("Standalone runtime is unhealthy or unready; restoration may stop the failed startup")
-    if ollama["state"] in {ACTIVITY_UNKNOWN, ACTIVITY_UNAVAILABLE, ACTIVITY_ACTIVE, ACTIVITY_QUEUED}:
+    if ollama["state"] in {ACTIVITY_ACTIVE, ACTIVITY_QUEUED}:
         refuse_if_disruptive(ollama, "restore Ollama")
+    if ollama["state"] in {ACTIVITY_UNKNOWN, ACTIVITY_UNAVAILABLE}:
+        messages.append("Ollama runtime is unhealthy or unready; restoration may recover the failed startup")
     messages.append("Restoration activity checks passed")
     return messages
 
@@ -1880,10 +1882,8 @@ def validate_profile_switch(pins: dict[str, Any], target: str) -> list[str]:
         if current != selected:
             if ollama["state"] not in {ACTIVITY_INACTIVE, ACTIVITY_IDLE}:
                 refuse_if_disruptive(ollama, "change the Ollama runtime")
-        elif ollama["state"] in {ACTIVITY_UNKNOWN, ACTIVITY_UNAVAILABLE, ACTIVITY_ACTIVE, ACTIVITY_QUEUED}:
-            refuse_if_disruptive(ollama, "continue ordinary Ollama operation")
-        elif ollama["state"] == ACTIVITY_RESIDENT:
-            messages.append(str(ollama.get("limitation") or "Ollama has a resident model"))
+        elif ollama["state"] not in {ACTIVITY_INACTIVE, ACTIVITY_IDLE}:
+            refuse_if_disruptive(ollama, "run ordinary deployment")
     messages.append("Runtime activity allows the requested transition")
     return messages
 
