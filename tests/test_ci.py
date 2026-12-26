@@ -76,6 +76,7 @@ class CiContractTest(unittest.TestCase):
         self.assertIn("dependency-integration", text)
         self.assertIn("release-candidate", text)
         self.assertIn("persist-credentials: false", text)
+        self.assertIn("fetch-depth: 0", text)
         self.assertIn("python tests/run_offline.py", text)
         self.assertIn("python tests/run_offline.py --require-posix", text)
         self.assertIn("python tests/run_dependency_checks.py", text)

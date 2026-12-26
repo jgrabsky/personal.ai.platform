@@ -261,6 +261,9 @@ def create_bundle(source_repo: pathlib.Path, commit: str, output_path: pathlib.P
     source_repo = source_repo.resolve()
     if not (source_repo / ".git").exists() and not (source_repo / "HEAD").exists():
         raise CandidateError("Source repository is not a Git checkout")
+    shallow = git(source_repo, "rev-parse", "--is-shallow-repository")
+    if shallow.returncode == 0 and shallow.stdout.strip() == "true":
+        raise CandidateError("Source repository is shallow; full reachable history is required")
     checkout_sha = resolve_checkout_sha(source_repo) if (source_repo / ".git").exists() else commit
     if (source_repo / ".git").exists() and checkout_sha != commit:
         # Detached HEAD or branch checkout must still resolve to the eligible commit.

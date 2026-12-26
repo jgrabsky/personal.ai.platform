@@ -121,6 +121,29 @@ class CandidatePackagingTest(unittest.TestCase):
             platform_candidate.create_bundle(repo, commit, bundle)
             platform_candidate.validate_bundle(bundle, expected_commit=commit)
 
+    def test_shallow_repository_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            repo = pathlib.Path(temp) / "repo"
+            repo.mkdir()
+            init_repo(repo)
+            write_bootstrap_tree(repo)
+            (repo / "README.md").write_text("second\n", encoding="utf-8", newline="\n")
+            git(repo, "add", "README.md")
+            git(repo, "commit", "-m", "second")
+            shallow = pathlib.Path(temp) / "shallow"
+            cloned = subprocess.run(
+                ["git", "clone", "--depth", "1", repo.as_uri(), str(shallow)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(cloned.returncode, 0, cloned.stderr)
+            commit = git(shallow, "rev-parse", "HEAD").stdout.strip()
+            bundle = pathlib.Path(temp) / platform_candidate.bundle_filename(commit)
+            with self.assertRaises(platform_candidate.CandidateError):
+                platform_candidate.create_bundle(shallow, commit, bundle)
+
     def test_untracked_working_tree_files_are_excluded(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             repo = pathlib.Path(temp) / "repo"
