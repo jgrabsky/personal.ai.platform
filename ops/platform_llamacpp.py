@@ -1828,11 +1828,20 @@ def wait_until_idle(pins: dict[str, Any], timeout_s: float = 30) -> list[str]:
     while time.monotonic() < deadline:
         ollama = ollama_activity()
         llamacpp = llamacpp_activity(pins)
-        if llamacpp["state"] in {ACTIVITY_INACTIVE, ACTIVITY_IDLE} and ollama["state"] in {
+        llamacpp_ready_for_restore = llamacpp["state"] in {
+            ACTIVITY_INACTIVE,
+            ACTIVITY_IDLE,
+            ACTIVITY_UNKNOWN,
+            ACTIVITY_UNAVAILABLE,
+        }
+        ollama_ready_for_restore = ollama["state"] in {
             ACTIVITY_INACTIVE,
             ACTIVITY_IDLE,
             ACTIVITY_RESIDENT,
-        }:
+            ACTIVITY_UNKNOWN,
+            ACTIVITY_UNAVAILABLE,
+        }
+        if llamacpp_ready_for_restore and ollama_ready_for_restore:
             return [
                 f"Ollama activity: {ollama['state']}",
                 f"llama.cpp activity: {llamacpp['state']}",

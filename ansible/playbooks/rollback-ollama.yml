@@ -32,9 +32,7 @@
         argv:
           - "{{ ansible_playbook_python }}"
           - "{{ llamacpp_helper }}"
-          - require-idle
-          - --action
-          - roll back the Ollama runtime
+          - validate-restore
       changed_when: false
 
     - name: Acquire the mutation lock
@@ -45,9 +43,7 @@
         argv:
           - "{{ ansible_playbook_python }}"
           - "{{ llamacpp_helper }}"
-          - require-idle
-          - --action
-          - roll back the Ollama runtime
+          - validate-restore
       changed_when: false
 
     - name: Stop the inference service before runtime rollback

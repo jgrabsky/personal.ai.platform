@@ -459,6 +459,26 @@ class JournalBindingTest(unittest.TestCase):
                 messages = platform_llamacpp.validate_restore(pins)
         self.assertTrue(any("failed startup" in item for item in messages))
 
+    def test_wait_idle_allows_unready_standalone_startup(self) -> None:
+        pins = platform_llamacpp.load_pins()
+        with mock.patch.object(
+            platform_llamacpp,
+            "ollama_activity",
+            return_value={"runtime": "ollama", "state": "inactive", "detail": "", "limitation": ""},
+        ):
+            with mock.patch.object(
+                platform_llamacpp,
+                "llamacpp_activity",
+                return_value={
+                    "runtime": "llamacpp",
+                    "state": "unknown",
+                    "detail": "llama.cpp /slots probe failed",
+                    "limitation": "",
+                },
+            ):
+                messages = platform_llamacpp.wait_until_idle(pins, timeout_s=1)
+        self.assertTrue(any("idle enough" in item for item in messages))
+
     def test_restore_allows_unknown_ollama_startup(self) -> None:
         pins = platform_llamacpp.load_pins()
         with mock.patch.object(
