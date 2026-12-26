@@ -191,9 +191,7 @@ def acquire_lock(
                     holder_pid = int(existing.get("holder_pid") or 0)
                     existing_owner = int(existing.get("owner_pid") or 0)
                     existing_token = str(existing.get("token") or "")
-                    alive = owner_alive(existing_owner, str(existing.get("owner_starttime") or "")) or pid_alive(
-                        holder_pid
-                    )
+                    alive = owner_alive(existing_owner, str(existing.get("owner_starttime") or ""))
                     if alive and existing_owner == owner:
                         return existing
                     if alive:
