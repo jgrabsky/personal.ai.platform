@@ -1,0 +1,22 @@
+- name: Check whether the standalone unit is loaded before stopping it
+  ansible.builtin.command:
+    argv:
+      - systemctl
+      - show
+      - -p
+      - LoadState
+      - --value
+      - llamacpp
+  register: llamacpp_stop_unit_load_state
+  changed_when: false
+  failed_when: false
+  when: not ansible_check_mode | default(false)
+
+- name: Stop the loaded standalone runtime
+  ansible.builtin.systemd:
+    name: llamacpp
+    enabled: false
+    state: stopped
+  when:
+    - not ansible_check_mode | default(false)
+    - llamacpp_stop_unit_load_state.stdout | trim == "loaded"

@@ -56,11 +56,7 @@
       when: not ansible_check_mode
 
     - name: Stop the standalone runtime before replacing runtime files
-      ansible.builtin.systemd:
-        name: llamacpp
-        enabled: false
-        state: stopped
-      failed_when: false
+      ansible.builtin.include_tasks: stop-llamacpp-if-loaded.yml
       when: not ansible_check_mode
   roles:
     - role: llamacpp

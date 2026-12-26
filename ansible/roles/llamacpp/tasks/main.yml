@@ -245,12 +245,7 @@
     llamacpp_defer_profile_record: true
 
 - name: Stop and disable the standalone runtime during ordinary deployment
-  ansible.builtin.systemd:
-    name: llamacpp
-    enabled: false
-    state: stopped
-    daemon_reload: true
-  failed_when: false
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/stop-llamacpp-if-loaded.yml"
   when: not ansible_check_mode
 
 - name: Record the ordinary Ollama ROCm inference profile after the standalone runtime stops

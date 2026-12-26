@@ -251,11 +251,7 @@
             - "'OWNED_MODEL_LOAD_STARTED' in ollama_rocm_qualify_before.stdout"
 
         - name: Stop llama.cpp before restoring Ollama after Vulkan enablement failure
-          ansible.builtin.systemd:
-            name: llamacpp
-            enabled: false
-            state: stopped
-          failed_when: false
+          ansible.builtin.include_tasks: stop-llamacpp-if-loaded.yml
           when: platform_transition_started | bool
 
         - name: Release owned Ollama residency after a Vulkan enablement failure

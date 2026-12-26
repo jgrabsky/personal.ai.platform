@@ -24,10 +24,7 @@
   changed_when: false
 
 - name: Stop any previous standalone backend
-  ansible.builtin.systemd:
-    name: llamacpp
-    state: stopped
-  failed_when: false
+  ansible.builtin.include_tasks: stop-llamacpp-if-loaded.yml
 
 - name: Apply the standalone llama.cpp profile
   ansible.builtin.include_role:
