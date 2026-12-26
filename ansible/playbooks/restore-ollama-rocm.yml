@@ -3,9 +3,7 @@
     argv:
       - "{{ ansible_playbook_python }}"
       - "{{ llamacpp_helper }}"
-      - validate-switch
-      - --profile
-      - ollama-rocm
+      - validate-restore
   changed_when: false
   when: not ansible_check_mode | default(false)
 

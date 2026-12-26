@@ -1796,6 +1796,51 @@ def observe_backend(pins: dict[str, Any], expected: pathlib.Path, profile: str) 
     return messages
 
 
+def prepare_owned_switch(pins: dict[str, Any], target: str) -> list[str]:
+    selected = require_profile_name(target)
+    messages = [f"Preparing owned transition to {selected}"]
+    ollama = ollama_activity()
+    llamacpp = llamacpp_activity(pins)
+    messages.append(f"Ollama activity: {ollama['state']}")
+    messages.append(f"llama.cpp activity: {llamacpp['state']}")
+    if ollama["state"] in {ACTIVITY_UNKNOWN, ACTIVITY_UNAVAILABLE}:
+        refuse_if_disruptive(ollama, "prepare an owned profile transition")
+    if llamacpp["state"] in {ACTIVITY_ACTIVE, ACTIVITY_QUEUED}:
+        refuse_if_disruptive(llamacpp, "prepare an owned profile transition")
+    if ollama["state"] == ACTIVITY_RESIDENT:
+        from platform_ollama import load_pins as load_ollama_runtime_pins
+        from platform_ollama import unload_model
+
+        ollama_pins = load_ollama_runtime_pins()
+        unload_model(ollama_pins, str(ollama_pins["ollama_model"]["tag"]))
+        messages.append("Released the resident Ollama model after the owned qualification request completed")
+        ollama = ollama_activity()
+        messages.append(f"Ollama activity after release: {ollama['state']}")
+    if ollama["state"] not in {ACTIVITY_INACTIVE, ACTIVITY_IDLE} and selected in STANDALONE_PROFILES:
+        refuse_if_disruptive(ollama, "switch to standalone llama.cpp")
+    messages.extend(validate_profile_switch(pins, selected))
+    return messages
+
+
+def validate_restore(pins: dict[str, Any]) -> list[str]:
+    ollama = ollama_activity()
+    llamacpp = llamacpp_activity(pins)
+    messages = [
+        f"Ollama activity: {ollama['state']}",
+        f"llama.cpp activity: {llamacpp['state']}",
+    ]
+    if llamacpp["state"] in {ACTIVITY_ACTIVE, ACTIVITY_QUEUED}:
+        refuse_if_disruptive(llamacpp, "restore the previous runtime")
+    if llamacpp["state"] in {ACTIVITY_UNKNOWN, ACTIVITY_UNAVAILABLE}:
+        messages.append("Standalone runtime is unhealthy or unready; restoration may stop the failed startup")
+    if ollama["state"] in {ACTIVITY_UNKNOWN, ACTIVITY_UNAVAILABLE} and ollama.get("detail", "").startswith("Ollama activity"):
+        refuse_if_disruptive(ollama, "restore Ollama")
+    if ollama["state"] in {ACTIVITY_ACTIVE, ACTIVITY_QUEUED}:
+        refuse_if_disruptive(ollama, "restore Ollama")
+    messages.append("Restoration activity checks passed")
+    return messages
+
+
 def require_idle_runtimes(pins: dict[str, Any], action: str) -> list[str]:
     ollama = ollama_activity()
     llamacpp = llamacpp_activity(pins)
@@ -1923,6 +1968,9 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("assess-activity")
     idle = sub.add_parser("require-idle")
     idle.add_argument("--action", default="disrupt the runtime")
+    owned = sub.add_parser("prepare-owned-switch")
+    owned.add_argument("--profile", required=True, choices=ALLOWED_PROFILES)
+    sub.add_parser("validate-restore")
     sub.add_parser("verify-consistency")
     sub.add_parser("disk-usage")
     args = parser.parse_args(argv)
@@ -1998,6 +2046,14 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "require-idle":
             for message in require_idle_runtimes(pins, args.action):
+                print(message)
+            return 0
+        if args.command == "prepare-owned-switch":
+            for message in prepare_owned_switch(pins, args.profile):
+                print(message)
+            return 0
+        if args.command == "validate-restore":
+            for message in validate_restore(pins):
                 print(message)
             return 0
         if args.command == "verify-consistency":

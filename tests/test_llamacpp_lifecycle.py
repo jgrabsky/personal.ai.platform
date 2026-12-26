@@ -400,6 +400,52 @@ class MutationLockTest(unittest.TestCase):
 
 
 class JournalBindingTest(unittest.TestCase):
+    def test_owned_switch_releases_resident_ollama_after_qualification(self) -> None:
+        pins = platform_llamacpp.load_pins()
+        states = [
+            {"runtime": "ollama", "state": "resident", "detail": "Ollama has a resident model", "limitation": "x"},
+            {"runtime": "ollama", "state": "idle", "detail": "Ollama is active with no resident model", "limitation": ""},
+            {"runtime": "ollama", "state": "idle", "detail": "Ollama is active with no resident model", "limitation": ""},
+        ]
+
+        def fake_ollama():
+            return states.pop(0)
+
+        with mock.patch.object(platform_llamacpp, "ollama_activity", side_effect=fake_ollama):
+            with mock.patch.object(
+                platform_llamacpp,
+                "llamacpp_activity",
+                return_value={"runtime": "llamacpp", "state": "inactive", "detail": "", "limitation": ""},
+            ):
+                with mock.patch.object(platform_llamacpp, "concurrent_runtimes", return_value=False):
+                    with mock.patch.object(platform_llamacpp, "read_active_profile", return_value="ollama-rocm"):
+                        with mock.patch.object(platform_llamacpp, "require_model_for_inference", return_value={}):
+                            with mock.patch("platform_ollama.load_pins", return_value={"ollama_model": {"tag": "qwen4"}}):
+                                with mock.patch("platform_ollama.unload_model") as unload:
+                                    messages = platform_llamacpp.prepare_owned_switch(pins, "llamacpp-hip")
+        unload.assert_called_once()
+        self.assertTrue(any("Released the resident Ollama model" in item for item in messages))
+
+    def test_restore_allows_unready_standalone_startup(self) -> None:
+        pins = platform_llamacpp.load_pins()
+        with mock.patch.object(
+            platform_llamacpp,
+            "ollama_activity",
+            return_value={"runtime": "ollama", "state": "inactive", "detail": "Ollama service is inactive", "limitation": ""},
+        ):
+            with mock.patch.object(
+                platform_llamacpp,
+                "llamacpp_activity",
+                return_value={
+                    "runtime": "llamacpp",
+                    "state": "unknown",
+                    "detail": "llama.cpp /slots probe failed",
+                    "limitation": "llama.cpp activity is unknown",
+                },
+            ):
+                messages = platform_llamacpp.validate_restore(pins)
+        self.assertTrue(any("failed startup" in item for item in messages))
+
     def test_qualification_journal_is_scoped_to_invocation(self) -> None:
         identity = {"pid": "42", "invocation_id": "inv-current"}
         completed = subprocess.CompletedProcess(["journalctl"], 0, "offloaded 42/42 layers\n", "")

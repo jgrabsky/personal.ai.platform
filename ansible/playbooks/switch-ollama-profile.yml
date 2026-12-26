@@ -90,6 +90,17 @@
           ansible.builtin.set_fact:
             platform_transition_started: true
 
+        - name: Recheck runtime activity after acquiring the mutation lock
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ llamacpp_helper }}"
+              - validate-switch
+              - --profile
+              - "{{ ollama_target_profile }}"
+          changed_when: false
+          when: not ansible_check_mode
+
         - name: Stop llama.cpp before starting Ollama
           ansible.builtin.systemd:
             name: llamacpp

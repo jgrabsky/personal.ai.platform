@@ -105,6 +105,16 @@
           ansible.builtin.debug:
             var: ollama_rocm_observe.stdout_lines
 
+        - name: Release owned Ollama residency before the Vulkan switch
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ llamacpp_helper }}"
+              - prepare-owned-switch
+              - --profile
+              - ollama-vulkan
+          changed_when: false
+
         - name: Activate the Vulkan profile
           ansible.builtin.include_role:
             name: ollama_rocm

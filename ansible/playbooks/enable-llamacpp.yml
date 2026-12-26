@@ -83,12 +83,12 @@
           ansible.builtin.debug:
             var: ollama_rocm_qualify_before.stdout_lines
 
-        - name: Require idle runtime activity before switching
+        - name: Release owned Ollama residency before switching
           ansible.builtin.command:
             argv:
               - "{{ ansible_playbook_python }}"
               - "{{ llamacpp_helper }}"
-              - validate-switch
+              - prepare-owned-switch
               - --profile
               - llamacpp-hip
           changed_when: false

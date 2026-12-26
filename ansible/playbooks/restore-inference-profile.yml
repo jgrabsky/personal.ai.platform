@@ -1,3 +1,12 @@
+- name: Assess activity before restoring the previous profile
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ llamacpp_helper }}"
+      - validate-restore
+  changed_when: false
+  when: not ansible_check_mode
+
 - name: Keep restoration from restarting the standalone runtime
   ansible.builtin.set_fact:
     llamacpp_active_profile: "{{ llamacpp_previous_profile }}"
