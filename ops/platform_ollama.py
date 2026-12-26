@@ -1193,6 +1193,7 @@ def qualify_runtime(pins: dict[str, Any], expected: pathlib.Path, profile: str |
     if not installed_model_matches(pins):
         raise OllamaError("Installed model does not match the approved digests")
     tag = str(pins["ollama_model"]["tag"])
+    print("OWNED_MODEL_LOAD_STARTED", flush=True)
     sampler = TelemetrySampler()
     sampler.start()
     generated = api_json(

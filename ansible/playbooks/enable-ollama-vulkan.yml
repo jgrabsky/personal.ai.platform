@@ -138,6 +138,7 @@
         - name: Record that this enablement loaded the approved model
           ansible.builtin.set_fact:
             platform_owned_model_loaded: true
+          when: ollama_rocm_qualify_before.rc | default(1) == 0
 
         - name: Show ROCm qualification before switching
           ansible.builtin.debug:
@@ -231,6 +232,14 @@
           ansible.builtin.debug:
             var: ollama_vulkan_observe.stdout_lines
       rescue:
+        - name: Record owned model load after a failed Vulkan qualification request
+          ansible.builtin.set_fact:
+            platform_owned_model_loaded: true
+          when:
+            - ollama_rocm_qualify_before is defined
+            - ollama_rocm_qualify_before.stdout is defined
+            - "'OWNED_MODEL_LOAD_STARTED' in ollama_rocm_qualify_before.stdout"
+
         - name: Stop llama.cpp before restoring Ollama after Vulkan enablement failure
           ansible.builtin.systemd:
             name: llamacpp
