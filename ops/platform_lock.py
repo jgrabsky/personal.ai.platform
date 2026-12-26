@@ -133,12 +133,15 @@ def parent_pid(pid: int) -> int:
 def current_owner_pid() -> int:
     pid = os.getppid() if os.getppid() > 1 else os.getpid()
     seen: set[int] = set()
+    found = 0
     while pid > 1 and pid not in seen:
         seen.add(pid)
         command = process_command(pid)
         if "ansible-playbook" in command:
-            return pid
+            found = pid
         pid = parent_pid(pid)
+    if found:
+        return found
     return os.getppid() if os.getppid() > 1 else os.getpid()
 
 

@@ -437,6 +437,19 @@ class MutationLockTest(unittest.TestCase):
             self.assertTrue(any(item.endswith("-acquired") for item in results))
             self.assertTrue(any(item.endswith("-blocked") for item in results) or results.count("t0-acquired") + results.count("t1-acquired") == 2)
 
+    def test_owner_pid_is_the_outermost_ansible_playbook(self) -> None:
+        commands = {
+            50: "sudo python platform_lock.py acquire",
+            40: "ansible-playbook worker for one task",
+            10: "/usr/bin/python /srv/platform/controller/venv/bin/ansible-playbook manage-platform.yml",
+            1: "bash /tmp/platform-deploy.sh",
+        }
+        parents = {50: 40, 40: 10, 10: 1, 1: 0}
+        with mock.patch.object(platform_lock.os, "getppid", return_value=50):
+            with mock.patch.object(platform_lock, "process_command", side_effect=lambda pid: commands.get(pid, "")):
+                with mock.patch.object(platform_lock, "parent_pid", side_effect=lambda pid: parents.get(pid, 0)):
+                    self.assertEqual(platform_lock.current_owner_pid(), 10)
+
 
 class JournalBindingTest(unittest.TestCase):
     def test_owned_switch_releases_resident_ollama_after_qualification(self) -> None:
