@@ -84,6 +84,28 @@ def current_owner_pid() -> int:
     return os.getppid() if os.getppid() > 1 else os.getpid()
 
 
+def reclaim_stale_lock(path: pathlib.Path, directory: pathlib.Path, expected: dict[str, Any]) -> None:
+    stale = directory / f"mutation.stale.{os.getpid()}.{threading.get_ident()}.{time.monotonic_ns()}"
+    try:
+        path.rename(stale)
+    except FileNotFoundError:
+        return
+    except OSError:
+        return
+    stolen = read_lock(stale)
+    if stolen != expected:
+        if not path.exists():
+            try:
+                stale.rename(path)
+            except OSError:
+                pass
+        return
+    try:
+        stale.unlink()
+    except FileNotFoundError:
+        pass
+
+
 def acquire_lock(
     *,
     token: str,
@@ -109,14 +131,7 @@ def acquire_lock(
                         )
                     time.sleep(0.1)
                     continue
-                stale = directory / f"mutation.stale.{os.getpid()}.{time.monotonic_ns()}"
-                try:
-                    path.rename(stale)
-                    stale.unlink()
-                except FileNotFoundError:
-                    pass
-                except OSError:
-                    pass
+                reclaim_stale_lock(path, directory, existing)
                 continue
             holder_pid = int(existing.get("holder_pid") or 0)
             existing_owner = int(existing.get("owner_pid") or 0)
@@ -137,14 +152,7 @@ def acquire_lock(
                 continue
             confirmed = read_lock(path)
             if confirmed == existing:
-                stale = directory / f"mutation.stale.{os.getpid()}.{time.monotonic_ns()}"
-                try:
-                    path.rename(stale)
-                    stale.unlink()
-                except FileNotFoundError:
-                    pass
-                except OSError:
-                    pass
+                reclaim_stale_lock(path, directory, existing)
             continue
         payload = {
             "token": token,

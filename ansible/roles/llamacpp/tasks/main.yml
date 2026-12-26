@@ -86,6 +86,25 @@
       group: "{{ llamacpp_group }}"
       mode: "0750"
 
+- name: Refuse runtime replacement while standalone activity is unsafe
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ llamacpp_helper }}"
+      - validate-switch
+      - --profile
+      - ollama-rocm
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Stop the standalone runtime before replacing runtime files
+  ansible.builtin.systemd:
+    name: llamacpp
+    enabled: false
+    state: stopped
+  failed_when: false
+  when: not ansible_check_mode
+
 - name: Install the pinned llama.cpp runtimes
   ansible.builtin.command:
     argv:

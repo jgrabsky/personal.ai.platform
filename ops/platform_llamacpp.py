@@ -1871,6 +1871,27 @@ def validate_restore(pins: dict[str, Any]) -> list[str]:
     return messages
 
 
+def validate_rollback(pins: dict[str, Any], action: str) -> list[str]:
+    ollama = ollama_activity()
+    llamacpp = llamacpp_activity(pins)
+    messages = [
+        f"Ollama activity: {ollama['state']}",
+        f"llama.cpp activity: {llamacpp['state']}",
+    ]
+    if ollama.get("limitation"):
+        messages.append(str(ollama["limitation"]))
+    if ollama["state"] in {ACTIVITY_ACTIVE, ACTIVITY_QUEUED, ACTIVITY_RESIDENT}:
+        refuse_if_disruptive(ollama, action)
+    if llamacpp["state"] in {ACTIVITY_ACTIVE, ACTIVITY_QUEUED}:
+        refuse_if_disruptive(llamacpp, action)
+    if ollama["state"] in {ACTIVITY_UNKNOWN, ACTIVITY_UNAVAILABLE}:
+        messages.append("Ollama activity is unknown; rollback may recover a failed startup")
+    if llamacpp["state"] in {ACTIVITY_UNKNOWN, ACTIVITY_UNAVAILABLE}:
+        messages.append("llama.cpp activity is unknown; rollback may recover a failed startup")
+    messages.append(f"Runtime activity allows {action}")
+    return messages
+
+
 def require_idle_runtimes(pins: dict[str, Any], action: str) -> list[str]:
     ollama = ollama_activity()
     llamacpp = llamacpp_activity(pins)
@@ -2001,6 +2022,8 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("validate-restore")
     idle_wait = sub.add_parser("wait-idle")
     idle_wait.add_argument("--timeout", type=float, default=30)
+    rollback_activity = sub.add_parser("validate-rollback")
+    rollback_activity.add_argument("--action", default="roll back the runtime")
     sub.add_parser("verify-consistency")
     sub.add_parser("disk-usage")
     args = parser.parse_args(argv)
@@ -2088,6 +2111,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "wait-idle":
             for message in wait_until_idle(pins, args.timeout):
+                print(message)
+            return 0
+        if args.command == "validate-rollback":
+            for message in validate_rollback(pins, args.action):
                 print(message)
             return 0
         if args.command == "verify-consistency":

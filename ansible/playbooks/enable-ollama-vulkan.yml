@@ -47,6 +47,31 @@
           - ollama_starting_profile.stdout | trim == "ollama-rocm"
         fail_msg: Vulkan enablement must start from the ROCm profile.
 
+    - name: Confirm the authoritative inference profile is Ollama ROCm
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ llamacpp_helper }}"
+          - active-profile
+      register: llamacpp_starting_profile
+      changed_when: false
+
+    - name: Require the inference profile to be Ollama ROCm
+      ansible.builtin.assert:
+        that:
+          - llamacpp_starting_profile.stdout | trim == "ollama-rocm"
+        fail_msg: Vulkan enablement must start from the Ollama ROCm inference profile.
+
+    - name: Validate runtime activity before Vulkan enablement
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ llamacpp_helper }}"
+          - validate-switch
+          - --profile
+          - ollama-vulkan
+      changed_when: false
+
     - name: Acquire the mutation lock after preconditions succeed
       ansible.builtin.include_tasks: acquire-mutation-lock.yml
 
@@ -176,6 +201,14 @@
           ansible.builtin.debug:
             var: ollama_vulkan_observe.stdout_lines
       rescue:
+        - name: Stop llama.cpp before restoring Ollama after Vulkan enablement failure
+          ansible.builtin.systemd:
+            name: llamacpp
+            enabled: false
+            state: stopped
+          failed_when: false
+          when: platform_transition_started | bool
+
         - name: Restore the ROCm profile after a Vulkan enablement failure
           ansible.builtin.include_role:
             name: ollama_rocm
