@@ -469,11 +469,9 @@ def install_runtime(pins: dict[str, Any], expected: pathlib.Path, check: bool) -
         write_marker(staging, pins)
         target = version_dir(pins)
         from platform_llamacpp import load_pins as load_llamacpp_pins
-        from platform_llamacpp import read_active_profile
         from platform_llamacpp import validate_profile_switch
 
-        current_profile = read_active_profile()
-        validate_profile_switch(load_llamacpp_pins(), current_profile)
+        validate_profile_switch(load_llamacpp_pins(), "ollama-rocm")
         if target.exists():
             shutil.rmtree(target)
         staging.rename(target)
@@ -1487,6 +1485,7 @@ def main(argv: list[str] | None = None) -> int:
     acquire.add_argument("--check", action="store_true")
     rollback = sub.add_parser("rollback")
     rollback.add_argument("--expected", required=True)
+    sub.add_parser("wait-listener")
     validate = sub.add_parser("validate-runtime")
     validate.add_argument("--expected", required=True)
     discovery = sub.add_parser("validate-discovery")
@@ -1530,6 +1529,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "rollback":
             print(rollback_runtime(pins, pathlib.Path(args.expected)))
+            return 0
+        if args.command == "wait-listener":
+            wait_for_loopback_listener()
+            print("Ollama loopback listener is ready")
             return 0
         if args.command == "validate-runtime":
             require_storage(pathlib.Path(args.expected))

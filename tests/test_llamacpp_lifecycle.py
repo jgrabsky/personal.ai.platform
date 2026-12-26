@@ -782,6 +782,12 @@ class PlaybookContractTest(unittest.TestCase):
             "Restore the previous runtime", 1
         )[0]
         self.assertNotIn("failed_when: false", stop_block)
+        self.assertIn("wait-listener", rollback)
+        llamacpp_rollback = (ROOT / "ansible" / "playbooks" / "rollback-llamacpp.yml").read_text(encoding="utf-8")
+        llamacpp_stop = llamacpp_rollback.split("Stop the standalone runtime before rollback", 1)[1].split(
+            "Restore the Ollama ROCm profile", 1
+        )[0]
+        self.assertNotIn("failed_when: false", llamacpp_stop)
         self.assertLess(
             ollama.index("Release owned Ollama residency before restoring the default ROCm profile"),
             ollama.index("Restore the default ROCm profile"),

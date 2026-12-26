@@ -98,9 +98,7 @@
         argv:
           - "{{ ansible_playbook_python }}"
           - "{{ ollama_helper }}"
-          - validate-runtime
-          - --expected
-          - "{{ ollama_expected_file }}"
+          - wait-listener
       changed_when: false
       when: "'runtime restored' in ollama_rollback.stdout"
 

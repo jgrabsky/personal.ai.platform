@@ -54,7 +54,6 @@
         name: llamacpp
         enabled: false
         state: stopped
-      failed_when: false
 
     - name: Restore the Ollama ROCm profile
       ansible.builtin.include_tasks: restore-ollama-rocm.yml
