@@ -13,6 +13,7 @@ import json
 import os
 import pathlib
 import sys
+import threading
 import time
 from typing import Any
 
@@ -44,11 +45,16 @@ def read_lock(path: pathlib.Path) -> dict[str, Any] | None:
     if not path.is_file():
         return None
     try:
-        loaded = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {"owner_pid": 0, "holder_pid": 0, "token": "", "corrupt": True}
+        raw = path.read_text(encoding="utf-8")
+        if not raw.strip():
+            return {"owner_pid": 0, "holder_pid": 0, "token": "", "incomplete": True}
+        loaded = json.loads(raw)
+    except OSError:
+        return {"owner_pid": 0, "holder_pid": 0, "token": "", "incomplete": True}
+    except json.JSONDecodeError:
+        return {"owner_pid": 0, "holder_pid": 0, "token": "", "incomplete": True}
     if not isinstance(loaded, dict):
-        return {"owner_pid": 0, "holder_pid": 0, "token": "", "corrupt": True}
+        return {"owner_pid": 0, "holder_pid": 0, "token": "", "incomplete": True}
     return loaded
 
 
@@ -93,6 +99,14 @@ def acquire_lock(
     while True:
         existing = read_lock(path)
         if existing:
+            if existing.get("incomplete"):
+                last_holder = "incomplete lock publication"
+                if time.monotonic() >= deadline:
+                    raise LockError(
+                        "Platform mutation lock is held by another operation: " + last_holder
+                    )
+                time.sleep(0.1)
+                continue
             holder_pid = int(existing.get("holder_pid") or 0)
             existing_owner = int(existing.get("owner_pid") or 0)
             existing_token = str(existing.get("token") or "")
@@ -110,36 +124,58 @@ def acquire_lock(
                     )
                 time.sleep(0.1)
                 continue
-            try:
-                path.unlink()
-            except FileNotFoundError:
-                pass
+            confirmed = read_lock(path)
+            if confirmed == existing:
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+            continue
         payload = {
             "token": token,
             "owner_pid": owner,
             "holder_pid": os.getpid(),
             "acquired_monotonic": time.monotonic(),
         }
-        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+        temporary = directory / f"mutation.{os.getpid()}.{threading.get_ident()}.{time.monotonic_ns()}.publish"
+        temporary.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        if os.name != "nt":
+            os.chmod(temporary, 0o644)
         try:
-            fd = os.open(str(path), flags, 0o644)
+            os.link(str(temporary), str(path))
         except FileExistsError:
+            try:
+                temporary.unlink()
+            except FileNotFoundError:
+                pass
             if time.monotonic() >= deadline:
                 raise LockError(
                     "Platform mutation lock is held by another operation: " + last_holder
                 )
             time.sleep(0.1)
             continue
-        try:
+        except OSError:
+            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+            try:
+                fd = os.open(str(path), flags, 0o644)
+            except FileExistsError:
+                try:
+                    temporary.unlink()
+                except FileNotFoundError:
+                    pass
+                if time.monotonic() >= deadline:
+                    raise LockError(
+                        "Platform mutation lock is held by another operation: " + last_holder
+                    )
+                time.sleep(0.1)
+                continue
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 json.dump(payload, handle, indent=2)
                 handle.write("\n")
-        except Exception:
-            try:
-                path.unlink()
-            except FileNotFoundError:
-                pass
-            raise
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
         if os.name != "nt":
             try:
                 os.chown(path, 0, 0)

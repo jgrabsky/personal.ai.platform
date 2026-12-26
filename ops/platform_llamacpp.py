@@ -1833,9 +1833,7 @@ def validate_restore(pins: dict[str, Any]) -> list[str]:
         refuse_if_disruptive(llamacpp, "restore the previous runtime")
     if llamacpp["state"] in {ACTIVITY_UNKNOWN, ACTIVITY_UNAVAILABLE}:
         messages.append("Standalone runtime is unhealthy or unready; restoration may stop the failed startup")
-    if ollama["state"] in {ACTIVITY_UNKNOWN, ACTIVITY_UNAVAILABLE} and ollama.get("detail", "").startswith("Ollama activity"):
-        refuse_if_disruptive(ollama, "restore Ollama")
-    if ollama["state"] in {ACTIVITY_ACTIVE, ACTIVITY_QUEUED}:
+    if ollama["state"] in {ACTIVITY_UNKNOWN, ACTIVITY_UNAVAILABLE, ACTIVITY_ACTIVE, ACTIVITY_QUEUED}:
         refuse_if_disruptive(ollama, "restore Ollama")
     messages.append("Restoration activity checks passed")
     return messages

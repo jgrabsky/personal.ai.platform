@@ -376,6 +376,19 @@ class MutationLockTest(unittest.TestCase):
             self.assertIn("nested", nested)
             platform_lock.release_lock(token="shared", lock_dir=lock_dir, owner_pid=os.getpid())
 
+    def test_incomplete_lock_is_not_stolen(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            lock_dir = pathlib.Path(temp)
+            lock_dir.mkdir(parents=True, exist_ok=True)
+            (lock_dir / "mutation.lock").write_text("", encoding="utf-8")
+            with self.assertRaises(platform_lock.LockError):
+                platform_lock.acquire_lock(
+                    token="late",
+                    timeout_s=0.2,
+                    lock_dir=lock_dir,
+                    owner_pid=os.getpid(),
+                )
+
     def test_concurrent_acquirers_serialize(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             lock_dir = pathlib.Path(temp)
@@ -445,6 +458,26 @@ class JournalBindingTest(unittest.TestCase):
             ):
                 messages = platform_llamacpp.validate_restore(pins)
         self.assertTrue(any("failed startup" in item for item in messages))
+
+    def test_restore_refuses_unknown_ollama_activity(self) -> None:
+        pins = platform_llamacpp.load_pins()
+        with mock.patch.object(
+            platform_llamacpp,
+            "ollama_activity",
+            return_value={
+                "runtime": "ollama",
+                "state": "unknown",
+                "detail": "Ollama /api/ps returned HTTP 500",
+                "limitation": "Ollama activity is unknown",
+            },
+        ):
+            with mock.patch.object(
+                platform_llamacpp,
+                "llamacpp_activity",
+                return_value={"runtime": "llamacpp", "state": "inactive", "detail": "", "limitation": ""},
+            ):
+                with self.assertRaises(platform_llamacpp.LlamaCppError):
+                    platform_llamacpp.validate_restore(pins)
 
     def test_qualification_journal_is_scoped_to_invocation(self) -> None:
         identity = {"pid": "42", "invocation_id": "inv-current"}
