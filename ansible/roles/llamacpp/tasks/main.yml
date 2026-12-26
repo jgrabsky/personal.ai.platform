@@ -113,7 +113,31 @@
   check_mode: false
   when: ansible_check_mode
 
-- name: Expose the approved GGUF read-only
+- name: Report approved model readiness
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ llamacpp_helper }}"
+      - model-status
+  register: llamacpp_model_status
+  changed_when: false
+  failed_when: false
+
+- name: Show model readiness
+  ansible.builtin.debug:
+    var: llamacpp_model_status.stdout
+
+- name: Fail when the approved model is present but corrupt
+  ansible.builtin.fail:
+    msg: "{{ llamacpp_model_status.stdout }}"
+  when: "'model-corrupt' in (llamacpp_model_status.stdout | default(''))"
+
+- name: Report model readiness regression without treating inference as ready
+  ansible.builtin.debug:
+    msg: Approved model readiness regression detected. Inference qualification will fail until the approved model is restored.
+  when: "'model-readiness-regression' in (llamacpp_model_status.stdout | default(''))"
+
+- name: Expose the approved GGUF read-only when the model is present
   ansible.builtin.command:
     argv:
       - "{{ ansible_playbook_python }}"
@@ -140,19 +164,20 @@
         print(dirs[1])
   register: llamacpp_rocm_libs
   changed_when: false
-  when: not ansible_check_mode
+  failed_when: false
 
-- name: Record private ROCm library directories
+- name: Record discovered private ROCm library directories
   ansible.builtin.set_fact:
     llamacpp_rocm_core_lib: "{{ llamacpp_rocm_libs.stdout_lines[0] }}"
     llamacpp_rocm_libraries_lib: "{{ llamacpp_rocm_libs.stdout_lines[1] }}"
-  when: not ansible_check_mode
+  when:
+    - llamacpp_rocm_libs.rc | default(1) == 0
+    - llamacpp_rocm_libs.stdout_lines | default([]) | length >= 2
 
-- name: Use placeholder ROCm library directories in check mode
-  ansible.builtin.set_fact:
-    llamacpp_rocm_core_lib: "{{ llamacpp_runtime_root }}/{{ llamacpp_version }}/rocm/lib/core"
-    llamacpp_rocm_libraries_lib: "{{ llamacpp_runtime_root }}/{{ llamacpp_version }}/rocm/lib/libraries"
-  when: ansible_check_mode
+- name: Report deferred ROCm path discovery until the runtime is installed
+  ansible.builtin.debug:
+    msg: Private ROCm library paths are deferred until the runtime is installed.
+  when: llamacpp_rocm_libs.rc | default(1) != 0
 
 - name: Install a stopped standalone unit for later profile switches
   ansible.builtin.template:
@@ -164,11 +189,35 @@
   vars:
     llamacpp_backend: hip
     llamacpp_device: ROCm0
+  when:
+    - llamacpp_rocm_core_lib is defined
+    - llamacpp_rocm_libraries_lib is defined
+
+- name: Assess standalone activity before ordinary deployment stops llama.cpp
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ llamacpp_helper }}"
+      - assess-activity
+  register: llamacpp_activity
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Refuse ordinary deployment while llama.cpp is busy or activity is unknown
+  ansible.builtin.fail:
+    msg: "{{ llamacpp_activity.stdout }}"
+  when:
+    - not ansible_check_mode
+    - >-
+      ('"state": "active"' in llamacpp_activity.stdout)
+      or ('"state": "queued"' in llamacpp_activity.stdout)
+      or ('"state": "unknown"' in llamacpp_activity.stdout and '"runtime": "llamacpp"' in llamacpp_activity.stdout)
 
 - name: Keep ordinary deployment on the Ollama ROCm profile
   ansible.builtin.include_tasks: profile.yml
   vars:
     llamacpp_active_profile: ollama-rocm
+    llamacpp_defer_profile_record: true
 
 - name: Stop and disable the standalone runtime during ordinary deployment
   ansible.builtin.systemd:
@@ -177,4 +226,14 @@
     state: stopped
     daemon_reload: true
   failed_when: false
+  when: not ansible_check_mode
+
+- name: Record the ordinary Ollama ROCm inference profile after the standalone runtime stops
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ llamacpp_helper }}"
+      - record-profile
+      - --profile
+      - ollama-rocm
   when: not ansible_check_mode

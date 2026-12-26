@@ -26,6 +26,8 @@ llamacpp_context_size: 32768
 llamacpp_n_predict: 16384
 llamacpp_parallel: 1
 llamacpp_gpu_layers: all
+llamacpp_ready_timeout_s: 180
+llamacpp_ready_request_timeout_s: 5
 llamacpp_artifacts:
   - name: llama-b13368-bin-ubuntu-vulkan-x64.tar.gz
     backend: vulkan

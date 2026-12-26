@@ -29,9 +29,9 @@
         print(dirs[1])
   register: llamacpp_profile_rocm_libs
   changed_when: false
+  failed_when: false
   when:
     - llamacpp_active_profile == 'llamacpp-hip'
-    - not ansible_check_mode
 
 - name: Record private ROCm library directories
   ansible.builtin.set_fact:
@@ -39,7 +39,16 @@
     llamacpp_rocm_libraries_lib: "{{ llamacpp_profile_rocm_libs.stdout_lines[1] }}"
   when:
     - llamacpp_active_profile == 'llamacpp-hip'
-    - not ansible_check_mode
+    - llamacpp_profile_rocm_libs.rc | default(1) == 0
+    - llamacpp_profile_rocm_libs.stdout_lines | default([]) | length >= 2
+
+- name: Report deferred HIP library discovery in check mode
+  ansible.builtin.debug:
+    msg: Private ROCm library paths are deferred until the runtime is installed.
+  when:
+    - llamacpp_active_profile == 'llamacpp-hip'
+    - ansible_check_mode
+    - llamacpp_profile_rocm_libs.rc | default(1) != 0
 
 - name: Discover the selected standalone device
   ansible.builtin.command:
@@ -51,23 +60,32 @@
       - "{{ llamacpp_backend }}"
   register: llamacpp_device_select
   changed_when: false
+  failed_when: false
   when:
     - llamacpp_active_profile in ['llamacpp-hip', 'llamacpp-vulkan']
-    - not ansible_check_mode
 
 - name: Record the selected standalone device
   ansible.builtin.set_fact:
     llamacpp_device: "{{ llamacpp_device_select.stdout | trim }}"
   when:
     - llamacpp_active_profile in ['llamacpp-hip', 'llamacpp-vulkan']
-    - not ansible_check_mode
+    - llamacpp_device_select.rc | default(1) == 0
 
-- name: Use a placeholder device name in check mode
-  ansible.builtin.set_fact:
-    llamacpp_device: "{{ 'ROCm0' if llamacpp_active_profile == 'llamacpp-hip' else 'Vulkan0' }}"
+- name: Fail when a live standalone switch cannot identify the physical device
+  ansible.builtin.fail:
+    msg: "{{ llamacpp_device_select.stderr | default('Unable to select the physical GPU') }}"
+  when:
+    - llamacpp_active_profile in ['llamacpp-hip', 'llamacpp-vulkan']
+    - not ansible_check_mode
+    - llamacpp_device_select.rc | default(1) != 0
+
+- name: Report deferred device selection in check mode
+  ansible.builtin.debug:
+    msg: Physical device selection is deferred until the runtime is installed.
   when:
     - llamacpp_active_profile in ['llamacpp-hip', 'llamacpp-vulkan']
     - ansible_check_mode
+    - llamacpp_device_select.rc | default(1) != 0
 
 - name: Ensure the managed profile directory exists
   ansible.builtin.file:
@@ -76,12 +94,16 @@
     mode: "0750"
 
 - name: Record the active inference profile
-  ansible.builtin.copy:
-    dest: "{{ llamacpp_profile_path }}"
-    content: "{{ llamacpp_active_profile }}\n"
-    owner: root
-    group: root
-    mode: "0644"
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ llamacpp_helper }}"
+      - record-profile
+      - --profile
+      - "{{ llamacpp_active_profile }}"
+  when:
+    - not (llamacpp_defer_profile_record | default(false))
+    - not ansible_check_mode
 
 - name: Install the llama.cpp systemd unit
   ansible.builtin.template:

@@ -94,3 +94,26 @@
     - name: Show runtime validation
       ansible.builtin.debug:
         var: llamacpp_runtime_validate.stdout_lines
+
+    - name: Report model readiness separately from runtime readiness
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ llamacpp_helper }}"
+          - model-status
+      register: llamacpp_model_status
+      changed_when: false
+      check_mode: false
+
+    - name: Show model readiness
+      ansible.builtin.debug:
+        var: llamacpp_model_status.stdout
+
+    - name: Verify ordinary profile consistency
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ llamacpp_helper }}"
+          - verify-consistency
+      changed_when: false
+      check_mode: false

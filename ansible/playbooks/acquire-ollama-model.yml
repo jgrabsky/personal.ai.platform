@@ -10,6 +10,8 @@
     ollama_private_dir: "{{ lookup('ansible.builtin.env', 'PLATFORM_PRIVATE_DIR') | default('/srv/platform/controller/private', true) }}"
     ollama_expected_file: "{{ ollama_private_dir }}/expected.yml"
     ollama_helper: "{{ playbook_dir }}/../../ops/platform_ollama.py"
+    llamacpp_helper: "{{ playbook_dir }}/../../ops/platform_llamacpp.py"
+    platform_mutation_lock_token: acquire-model
   tasks:
     - name: Confirm privilege escalation
       ansible.builtin.command:
@@ -29,6 +31,9 @@
     - name: Load public Ollama pins
       ansible.builtin.include_vars:
         file: "{{ ollama_pins_file }}"
+
+    - name: Acquire the mutation lock
+      ansible.builtin.include_tasks: acquire-mutation-lock.yml
 
     - name: Acquire or confirm the approved model
       ansible.builtin.command:
@@ -66,3 +71,18 @@
       changed_when: false
       check_mode: false
       when: not ansible_check_mode
+
+    - name: Expose the approved GGUF after successful verification
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ llamacpp_helper }}"
+          - expose-model
+          - --expected
+          - "{{ ollama_expected_file }}"
+      register: llamacpp_expose_after_acquire
+      changed_when: "'CHANGED' in llamacpp_expose_after_acquire.stdout"
+      when: not ansible_check_mode
+
+    - name: Release the mutation lock
+      ansible.builtin.include_tasks: release-mutation-lock.yml

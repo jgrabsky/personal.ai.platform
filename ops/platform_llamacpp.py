@@ -49,8 +49,30 @@ PROFILE_PATH = pathlib.Path("/srv/platform/controller/managed/inference-profile"
 OLLAMA_PROFILE_PATH = pathlib.Path("/srv/platform/controller/managed/ollama-profile")
 SOFTWARE_VULKAN_RE = re.compile(r"llvmpipe|lavapipe|swiftshader|software rasterizer", re.I)
 AMD_DEVICE_RE = re.compile(r"8060S|RADV|AMD Radeon|gfx1151", re.I)
-OFFLOAD_RE = re.compile(r"offloaded\s+(\d+)/(\d+)\s+layers", re.I)
+OFFLOAD_RE = re.compile(r"offloaded\s+(\d+)\s*/\s*(\d+)\s+layers", re.I)
 GFX_RE = re.compile(r"gfx1151", re.I)
+DEVICE_LINE_RE = re.compile(r"^\s*((?:Vulkan|ROCm|HIP)\d+)\s*:\s*(.+?)\s*$", re.I)
+CPU_OP_RE = re.compile(
+    r"assigned to device CPU|Flash Attention.+CPU|CPU fallback",
+    re.I,
+)
+SELECTED_DEVICE_RE = re.compile(
+    r"(?:using|selected|offload(?:ing)? to|device)\s+((?:Vulkan|ROCm|HIP)\d+)",
+    re.I,
+)
+DEFAULT_READY_TIMEOUT_S = 180
+DEFAULT_READY_REQUEST_TIMEOUT_S = 5
+MODEL_NOT_ACQUIRED = "model-not-acquired"
+MODEL_ACQUIRED = "model-acquired"
+MODEL_CORRUPT = "model-corrupt"
+MODEL_REGRESSION = "model-readiness-regression"
+ACTIVITY_INACTIVE = "inactive"
+ACTIVITY_IDLE = "idle"
+ACTIVITY_RESIDENT = "resident"
+ACTIVITY_ACTIVE = "active"
+ACTIVITY_QUEUED = "queued"
+ACTIVITY_UNKNOWN = "unknown"
+ACTIVITY_UNAVAILABLE = "unavailable"
 TEST_A_PROMPT = "What is 2+2? Reply with only the number."
 TEST_B_PROMPT = (
     "Write Unreal Engine 5.8 C++ for a bounded inventory resource transfer.\n"
@@ -364,10 +386,7 @@ def validate_extracted_runtime(directory: pathlib.Path, backend: str, version: s
     if library is None:
         raise LlamaCppError(f"Extracted runtime is missing the {backend} backend library")
     probe = run([str(binary), "--version"])
-    output = (probe.stdout + probe.stderr).strip()
-    if probe.returncode != 0 or version.lstrip("b") not in output.replace(".", ""):
-        if version not in output and version.lstrip("b") not in output:
-            raise LlamaCppError(output or "Extracted llama-server did not report the pinned version")
+    require_runtime_version(probe, version)
 
 
 def write_marker(directory: pathlib.Path, pins: dict[str, Any], backend: str) -> None:
@@ -645,30 +664,83 @@ def read_gguf_value(handle: Any, value_type: int) -> Any:
     return raw
 
 
-def verify_model(pins: dict[str, Any]) -> dict[str, Any]:
+def require_runtime_version(probe: subprocess.CompletedProcess[str], version: str) -> str:
+    output = ((probe.stdout or "") + (probe.stderr or "")).strip()
+    if probe.returncode != 0:
+        raise LlamaCppError(output or "llama-server --version failed")
+    if version not in output and version.lstrip("b") not in output.replace(".", ""):
+        raise LlamaCppError(output or "Extracted llama-server did not report the pinned version")
+    return output
+
+
+def model_readiness(pins: dict[str, Any]) -> dict[str, Any]:
     model = pins["llamacpp_model"]
     weight = ollama_blob_path(str(model["weight_sha256"]))
+    link = pathlib.Path(str(pins["llamacpp_model_link"]))
+    previously_exposed = link.is_symlink() or link.exists()
     if not weight.is_file():
-        raise LlamaCppError("Approved Qwen4 weight blob is missing")
-    if weight.stat().st_size != int(model["weight_size"]):
-        raise LlamaCppError("Approved Qwen4 weight blob size does not match the pin")
-    if sha256_file(weight) != model["weight_sha256"]:
-        raise LlamaCppError("Approved Qwen4 weight blob digest does not match the pin")
-    metadata = read_gguf_metadata(weight)
-    architecture = str(metadata.get("general.architecture") or "")
-    if architecture != model["architecture"]:
-        raise LlamaCppError(f"GGUF architecture {architecture or 'missing'} does not match qwen4exp")
-    template = metadata.get("tokenizer.chat_template")
-    if not template:
-        raise LlamaCppError("GGUF metadata does not include a chat template")
+        state = MODEL_REGRESSION if previously_exposed else MODEL_NOT_ACQUIRED
+        return {
+            "state": state,
+            "weight_present": False,
+            "previously_exposed": previously_exposed,
+            "detail": (
+                "Approved Qwen4 weight blob disappeared after a previous exposure"
+                if previously_exposed
+                else "Approved Qwen4 model is not acquired"
+            ),
+        }
+    try:
+        if weight.stat().st_size != int(model["weight_size"]):
+            raise LlamaCppError("Approved Qwen4 weight blob size does not match the pin")
+        if sha256_file(weight) != model["weight_sha256"]:
+            raise LlamaCppError("Approved Qwen4 weight blob digest does not match the pin")
+        metadata = read_gguf_metadata(weight)
+        architecture = str(metadata.get("general.architecture") or "")
+        if architecture != model["architecture"]:
+            raise LlamaCppError(f"GGUF architecture {architecture or 'missing'} does not match qwen4exp")
+        template = metadata.get("tokenizer.chat_template")
+        if not template:
+            raise LlamaCppError("GGUF metadata does not include a chat template")
+    except (LlamaCppError, OSError, ValueError, struct.error) as exc:
+        return {
+            "state": MODEL_CORRUPT,
+            "weight_present": True,
+            "previously_exposed": previously_exposed,
+            "detail": str(exc),
+        }
     return {
+        "state": MODEL_ACQUIRED,
+        "weight_present": True,
+        "previously_exposed": previously_exposed,
         "architecture": architecture,
         "chat_template_present": True,
         "chat_template_chars": len(str(template)),
         "quantization": model["quantization"],
         "weight_sha256": model["weight_sha256"],
         "projector_required": False,
+        "detail": "Approved Qwen4 model is present and verified",
     }
+
+
+def verify_model(pins: dict[str, Any]) -> dict[str, Any]:
+    readiness = model_readiness(pins)
+    if readiness["state"] == MODEL_NOT_ACQUIRED:
+        raise LlamaCppError("Approved Qwen4 model is not acquired")
+    if readiness["state"] == MODEL_REGRESSION:
+        raise LlamaCppError("Approved Qwen4 model readiness regression: weight blob is missing")
+    if readiness["state"] == MODEL_CORRUPT:
+        raise LlamaCppError(f"Approved Qwen4 model failed integrity validation: {readiness['detail']}")
+    return readiness
+
+
+def require_model_for_inference(pins: dict[str, Any]) -> dict[str, Any]:
+    readiness = model_readiness(pins)
+    if readiness["state"] != MODEL_ACQUIRED:
+        raise LlamaCppError(
+            "Inference qualification requires the approved Qwen4 model: " + str(readiness["detail"])
+        )
+    return readiness
 
 
 def llamacpp_group_id(pins: dict[str, Any]) -> int:
@@ -765,7 +837,13 @@ def exposure_matches(
 
 
 def expose_model(pins: dict[str, Any]) -> str:
-    verify_model(pins)
+    readiness = model_readiness(pins)
+    if readiness["state"] == MODEL_NOT_ACQUIRED:
+        return "OK model not acquired"
+    if readiness["state"] == MODEL_REGRESSION:
+        return "OK model readiness regression"
+    if readiness["state"] == MODEL_CORRUPT:
+        raise LlamaCppError(f"Approved Qwen4 model failed integrity validation: {readiness['detail']}")
     model = pins["llamacpp_model"]
     weight = ollama_blob_path(str(model["weight_sha256"]))
     model_dir = pathlib.Path(str(pins["llamacpp_model_dir"]))
@@ -773,6 +851,8 @@ def expose_model(pins: dict[str, Any]) -> str:
     store = pathlib.Path(str(load_ollama_pins()["ollama_models_dir"]))
     model_dir.mkdir(parents=True, exist_ok=True)
     already = exposure_matches(pins, weight, model_dir, link, store)
+    if already:
+        return "OK approved GGUF already exposed read-only"
     os.chown(model_dir, 0, llamacpp_group_id(pins))
     os.chmod(model_dir, 0o750)
     for parent in (
@@ -805,8 +885,6 @@ def expose_model(pins: dict[str, Any]) -> str:
     for entry in weight.parent.iterdir():
         if entry.is_file() and not entry.is_symlink() and entry != weight and llamacpp_can_read(user, entry):
             raise LlamaCppError("llama.cpp identity can read an unapproved Ollama blob")
-    if already:
-        return "OK approved GGUF already exposed read-only"
     return "CHANGED approved GGUF exposed read-only"
 
 
@@ -822,6 +900,22 @@ def read_active_profile(path: pathlib.Path | None = None) -> str:
         return PROFILE_OLLAMA_ROCM
     value = profile_path.read_text(encoding="utf-8").strip()
     return require_profile_name(value)
+
+
+def write_active_profile(profile: str, path: pathlib.Path | None = None) -> str:
+    selected = require_profile_name(profile)
+    profile_path = path or PROFILE_PATH
+    profile_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = profile_path.with_suffix(".tmp")
+    temporary.write_text(selected + "\n", encoding="utf-8")
+    if os.name != "nt":
+        os.chmod(temporary, 0o644)
+        try:
+            os.chown(temporary, 0, 0)
+        except OSError:
+            pass
+    temporary.replace(profile_path)
+    return selected
 
 
 def service_active(name: str) -> bool:
@@ -850,28 +944,159 @@ def concurrent_runtimes() -> bool:
     return service_active("ollama") and service_active("llamacpp")
 
 
-def ollama_busy() -> bool:
+def ollama_activity() -> dict[str, Any]:
+    if not service_active("ollama"):
+        return {
+            "runtime": "ollama",
+            "state": ACTIVITY_INACTIVE,
+            "detail": "Ollama service is inactive",
+            "limitation": "",
+        }
     try:
         request = urllib.request.Request("http://127.0.0.1:11434/api/ps")
         with urllib.request.urlopen(request, timeout=5) as response:
-            payload = json.loads(response.read().decode("utf-8"))
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
-        return False
-    models = payload.get("models") if isinstance(payload, dict) else None
-    return bool(models)
-
-
-def llamacpp_busy(pins: dict[str, Any]) -> bool:
+            status = getattr(response, "status", 200)
+            raw = response.read().decode("utf-8")
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return {
+            "runtime": "ollama",
+            "state": ACTIVITY_UNKNOWN,
+            "detail": f"Ollama activity probe failed: {exc}",
+            "limitation": "Ollama activity is unknown",
+        }
+    if status != 200:
+        return {
+            "runtime": "ollama",
+            "state": ACTIVITY_UNKNOWN,
+            "detail": f"Ollama /api/ps returned HTTP {status}",
+            "limitation": "Ollama activity is unknown",
+        }
     try:
-        payload = api_json(pins, "/slots")
-    except LlamaCppError:
-        return False
-    if isinstance(payload, list):
-        return any(isinstance(slot, dict) and slot.get("is_processing") for slot in payload)
-    return False
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return {
+            "runtime": "ollama",
+            "state": ACTIVITY_UNKNOWN,
+            "detail": "Ollama /api/ps returned invalid JSON",
+            "limitation": "Ollama activity is unknown",
+        }
+    if not isinstance(payload, dict) or "models" not in payload:
+        return {
+            "runtime": "ollama",
+            "state": ACTIVITY_UNKNOWN,
+            "detail": "Ollama /api/ps returned a malformed payload",
+            "limitation": "Ollama activity is unknown",
+        }
+    models = payload.get("models")
+    if not isinstance(models, list):
+        return {
+            "runtime": "ollama",
+            "state": ACTIVITY_UNKNOWN,
+            "detail": "Ollama /api/ps models field is malformed",
+            "limitation": "Ollama activity is unknown",
+        }
+    if not models:
+        return {
+            "runtime": "ollama",
+            "state": ACTIVITY_IDLE,
+            "detail": "Ollama is active with no resident model",
+            "limitation": "",
+        }
+    return {
+        "runtime": "ollama",
+        "state": ACTIVITY_RESIDENT,
+        "detail": "Ollama has a resident model",
+        "limitation": (
+            "Ollama 0.40.26 /api/ps reports residency and does not distinguish "
+            "an active generation from an idle resident model"
+        ),
+    }
 
 
-def api_json(pins: dict[str, Any], path: str, payload: dict[str, Any] | None = None, timeout: int = 30) -> Any:
+def llamacpp_activity(pins: dict[str, Any]) -> dict[str, Any]:
+    if not service_active("llamacpp"):
+        return {
+            "runtime": "llamacpp",
+            "state": ACTIVITY_INACTIVE,
+            "detail": "Standalone llama.cpp service is inactive",
+            "limitation": "",
+        }
+    try:
+        payload = api_json(pins, "/slots", timeout=5)
+    except LlamaCppError as exc:
+        return {
+            "runtime": "llamacpp",
+            "state": ACTIVITY_UNKNOWN,
+            "detail": f"llama.cpp /slots probe failed: {exc}",
+            "limitation": "llama.cpp activity is unknown",
+        }
+    if not isinstance(payload, list):
+        return {
+            "runtime": "llamacpp",
+            "state": ACTIVITY_UNKNOWN,
+            "detail": "llama.cpp /slots returned a malformed payload",
+            "limitation": "llama.cpp activity is unknown",
+        }
+    processing = False
+    queued = False
+    for slot in payload:
+        if not isinstance(slot, dict):
+            return {
+                "runtime": "llamacpp",
+                "state": ACTIVITY_UNKNOWN,
+                "detail": "llama.cpp /slots contains a malformed slot",
+                "limitation": "llama.cpp activity is unknown",
+            }
+        if slot.get("is_processing"):
+            processing = True
+        state = str(slot.get("state") or "").lower()
+        if state in {"queued", "waiting"} or slot.get("has_next_token") is False and slot.get("is_processing"):
+            queued = queued or state in {"queued", "waiting"}
+        if int(slot.get("n_queue") or slot.get("queue") or 0) > 0:
+            queued = True
+    if processing:
+        return {
+            "runtime": "llamacpp",
+            "state": ACTIVITY_ACTIVE,
+            "detail": "llama.cpp is processing an inference request",
+            "limitation": "",
+        }
+    if queued:
+        return {
+            "runtime": "llamacpp",
+            "state": ACTIVITY_QUEUED,
+            "detail": "llama.cpp has queued inference requests",
+            "limitation": "",
+        }
+    return {
+        "runtime": "llamacpp",
+        "state": ACTIVITY_IDLE,
+        "detail": "llama.cpp is active and idle",
+        "limitation": "",
+    }
+
+
+def refuse_if_disruptive(activity: dict[str, Any], action: str) -> None:
+    state = activity["state"]
+    if state in {ACTIVITY_INACTIVE, ACTIVITY_IDLE}:
+        return
+    if state == ACTIVITY_RESIDENT:
+        raise LlamaCppError(
+            f"Refusing to {action}: {activity['detail']}. {activity.get('limitation') or ''}".strip()
+        )
+    if state in {ACTIVITY_ACTIVE, ACTIVITY_QUEUED}:
+        raise LlamaCppError(f"Refusing to interrupt {activity['detail']} during {action}")
+    raise LlamaCppError(
+        f"Refusing to {action} because runtime activity is {state}: {activity['detail']}"
+    )
+
+
+def api_request(
+    pins: dict[str, Any],
+    path: str,
+    payload: dict[str, Any] | None = None,
+    timeout: int = 30,
+) -> tuple[int, str]:
     url = f"http://{pins['llamacpp_host']}:{pins['llamacpp_port']}{path}"
     data = None if payload is None else json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(url, data=data, method="GET" if payload is None else "POST")
@@ -879,10 +1104,85 @@ def api_json(pins: dict[str, Any], path: str, payload: dict[str, Any] | None = N
         request.add_header("Content-Type", "application/json")
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            loaded = json.loads(response.read().decode("utf-8"))
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+            return int(getattr(response, "status", 200)), response.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+        return int(exc.code), body
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise LlamaCppError(f"Local llama.cpp API request failed: {exc}") from exc
+
+
+def api_json(pins: dict[str, Any], path: str, payload: dict[str, Any] | None = None, timeout: int = 30) -> Any:
+    status, raw = api_request(pins, path, payload, timeout)
+    if status >= 400:
+        raise LlamaCppError(f"Local llama.cpp API request failed: HTTP {status}")
+    try:
+        loaded = json.loads(raw)
+    except json.JSONDecodeError as exc:
         raise LlamaCppError(f"Local llama.cpp API request failed: {exc}") from exc
     return loaded
+
+
+def validate_health_response(status: int, raw: str) -> dict[str, Any]:
+    if status == 503:
+        raise LlamaCppError("llama.cpp is still loading the model")
+    if status != 200:
+        raise LlamaCppError(f"llama.cpp health check failed with HTTP {status}")
+    if not raw.strip():
+        raise LlamaCppError("llama.cpp health check returned an empty response")
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise LlamaCppError("llama.cpp health check returned invalid JSON") from exc
+    if not isinstance(payload, dict) or not payload:
+        raise LlamaCppError("llama.cpp health check returned a malformed payload")
+    health_status = payload.get("status")
+    if health_status not in {"ok", "healthy"}:
+        raise LlamaCppError(f"llama.cpp health check reported status {health_status!r}")
+    return payload
+
+
+def ready_timeouts(pins: dict[str, Any]) -> tuple[float, float]:
+    overall = float(pins.get("llamacpp_ready_timeout_s") or DEFAULT_READY_TIMEOUT_S)
+    request = float(pins.get("llamacpp_ready_request_timeout_s") or DEFAULT_READY_REQUEST_TIMEOUT_S)
+    return overall, request
+
+
+def wait_until_ready(pins: dict[str, Any], timeout_s: float | None = None) -> dict[str, Any]:
+    overall, request_timeout = ready_timeouts(pins)
+    if timeout_s is not None:
+        overall = float(timeout_s)
+    deadline = time.monotonic() + overall
+    last_error = "llama.cpp did not become ready"
+    while time.monotonic() < deadline:
+        if not service_active("llamacpp"):
+            raise LlamaCppError("llama.cpp service terminated during startup")
+        remaining = deadline - time.monotonic()
+        try:
+            status, raw = api_request(pins, "/health", timeout=max(1, min(request_timeout, remaining)))
+            if status == 503:
+                last_error = "llama.cpp is still loading the model"
+                time.sleep(0.5)
+                continue
+            payload = validate_health_response(status, raw)
+            return payload
+        except LlamaCppError as exc:
+            message = str(exc)
+            last_error = message
+            transient = (
+                "Connection refused" in message
+                or "timed out" in message.lower()
+                or "still loading" in message
+                or "HTTP 503" in message
+            )
+            if not transient:
+                raise
+            time.sleep(0.5)
+    identity = service_identity("llamacpp")
+    raise LlamaCppError(
+        "llama.cpp did not become ready before the startup deadline: "
+        f"{last_error}; pid={identity.get('pid')} invocation={identity.get('invocation_id')}"
+    )
 
 
 def inspect_cli(pins: dict[str, Any], backend: str) -> dict[str, str]:
@@ -892,6 +1192,8 @@ def inspect_cli(pins: dict[str, Any], backend: str) -> dict[str, str]:
     env = os.environ.copy()
     env["LD_LIBRARY_PATH"] = hip_library_path(pins) if backend == "hip" else vulkan_library_path(pins)
     help_text = run([str(binary), "--help"], env=env)
+    if help_text.returncode != 0:
+        raise LlamaCppError((help_text.stderr or help_text.stdout or "llama-server --help failed").strip())
     output = (help_text.stdout or "") + (help_text.stderr or "")
     required = [
         "--list-devices",
@@ -911,8 +1213,10 @@ def inspect_cli(pins: dict[str, Any], backend: str) -> dict[str, str]:
     reasoning = "--reasoning" if "--reasoning" in output else ""
     reasoning_effort = "--reasoning-effort" if "--reasoning-effort" in output else ""
     version = run([str(binary), "--version"], env=env)
-    version_text = ((version.stdout or "") + (version.stderr or "")).strip()
+    version_text = require_runtime_version(version, str(pins["llamacpp_version"]))
     devices = run([str(binary), "--list-devices"], env=env)
+    if devices.returncode != 0:
+        raise LlamaCppError((devices.stderr or devices.stdout or "llama-server --list-devices failed").strip())
     device_text = ((devices.stdout or "") + (devices.stderr or "")).strip()
     return {
         "help": output,
@@ -923,26 +1227,66 @@ def inspect_cli(pins: dict[str, Any], backend: str) -> dict[str, str]:
     }
 
 
+def parse_device_listing(text: str) -> list[dict[str, str]]:
+    devices: list[dict[str, str]] = []
+    for raw in text.splitlines():
+        match = DEVICE_LINE_RE.match(raw)
+        if match is None:
+            continue
+        devices.append({"id": match.group(1), "description": match.group(2).strip()})
+    return devices
+
+
+def classify_listed_device(device: dict[str, str]) -> str:
+    description = device.get("description") or ""
+    if SOFTWARE_VULKAN_RE.search(description):
+        return "software"
+    if AMD_DEVICE_RE.search(description):
+        return "amd-hardware"
+    return "other"
+
+
+def select_device_from_listing(backend: str, listing: str) -> str:
+    devices = parse_device_listing(listing)
+    if not devices:
+        raise LlamaCppError(f"{backend} device enumeration is malformed or empty")
+    if backend == "hip":
+        hardware = [
+            device
+            for device in devices
+            if device["id"].upper().startswith(("ROCM", "HIP")) and classify_listed_device(device) == "amd-hardware"
+        ]
+        named = [device for device in hardware if "8060S" in device["description"] or "gfx1151" in device["description"]]
+        chosen = named or hardware
+        if not chosen:
+            raise LlamaCppError("HIP device enumeration did not report the Radeon 8060S")
+        if len(chosen) > 1 and not named:
+            raise LlamaCppError("HIP device enumeration found multiple AMD devices without a unique 8060S match")
+        if len(named) > 1:
+            raise LlamaCppError("HIP device enumeration found multiple Radeon 8060S matches")
+        return chosen[0]["id"]
+    software = [device for device in devices if classify_listed_device(device) == "software"]
+    hardware = [
+        device
+        for device in devices
+        if device["id"].upper().startswith("VULKAN") and classify_listed_device(device) == "amd-hardware"
+    ]
+    named = [device for device in hardware if "8060S" in device["description"] or "gfx1151" in device["description"]]
+    chosen = named or hardware
+    if not chosen:
+        if software and not hardware:
+            raise LlamaCppError("Vulkan device enumeration found only a software device")
+        raise LlamaCppError("Vulkan device enumeration did not report the physical AMD GPU")
+    if len(chosen) > 1 and not named:
+        raise LlamaCppError("Vulkan device enumeration found multiple AMD devices without a unique 8060S match")
+    if len(named) > 1:
+        raise LlamaCppError("Vulkan device enumeration found multiple Radeon 8060S matches")
+    return chosen[0]["id"]
+
+
 def select_device(pins: dict[str, Any], backend: str) -> str:
     inspected = inspect_cli(pins, backend)
-    devices = inspected["devices"]
-    if backend == "hip":
-        if "ROCm" not in devices and "HIP" not in devices:
-            raise LlamaCppError("HIP device enumeration did not report a ROCm device")
-        if not AMD_DEVICE_RE.search(devices):
-            raise LlamaCppError("HIP device enumeration did not report the Radeon 8060S")
-        match = re.search(r"(ROCm\d+|HIP\d+)", devices)
-        if match is None:
-            raise LlamaCppError("HIP device name is unavailable")
-        return match.group(1)
-    if SOFTWARE_VULKAN_RE.search(devices) and not AMD_DEVICE_RE.search(devices):
-        raise LlamaCppError("Vulkan device enumeration found only a software device")
-    if not AMD_DEVICE_RE.search(devices):
-        raise LlamaCppError("Vulkan device enumeration did not report the physical AMD GPU")
-    match = re.search(r"(Vulkan\d+)", devices)
-    if match is None:
-        raise LlamaCppError("Vulkan device name is unavailable")
-    return match.group(1)
+    return select_device_from_listing(backend, inspected["devices"])
 
 
 def validate_libraries(pins: dict[str, Any], backend: str) -> list[str]:
@@ -1006,9 +1350,17 @@ def validate_install(pins: dict[str, Any], expected: pathlib.Path) -> list[str]:
     messages.append(f"Runtime version: {pins['llamacpp_version']}")
     messages.extend(validate_libraries(pins, "vulkan"))
     messages.extend(validate_libraries(pins, "hip"))
-    model = verify_model(pins)
-    messages.append(f"GGUF architecture: {model['architecture']}")
-    messages.append("Chat template present")
+    readiness = model_readiness(pins)
+    messages.append(f"Model readiness: {readiness['state']}")
+    messages.append(str(readiness["detail"]))
+    if readiness["state"] == MODEL_CORRUPT:
+        raise LlamaCppError(f"Approved Qwen4 model failed integrity validation: {readiness['detail']}")
+    if readiness["state"] == MODEL_ACQUIRED:
+        messages.append(f"GGUF architecture: {readiness['architecture']}")
+        messages.append("Chat template present")
+        link = pathlib.Path(str(pins["llamacpp_model_link"]))
+        if not link.is_symlink():
+            raise LlamaCppError("Approved GGUF is present but the restricted exposure is missing")
     if concurrent_runtimes():
         raise LlamaCppError("Ollama and llama.cpp inference services are both active")
     profile = read_active_profile()
@@ -1022,20 +1374,101 @@ def validate_install(pins: dict[str, Any], expected: pathlib.Path) -> list[str]:
     return messages
 
 
-def service_journal(unit: str) -> str:
-    result = run(["journalctl", "-u", unit, "-b", "--no-pager", "--output=cat"])
+def service_identity(unit: str) -> dict[str, str]:
+    result = run(
+        [
+            "systemctl",
+            "show",
+            unit,
+            "--property=MainPID,InvocationID,ExecMainStartTimestamp,ActiveState",
+        ]
+    )
+    if result.returncode != 0:
+        raise LlamaCppError(result.stderr.strip() or f"Unable to inspect the {unit} service identity")
+    values: dict[str, str] = {}
+    for line in (result.stdout or "").splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            values[key] = value.strip()
+    pid = values.get("MainPID") or ""
+    invocation = values.get("InvocationID") or ""
+    if not pid or pid == "0":
+        raise LlamaCppError(f"{unit} service PID is unavailable")
+    if not invocation:
+        raise LlamaCppError(f"{unit} service invocation identity is unavailable")
+    return {
+        "pid": pid,
+        "invocation_id": invocation,
+        "started": values.get("ExecMainStartTimestamp") or "",
+        "active_state": values.get("ActiveState") or "",
+    }
+
+
+def service_journal(unit: str, identity: dict[str, str] | None = None) -> str:
+    current = identity or service_identity(unit)
+    result = run(
+        [
+            "journalctl",
+            "-u",
+            unit,
+            f"_SYSTEMD_INVOCATION_ID={current['invocation_id']}",
+            "--no-pager",
+            "--output=cat",
+        ]
+    )
     if result.returncode != 0:
         raise LlamaCppError(result.stderr.strip() or f"Unable to read the {unit} journal")
+    if not (result.stdout or "").strip():
+        raise LlamaCppError(
+            f"Current {unit} invocation {current['invocation_id']} produced no journal evidence"
+        )
     return result.stdout
 
 
-def runner_maps(unit: str) -> str:
-    result = run(["systemctl", "show", "-p", "MainPID", "--value", unit])
-    pid = (result.stdout or "").strip()
-    if result.returncode != 0 or not pid or pid == "0":
-        raise LlamaCppError(f"{unit} service PID is unavailable")
+def runner_maps(unit: str, identity: dict[str, str] | None = None) -> str:
+    current = identity or service_identity(unit)
+    pid = current["pid"]
     maps = pathlib.Path(f"/proc/{pid}/maps")
     return maps.read_text(encoding="utf-8", errors="replace") if maps.is_file() else ""
+
+
+def classify_offload(journal: str) -> dict[str, Any]:
+    matches = list(OFFLOAD_RE.finditer(journal))
+    if not matches:
+        return {"placement": "unverified", "offloaded": None, "total": None}
+    offloaded, total = int(matches[-1].group(1)), int(matches[-1].group(2))
+    if offloaded < 0 or total <= 0 or offloaded > total:
+        raise LlamaCppError(f"Runtime reported impossible GPU layer counts {offloaded}/{total}")
+    if offloaded == total:
+        placement = "full"
+    elif offloaded == 0:
+        placement = "zero"
+    else:
+        placement = "partial"
+    return {"placement": placement, "offloaded": offloaded, "total": total}
+
+
+def cpu_operation_warnings(journal: str) -> list[str]:
+    return [line.strip() for line in journal.splitlines() if CPU_OP_RE.search(line)]
+
+
+def software_renderer_disposition(journal: str, selected_device: str, listing: str = "") -> str:
+    selected_lines = [
+        line
+        for line in journal.splitlines()
+        if selected_device in line or SELECTED_DEVICE_RE.search(line)
+    ]
+    if any(SOFTWARE_VULKAN_RE.search(line) and selected_device in line for line in selected_lines):
+        return "selected"
+    if any(
+        SOFTWARE_VULKAN_RE.search(line) and re.search(r"using|selected|offload", line, re.I)
+        for line in journal.splitlines()
+    ):
+        return "executing"
+    enumerated = bool(SOFTWARE_VULKAN_RE.search(journal) or SOFTWARE_VULKAN_RE.search(listing))
+    if enumerated:
+        return "enumerated"
+    return "absent"
 
 
 def classify_backend_maps(maps: str, profile: str) -> str:
@@ -1149,20 +1582,21 @@ def qualify_runtime(pins: dict[str, Any], expected: pathlib.Path, profile: str) 
         raise LlamaCppError("Active inference profile does not match the requested qualification profile")
     if concurrent_runtimes():
         raise LlamaCppError("Ollama and llama.cpp inference services are both active")
+    require_model_for_inference(pins)
     backend = "hip" if selected == PROFILE_HIP else "vulkan"
     messages = validate_install(pins, expected)
+    wait_until_ready(pins)
     require_loopback(int(pins["llamacpp_port"]))
-    health = api_json(pins, "/health")
-    if not isinstance(health, dict) or str(health.get("status") or "ok") not in {"ok", "healthy"}:
-        if health != {"status": "ok"} and "ok" not in json.dumps(health):
-            raise LlamaCppError("llama.cpp health check failed")
     messages.append("Runtime health check passed")
+    identity = service_identity("llamacpp")
     inspected = inspect_cli(pins, backend)
     messages.append(f"Binary version: {inspected['version'].splitlines()[0] if inspected['version'] else 'unknown'}")
     device = select_device(pins, backend)
     messages.append(f"Selected device: {device}")
-    journal = service_journal("llamacpp")
-    maps = runner_maps("llamacpp")
+    messages.append(f"Runtime PID: {identity['pid']}")
+    messages.append(f"Runtime invocation: {identity['invocation_id']}")
+    journal = service_journal("llamacpp", identity)
+    maps = runner_maps("llamacpp", identity)
     loaded = classify_backend_maps(maps, selected)
     if selected == PROFILE_HIP:
         if loaded != "hip":
@@ -1176,17 +1610,27 @@ def qualify_runtime(pins: dict[str, Any], expected: pathlib.Path, profile: str) 
             raise LlamaCppError("Vulkan qualification executed on HIP")
         if loaded != "vulkan":
             raise LlamaCppError("Vulkan qualification did not load the Vulkan backend")
-        if SOFTWARE_VULKAN_RE.search(journal):
+        disposition = software_renderer_disposition(journal, device, inspected["devices"])
+        messages.append(f"Software renderer disposition: {disposition}")
+        if disposition in {"selected", "executing"}:
             raise LlamaCppError("Vulkan qualification selected a software renderer")
-        if not AMD_DEVICE_RE.search(journal):
+        if not AMD_DEVICE_RE.search(journal) and not AMD_DEVICE_RE.search(inspected["devices"]):
             raise LlamaCppError("Vulkan qualification did not report the physical AMD GPU")
-    layers = OFFLOAD_RE.search(journal)
-    if layers is None:
+    offload = classify_offload(journal)
+    if offload["placement"] == "unverified":
         raise LlamaCppError("Runtime did not report GPU layer offload")
-    offloaded, total = int(layers.group(1)), int(layers.group(2))
-    if offloaded <= 0:
+    if offload["placement"] == "zero":
         raise LlamaCppError("Runtime fell back to CPU-only execution")
-    messages.append(f"Offloaded layers: {offloaded}/{total}")
+    if offload["placement"] != "full":
+        raise LlamaCppError(
+            f"Runtime reported partial GPU layer offload {offload['offloaded']}/{offload['total']}"
+        )
+    messages.append(f"Offloaded layers: {offload['offloaded']}/{offload['total']}")
+    messages.append("Layer placement: full")
+    warnings = cpu_operation_warnings(journal)
+    if warnings:
+        messages.append("Operation-level CPU fallback:")
+        messages.extend(warnings)
     sampler = TelemetrySampler()
     sampler.start()
     generated = api_json(
@@ -1196,6 +1640,9 @@ def qualify_runtime(pins: dict[str, Any], expected: pathlib.Path, profile: str) 
         timeout=300,
     )
     telemetry = sampler.stop()
+    after = service_identity("llamacpp")
+    if after["pid"] != identity["pid"] or after["invocation_id"] != identity["invocation_id"]:
+        raise LlamaCppError("llama.cpp process identity changed during qualification")
     if not isinstance(generated, dict):
         raise LlamaCppError("Basic inference returned a malformed response")
     classification = classify_completion(generated, 256)
@@ -1208,7 +1655,7 @@ def qualify_runtime(pins: dict[str, Any], expected: pathlib.Path, profile: str) 
     if busy <= 0 and (telemetry.get("peak_vram_used_bytes") or 0) <= 0:
         raise LlamaCppError("GPU telemetry did not corroborate physical execution")
     messages.append("GPU inference succeeded")
-    messages.append(f"Placement: full-{backend}-gpu-offload")
+    messages.append(f"Placement: full-{backend}-gpu-layer-offload")
     if telemetry.get("peak_gpu_busy_percent") is not None:
         messages.append(f"Peak GPU busy percent: {telemetry['peak_gpu_busy_percent']}")
     messages.append(json.dumps({"basic_inference": classification, "telemetry": telemetry}, indent=2))
@@ -1349,14 +1796,74 @@ def observe_backend(pins: dict[str, Any], expected: pathlib.Path, profile: str) 
     return messages
 
 
-def validate_profile_switch(target: str) -> list[str]:
-    require_profile_name(target)
-    messages = [f"Requested profile: {target}"]
+def require_idle_runtimes(pins: dict[str, Any], action: str) -> list[str]:
+    ollama = ollama_activity()
+    llamacpp = llamacpp_activity(pins)
+    messages = [
+        f"Ollama activity: {ollama['state']}",
+        f"llama.cpp activity: {llamacpp['state']}",
+    ]
+    if ollama.get("limitation"):
+        messages.append(str(ollama["limitation"]))
+    if ollama["state"] not in {ACTIVITY_INACTIVE, ACTIVITY_IDLE}:
+        refuse_if_disruptive(ollama, action)
+    if llamacpp["state"] not in {ACTIVITY_INACTIVE, ACTIVITY_IDLE}:
+        refuse_if_disruptive(llamacpp, action)
+    messages.append(f"Runtime activity allows {action}")
+    return messages
+
+
+def validate_profile_switch(pins: dict[str, Any], target: str) -> list[str]:
+    selected = require_profile_name(target)
+    messages = [f"Requested profile: {selected}"]
     if concurrent_runtimes():
         raise LlamaCppError("Refusing to switch while both inference services are active")
-    if ollama_busy():
-        raise LlamaCppError("Refusing to interrupt an active Ollama inference request")
-    messages.append("No active Ollama request is blocking the switch")
+    ollama = ollama_activity()
+    llamacpp = llamacpp_activity(pins)
+    messages.append(f"Ollama activity: {ollama['state']}")
+    messages.append(f"llama.cpp activity: {llamacpp['state']}")
+    if ollama.get("limitation"):
+        messages.append(str(ollama["limitation"]))
+    current = read_active_profile()
+    if selected in STANDALONE_PROFILES:
+        require_model_for_inference(pins)
+        if ollama["state"] not in {ACTIVITY_INACTIVE, ACTIVITY_IDLE}:
+            refuse_if_disruptive(ollama, "switch to standalone llama.cpp")
+        if llamacpp["state"] not in {ACTIVITY_INACTIVE, ACTIVITY_IDLE}:
+            refuse_if_disruptive(llamacpp, "switch standalone backends")
+    else:
+        if llamacpp["state"] not in {ACTIVITY_INACTIVE, ACTIVITY_IDLE}:
+            refuse_if_disruptive(llamacpp, "switch to Ollama")
+        if current != selected:
+            if ollama["state"] not in {ACTIVITY_INACTIVE, ACTIVITY_IDLE}:
+                refuse_if_disruptive(ollama, "change the Ollama runtime")
+        elif ollama["state"] in {ACTIVITY_UNKNOWN, ACTIVITY_UNAVAILABLE, ACTIVITY_ACTIVE, ACTIVITY_QUEUED}:
+            refuse_if_disruptive(ollama, "continue ordinary Ollama operation")
+        elif ollama["state"] == ACTIVITY_RESIDENT:
+            messages.append(str(ollama.get("limitation") or "Ollama has a resident model"))
+    messages.append("Runtime activity allows the requested transition")
+    return messages
+
+
+def verify_profile_consistency(pins: dict[str, Any]) -> list[str]:
+    profile = read_active_profile()
+    ollama_active = service_active("ollama")
+    llamacpp_active = service_active("llamacpp")
+    messages = [
+        f"Recorded inference profile: {profile}",
+        f"Ollama active: {ollama_active}",
+        f"llama.cpp active: {llamacpp_active}",
+    ]
+    if ollama_active and llamacpp_active:
+        raise LlamaCppError("Ollama and llama.cpp inference services are both active")
+    if profile in STANDALONE_PROFILES:
+        if not llamacpp_active or ollama_active:
+            raise LlamaCppError("Recorded standalone profile does not match the running services")
+        require_loopback(int(pins["llamacpp_port"]))
+    else:
+        if llamacpp_active or not ollama_active:
+            raise LlamaCppError("Recorded Ollama profile does not match the running services")
+    messages.append("Profile marker and running services are consistent")
     return messages
 
 
@@ -1406,8 +1913,17 @@ def main(argv: list[str] | None = None) -> int:
     inspect.add_argument("--backend", required=True, choices=("hip", "vulkan"))
     select = sub.add_parser("select-device")
     select.add_argument("--backend", required=True, choices=("hip", "vulkan"))
+    ready = sub.add_parser("wait-ready")
+    ready.add_argument("--timeout", type=float)
+    record = sub.add_parser("record-profile")
+    record.add_argument("--profile", required=True, choices=ALLOWED_PROFILES)
     sub.add_parser("active-profile")
     sub.add_parser("verify-model")
+    sub.add_parser("model-status")
+    sub.add_parser("assess-activity")
+    idle = sub.add_parser("require-idle")
+    idle.add_argument("--action", default="disrupt the runtime")
+    sub.add_parser("verify-consistency")
     sub.add_parser("disk-usage")
     args = parser.parse_args(argv)
     try:
@@ -1452,7 +1968,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"llama.cpp {args.profile} observation completed")
             return 0
         if args.command == "validate-switch":
-            for message in validate_profile_switch(args.profile):
+            for message in validate_profile_switch(pins, args.profile):
                 print(message)
             return 0
         if args.command == "inspect-cli":
@@ -1462,8 +1978,31 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "select-device":
             print(select_device(pins, args.backend))
             return 0
+        if args.command == "wait-ready":
+            json.dump(wait_until_ready(pins, args.timeout), sys.stdout, indent=2)
+            sys.stdout.write("\n")
+            return 0
+        if args.command == "record-profile":
+            print(write_active_profile(args.profile))
+            return 0
         if args.command == "active-profile":
             print(read_active_profile())
+            return 0
+        if args.command == "model-status":
+            json.dump(model_readiness(pins), sys.stdout, indent=2)
+            sys.stdout.write("\n")
+            return 0
+        if args.command == "assess-activity":
+            json.dump({"ollama": ollama_activity(), "llamacpp": llamacpp_activity(pins)}, sys.stdout, indent=2)
+            sys.stdout.write("\n")
+            return 0
+        if args.command == "require-idle":
+            for message in require_idle_runtimes(pins, args.action):
+                print(message)
+            return 0
+        if args.command == "verify-consistency":
+            for message in verify_profile_consistency(pins):
+                print(message)
             return 0
         if args.command == "disk-usage":
             json.dump(disk_usage(pins), sys.stdout, indent=2)
