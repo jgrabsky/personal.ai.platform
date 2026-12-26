@@ -25,7 +25,11 @@ EXPECTED_REPOSITORY = "jgrabsky/personal.ai.platform"
 EXPECTED_REF = "refs/heads/main"
 EXPECTED_WORKFLOW_NAME = "ci"
 EXPECTED_WORKFLOW_PATH = ".github/workflows/ci.yml"
+EXPECTED_WORKFLOW_REF = "jgrabsky/personal.ai.platform/.github/workflows/ci.yml@refs/heads/main"
+EXPECTED_SIGNER_WORKFLOW = "jgrabsky/personal.ai.platform/.github/workflows/ci.yml"
 EXPECTED_EVENT = "push"
+LOCAL_EVENT = "local"
+LOCAL_RUN_ID = "local"
 BUNDLE_REF = "refs/heads/main"
 MANIFEST_SCHEMA_VERSION = 1
 ARTIFACT_FORMAT = "git-bundle"
@@ -78,7 +82,11 @@ TEXT_SUFFIXES = {
     ".service",
 }
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+POSITIVE_INT_RE = re.compile(r"^[1-9][0-9]*$")
+PEM_RE = re.compile(r"BEGIN (?:RSA |OPENSSH |EC |DSA )?PRIVATE KEY")
 GIT_TIMEOUT_S = 60
+_HOOKS_DIR: pathlib.Path | None = None
 NETWORK_TIMEOUT_S = 30
 PUBLIC_REMOTE = "https://github.com/jgrabsky/personal.ai.platform.git"
 
@@ -108,13 +116,51 @@ def sha256_file(path: pathlib.Path) -> str:
     return digest.hexdigest()
 
 
+def _hooks_dir() -> str:
+    global _HOOKS_DIR
+    if _HOOKS_DIR is None or not _HOOKS_DIR.is_dir():
+        _HOOKS_DIR = pathlib.Path(tempfile.mkdtemp(prefix="platform-candidate-hooks-"))
+        (_HOOKS_DIR / "empty.gitconfig").write_text("", encoding="utf-8")
+    return str(_HOOKS_DIR)
+
+
+def _git_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = str(pathlib.Path(_hooks_dir()) / "empty.gitconfig")
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["GIT_ATTR_NOSYSTEM"] = "1"
+    return env
+
+
 def git(
     repo: pathlib.Path | None,
     *args: str,
     timeout_s: float = GIT_TIMEOUT_S,
     check: bool = False,
 ) -> subprocess.CompletedProcess[str]:
-    argv = ["git"]
+    argv = [
+        "git",
+        "-c",
+        f"core.hooksPath={_hooks_dir()}",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.autocrlf=false",
+        "-c",
+        "core.eol=lf",
+        "-c",
+        "core.attributesFile=",
+        "-c",
+        "filter.lfs.smudge=",
+        "-c",
+        "filter.lfs.clean=",
+        "-c",
+        "filter.lfs.process=",
+        "-c",
+        "diff.external=",
+    ]
     if repo is not None:
         argv.extend(["-C", str(repo)])
     argv.extend(args)
@@ -124,6 +170,7 @@ def git(
         capture_output=True,
         text=True,
         timeout=timeout_s,
+        env=_git_env(),
     )
     if check and result.returncode != 0:
         detail = (result.stderr or result.stdout).strip() or "git command failed"
@@ -152,7 +199,10 @@ def evaluate_eligibility(context: Mapping[str, Any]) -> dict[str, Any]:
     checkout_sha = str(context.get("checkout_sha") or "")
     live_main_sha = str(context.get("live_main_sha") or "")
     cancelled = bool(context.get("cancelled"))
-    workflow_path = str(context.get("workflow_path") or EXPECTED_WORKFLOW_PATH)
+    mode = str(context.get("mode") or "")
+    workflow_path = context.get("workflow_path")
+    run_id = context.get("workflow_run_id")
+    run_attempt = context.get("workflow_run_attempt")
     prerequisites = context.get("prerequisites") or {}
 
     if repository != EXPECTED_REPOSITORY:
@@ -161,9 +211,20 @@ def evaluate_eligibility(context: Mapping[str, Any]) -> dict[str, Any]:
         reasons.append("event is not a trusted push")
     if ref != EXPECTED_REF:
         reasons.append("ref is not refs/heads/main")
-    if workflow_path not in {EXPECTED_WORKFLOW_PATH, f"{EXPECTED_REPOSITORY}/{EXPECTED_WORKFLOW_PATH}@refs/heads/main"}:
-        if not str(workflow_path).endswith(EXPECTED_WORKFLOW_PATH):
-            reasons.append("workflow path is not the trusted CI workflow")
+    if mode not in {"local", "ci"}:
+        reasons.append("eligibility mode is missing or unsupported")
+    if not workflow_path:
+        reasons.append("workflow identity is missing")
+    elif mode == "local":
+        if workflow_path != EXPECTED_WORKFLOW_PATH:
+            reasons.append("workflow identity is not the approved local workflow path")
+    elif mode == "ci":
+        if workflow_path != EXPECTED_WORKFLOW_REF:
+            reasons.append("workflow identity is not the approved CI workflow reference")
+        if not isinstance(run_id, str) or not POSITIVE_INT_RE.fullmatch(run_id):
+            reasons.append("workflow run ID is missing or invalid")
+        if not isinstance(run_attempt, str) or not POSITIVE_INT_RE.fullmatch(run_attempt):
+            reasons.append("workflow run attempt is missing or invalid")
     if cancelled:
         reasons.append("workflow was cancelled")
     try:
@@ -335,12 +396,45 @@ def verify_bundle_format(bundle_path: pathlib.Path) -> None:
         raise CandidateError("Bundle must advertise exactly one named main reference")
 
 
+def _is_text_path(posix: str) -> bool:
+    name = pathlib.PurePosixPath(posix).name
+    suffix = pathlib.PurePosixPath(posix).suffix.lower()
+    return suffix in TEXT_SUFFIXES or name in {".gitattributes", ".gitignore"}
+
+
+def _screen_text_blob(data: bytes) -> None:
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise CandidateError("Candidate text object is not valid UTF-8") from exc
+    if UUID_RE.search(text) or PRIVATE_NET_RE.search(text) or PEM_RE.search(text):
+        raise CandidateError("Candidate history contains prohibited content")
+    if b"\r\n" in data:
+        raise CandidateError("Candidate tree violates LF line-ending requirements")
+
+
 def _blob_bytes(clone_repo: pathlib.Path, blob: str) -> bytes:
     result = subprocess.run(
-        ["git", "-C", str(clone_repo), "cat-file", "-p", blob],
+        [
+            "git",
+            "-c",
+            f"core.hooksPath={_hooks_dir()}",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.eol=lf",
+            "-C",
+            str(clone_repo),
+            "cat-file",
+            "-p",
+            blob,
+        ],
         check=False,
         capture_output=True,
         timeout=GIT_TIMEOUT_S,
+        env=_git_env(),
     )
     if result.returncode != 0:
         raise CandidateError("Unable to read candidate Git object")
@@ -361,32 +455,22 @@ def _screen_current_tree(clone_repo: pathlib.Path, commit: str) -> None:
             raise CandidateError("Candidate tree contains prohibited runtime material")
         if SECRET_NAME_RE.search(posix):
             raise CandidateError("Candidate tree contains a prohibited credential path")
-        name = pathlib.PurePosixPath(posix).name
-        suffix = pathlib.PurePosixPath(posix).suffix.lower()
-        if suffix not in TEXT_SUFFIXES and name not in {".gitattributes", ".gitignore"}:
+        if not _is_text_path(posix):
             continue
-        data = _blob_bytes(clone_repo, parts[2])
-        try:
-            text = data.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise CandidateError("Candidate text object is not valid UTF-8") from exc
-        if UUID_RE.search(text) or PRIVATE_NET_RE.search(text):
-            raise CandidateError("Candidate tree contains a live identifier")
-        if b"\r\n" in data:
-            raise CandidateError("Candidate tree violates LF line-ending requirements")
+        _screen_text_blob(_blob_bytes(clone_repo, parts[2]))
 
 
 def _screen_history(clone_repo: pathlib.Path, commit: str) -> None:
     commits = git(clone_repo, "rev-list", commit, check=True)
+    text_blobs: set[str] = set()
     for revision in [item for item in commits.stdout.splitlines() if item]:
         tree = git(clone_repo, "ls-tree", "-r", "--full-tree", revision, check=True)
         for line in tree.stdout.splitlines():
-            # mode type blob\tpath
             if "\t" not in line:
                 continue
             meta, path = line.split("\t", 1)
             parts = meta.split()
-            if len(parts) < 3:
+            if len(parts) < 3 or parts[1] != "blob":
                 continue
             blob = parts[2]
             posix = path.replace("\\", "/")
@@ -400,15 +484,22 @@ def _screen_history(clone_repo: pathlib.Path, commit: str) -> None:
                 raise CandidateError("Candidate history contains unreviewed host material")
             if SECRET_NAME_RE.search(posix):
                 raise CandidateError("Candidate history contains a prohibited credential path")
+            if _is_text_path(posix):
+                text_blobs.add(blob)
+    for blob in sorted(text_blobs):
+        _screen_text_blob(_blob_bytes(clone_repo, blob))
 
 
-def _verify_executable_modes(clone_repo: pathlib.Path) -> None:
-    listed = git(clone_repo, "ls-files", "-s", check=True)
+def _verify_executable_modes(clone_repo: pathlib.Path, commit: str) -> None:
+    listed = git(clone_repo, "ls-tree", "-r", "--full-tree", commit, check=True)
     modes = {}
     for line in listed.stdout.splitlines():
-        parts = line.split()
-        if len(parts) >= 4:
-            modes[parts[3]] = parts[0]
+        if "\t" not in line:
+            continue
+        meta, relative = line.split("\t", 1)
+        parts = meta.split()
+        if len(parts) >= 3:
+            modes[relative.replace("\\", "/")] = parts[0]
     for relative in REQUIRED_EXECUTABLES:
         if modes.get(relative) != "100755":
             raise CandidateError("Required executable mode is missing")
@@ -417,10 +508,6 @@ def _verify_executable_modes(clone_repo: pathlib.Path) -> None:
 def clone_bundle(bundle_path: pathlib.Path, destination: pathlib.Path, commit: str) -> None:
     cloned = git(
         None,
-        "-c",
-        "core.autocrlf=false",
-        "-c",
-        "core.eol=lf",
         "clone",
         "--no-checkout",
         str(bundle_path),
@@ -455,30 +542,30 @@ def validate_bundle(
         raise CandidateError("Bundle main reference does not match the expected commit")
 
     with tempfile.TemporaryDirectory(prefix="platform-candidate-validate-") as temp:
-        clone_dir = pathlib.Path(temp) / "clone"
-        clone_bundle(bundle_path, clone_dir, expected_commit)
-        actual_commit = resolve_checkout_sha(clone_dir)
+        bare_dir = pathlib.Path(temp) / "bundle.git"
+        cloned = git(None, "clone", "--bare", str(bundle_path), str(bare_dir))
+        if cloned.returncode != 0:
+            raise CandidateError(cloned.stderr.strip() or "Unable to clone Git bundle")
+        present = git(bare_dir, "cat-file", "-e", f"{expected_commit}^{{commit}}")
+        if present.returncode != 0:
+            raise CandidateError("Cloned bundle does not contain the approved commit")
+        actual_commit = require_full_sha(
+            git(bare_dir, "rev-parse", BUNDLE_REF, check=True).stdout.strip(),
+            "cloned commit",
+        )
         if actual_commit != expected_commit:
             raise CandidateError("Cloned commit does not match the expected source revision")
-        actual_tree = resolve_tree(clone_dir, actual_commit)
+        actual_tree = resolve_tree(bare_dir, actual_commit)
         if expected_tree and actual_tree != expected_tree:
             raise CandidateError("Cloned tree does not match the expected tree identity")
         for relative in REQUIRED_BOOTSTRAP_PATHS:
-            if not (clone_dir / relative).is_file():
+            listed = git(bare_dir, "cat-file", "-e", f"{actual_commit}:{relative}")
+            if listed.returncode != 0:
                 raise CandidateError("Cloned bundle is missing a required bootstrap entry point")
-        deploy = subprocess.run(
-            [sys.executable, str(clone_dir / "ops" / "platform_deploy.py"), str(clone_dir), expected_commit],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=GIT_TIMEOUT_S,
-        )
-        if deploy.returncode != 0:
-            raise CandidateError("Offline bootstrap compatibility check failed")
-        _verify_executable_modes(clone_dir)
-        _screen_current_tree(clone_dir, actual_commit)
-        _screen_history(clone_dir, actual_commit)
-        fsck = git(clone_dir, "fsck", "--full")
+        _verify_executable_modes(bare_dir, actual_commit)
+        _screen_current_tree(bare_dir, actual_commit)
+        _screen_history(bare_dir, actual_commit)
+        fsck = git(bare_dir, "fsck", "--full")
         if fsck.returncode != 0:
             raise CandidateError("Cloned Git objects failed integrity verification")
 
@@ -509,6 +596,22 @@ def build_manifest(
     filename = bundle_path.name
     if filename != bundle_filename(source_commit):
         raise CandidateError("Bundle filename does not match the source identity")
+    if source_ref != EXPECTED_REF:
+        raise CandidateError("Source ref is not the approved main reference")
+    if event_name == EXPECTED_EVENT:
+        if workflow_path != EXPECTED_WORKFLOW_REF:
+            raise CandidateError("Workflow identity is not the approved CI workflow reference")
+        if not POSITIVE_INT_RE.fullmatch(str(workflow_run_id)):
+            raise CandidateError("Workflow run ID is missing or invalid")
+        if not POSITIVE_INT_RE.fullmatch(str(workflow_run_attempt)):
+            raise CandidateError("Workflow run attempt is missing or invalid")
+    elif event_name == LOCAL_EVENT:
+        if workflow_path != EXPECTED_WORKFLOW_PATH:
+            raise CandidateError("Workflow identity is not the approved local workflow path")
+        if str(workflow_run_id) != LOCAL_RUN_ID or str(workflow_run_attempt) != "1":
+            raise CandidateError("Local packaging run identity is invalid")
+    else:
+        raise CandidateError("Event is not an approved packaging context")
     return {
         "schema_version": MANIFEST_SCHEMA_VERSION,
         "repository": repository,
@@ -549,6 +652,32 @@ def load_manifest(path: pathlib.Path) -> dict[str, Any]:
     return payload
 
 
+def _require_manifest_types(manifest: Mapping[str, Any]) -> None:
+    expected_types = {
+        "schema_version": int,
+        "repository": str,
+        "source_commit": str,
+        "source_tree": str,
+        "source_ref": str,
+        "workflow_name": str,
+        "workflow_path": str,
+        "event_name": str,
+        "workflow_run_id": str,
+        "workflow_run_attempt": str,
+        "artifact_format": str,
+        "artifact_format_version": int,
+        "bundle_filename": str,
+        "bundle_byte_size": int,
+        "bundle_sha256": str,
+        "provenance": dict,
+    }
+    for key, expected in expected_types.items():
+        if key not in manifest:
+            raise CandidateError("Manifest structure is invalid")
+        if not isinstance(manifest[key], expected):
+            raise CandidateError("Manifest field types are invalid")
+
+
 def validate_manifest(
     manifest_path: pathlib.Path,
     bundle_path: pathlib.Path,
@@ -556,52 +685,119 @@ def validate_manifest(
     expected_commit: str,
     expected_tree: str | None = None,
     expected_repository: str = EXPECTED_REPOSITORY,
+    context: str = "hosted",
 ) -> dict[str, Any]:
+    if context not in {"local", "hosted"}:
+        raise CandidateError("Manifest validation context is unsupported")
     manifest = load_manifest(manifest_path)
-    required = (
-        "schema_version",
-        "repository",
-        "source_commit",
-        "source_tree",
-        "source_ref",
-        "workflow_path",
-        "event_name",
-        "workflow_run_id",
-        "workflow_run_attempt",
-        "artifact_format",
-        "artifact_format_version",
-        "bundle_filename",
-        "bundle_byte_size",
-        "bundle_sha256",
-        "provenance",
-    )
-    missing = [key for key in required if key not in manifest]
-    if missing:
-        raise CandidateError("Manifest structure is invalid")
-    if manifest.get("schema_version") != MANIFEST_SCHEMA_VERSION:
+    _require_manifest_types(manifest)
+    if manifest["schema_version"] != MANIFEST_SCHEMA_VERSION:
         raise CandidateError("Manifest schema version is unsupported")
-    if manifest.get("repository") != expected_repository:
+    if manifest["artifact_format"] != ARTIFACT_FORMAT:
+        raise CandidateError("Manifest artifact format is incorrect")
+    if manifest["artifact_format_version"] != ARTIFACT_FORMAT_VERSION:
+        raise CandidateError("Manifest artifact format version is incorrect")
+    if manifest["repository"] != expected_repository:
         raise CandidateError("Manifest repository identity is incorrect")
-    if manifest.get("source_commit") != expected_commit:
+    if manifest["workflow_name"] != EXPECTED_WORKFLOW_NAME:
+        raise CandidateError("Manifest workflow name is incorrect")
+    source_commit = require_full_sha(str(manifest["source_commit"]), "manifest source commit")
+    source_tree = require_full_sha(str(manifest["source_tree"]), "manifest source tree")
+    if source_commit != expected_commit:
         raise CandidateError("Manifest source commit is incorrect")
-    if expected_tree and manifest.get("source_tree") != expected_tree:
+    if expected_tree and source_tree != expected_tree:
         raise CandidateError("Manifest source tree is incorrect")
-    if manifest.get("bundle_filename") != bundle_path.name:
+    if manifest["source_ref"] != EXPECTED_REF:
+        raise CandidateError("Manifest source ref is incorrect")
+    if context == "hosted":
+        if manifest["workflow_path"] != EXPECTED_WORKFLOW_REF:
+            raise CandidateError("Manifest workflow identity is incorrect")
+        if manifest["event_name"] != EXPECTED_EVENT:
+            raise CandidateError("Manifest event is incorrect")
+        if not POSITIVE_INT_RE.fullmatch(manifest["workflow_run_id"]):
+            raise CandidateError("Manifest workflow run ID is invalid")
+        if not POSITIVE_INT_RE.fullmatch(manifest["workflow_run_attempt"]):
+            raise CandidateError("Manifest workflow run attempt is invalid")
+    else:
+        if manifest["workflow_path"] != EXPECTED_WORKFLOW_PATH:
+            raise CandidateError("Manifest workflow identity is incorrect")
+        if manifest["event_name"] != LOCAL_EVENT:
+            raise CandidateError("Manifest event is incorrect")
+        if manifest["workflow_run_id"] != LOCAL_RUN_ID:
+            raise CandidateError("Manifest workflow run ID is invalid")
+        if manifest["workflow_run_attempt"] != "1":
+            raise CandidateError("Manifest workflow run attempt is invalid")
+    if manifest["bundle_filename"] != bundle_path.name:
         raise CandidateError("Manifest filename does not match the bundle")
-    if manifest.get("bundle_filename") != bundle_filename(expected_commit):
+    if manifest["bundle_filename"] != bundle_filename(expected_commit):
         raise CandidateError("Manifest filename is incorrect")
+    if not SHA256_RE.fullmatch(manifest["bundle_sha256"]):
+        raise CandidateError("Manifest SHA-256 is invalid")
     actual_size = bundle_path.stat().st_size
     actual_digest = sha256_file(bundle_path)
-    if manifest.get("bundle_byte_size") != actual_size:
+    if manifest["bundle_byte_size"] != actual_size:
         raise CandidateError("Manifest byte size does not match the bundle")
-    if manifest.get("bundle_sha256") != actual_digest:
+    if manifest["bundle_sha256"] != actual_digest:
         raise CandidateError("Manifest SHA-256 does not match the bundle")
-    if manifest.get("artifact_format") != ARTIFACT_FORMAT:
-        raise CandidateError("Manifest artifact format is incorrect")
-    provenance = manifest.get("provenance")
-    if not isinstance(provenance, dict) or provenance.get("mechanism") != "github-artifact-attestation":
+    provenance = manifest["provenance"]
+    subjects = provenance.get("subjects")
+    if provenance.get("mechanism") != "github-artifact-attestation":
         raise CandidateError("Manifest provenance linkage is invalid")
+    if subjects != ["bundle", "manifest"]:
+        raise CandidateError("Manifest provenance subjects are invalid")
     return manifest
+
+
+def validate_independent_artifact(
+    bundle_path: pathlib.Path,
+    manifest_path: pathlib.Path,
+    *,
+    expected_commit: str,
+    expected_tree: str | None = None,
+    expected_repository: str = EXPECTED_REPOSITORY,
+    context: str = "hosted",
+) -> dict[str, str]:
+    expected_commit = require_full_sha(expected_commit, "expected commit")
+    manifest = validate_manifest(
+        manifest_path,
+        bundle_path,
+        expected_commit=expected_commit,
+        expected_tree=expected_tree,
+        expected_repository=expected_repository,
+        context=context,
+    )
+    validated = validate_bundle(
+        bundle_path,
+        expected_commit=expected_commit,
+        expected_tree=str(manifest["source_tree"]),
+    )
+    if validated["sha256"] != manifest["bundle_sha256"] or int(validated["byte_size"]) != manifest["bundle_byte_size"]:
+        raise CandidateError("Validated bundle identity does not match the manifest")
+    return validated
+
+
+def smoke_trusted_source(source_repo: pathlib.Path, commit: str) -> None:
+    commit = require_full_sha(commit, "source commit")
+    with tempfile.TemporaryDirectory(prefix="platform-candidate-smoke-") as temp:
+        trusted = pathlib.Path(temp) / "trusted"
+        cloned = git(None, "clone", "--no-local", str(source_repo), str(trusted))
+        if cloned.returncode != 0:
+            raise CandidateError("Unable to create a trusted source checkout for smoke testing")
+        checked = git(trusted, "checkout", "--detach", commit)
+        if checked.returncode != 0:
+            raise CandidateError("Unable to check out the trusted source revision for smoke testing")
+        deploy = trusted / "ops" / "platform_deploy.py"
+        if not deploy.is_file():
+            raise CandidateError("Trusted source is missing the bootstrap compatibility entry point")
+        result = subprocess.run(
+            [sys.executable, str(deploy), str(trusted), commit],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=GIT_TIMEOUT_S,
+        )
+        if result.returncode != 0:
+            raise CandidateError("Trusted source bootstrap compatibility check failed")
 
 
 def generate_candidate(
@@ -621,6 +817,7 @@ def generate_candidate(
     bundle_path = output_dir / bundle_filename(commit)
     manifest_path = output_dir / manifest_filename(commit)
     created = create_bundle(source_repo, commit, bundle_path)
+    smoke_trusted_source(source_repo, commit)
     validated = validate_bundle(bundle_path, expected_commit=commit, expected_tree=created["tree"])
     manifest = build_manifest(
         repository=repository,
@@ -634,12 +831,14 @@ def generate_candidate(
         bundle_path=bundle_path,
     )
     write_manifest(manifest_path, manifest)
+    context = "hosted" if event_name == EXPECTED_EVENT else "local"
     validate_manifest(
         manifest_path,
         bundle_path,
         expected_commit=commit,
         expected_tree=validated["tree"],
         expected_repository=repository,
+        context=context,
     )
     return {"bundle": bundle_path, "manifest": manifest_path}
 
@@ -692,7 +891,10 @@ def eligibility_from_environ(environ: Mapping[str, str], live_sha: str, checkout
             "checkout_sha": checkout_sha,
             "live_main_sha": live_sha,
             "cancelled": cancelled,
-            "workflow_path": environ.get("CANDIDATE_WORKFLOW_PATH", EXPECTED_WORKFLOW_PATH),
+            "mode": "ci",
+            "workflow_path": environ.get("CANDIDATE_WORKFLOW_PATH"),
+            "workflow_run_id": environ.get("CANDIDATE_RUN_ID"),
+            "workflow_run_attempt": environ.get("CANDIDATE_RUN_ATTEMPT"),
             "prerequisites": prerequisites,
         }
     )
@@ -727,11 +929,11 @@ def ci_generate(repo: pathlib.Path, output_dir: pathlib.Path, environ: Mapping[s
         output_dir,
         commit=commit,
         repository=repository,
-        source_ref=environ.get("CANDIDATE_REF", EXPECTED_REF),
-        workflow_path=EXPECTED_WORKFLOW_PATH,
-        event_name=environ.get("CANDIDATE_EVENT_NAME", EXPECTED_EVENT),
-        workflow_run_id=run_id or "unknown",
-        workflow_run_attempt=environ.get("CANDIDATE_RUN_ATTEMPT", "unknown"),
+        source_ref=environ.get("CANDIDATE_REF") or "",
+        workflow_path=environ.get("CANDIDATE_WORKFLOW_PATH") or "",
+        event_name=environ.get("CANDIDATE_EVENT_NAME") or "",
+        workflow_run_id=run_id,
+        workflow_run_attempt=environ.get("CANDIDATE_RUN_ATTEMPT") or "",
     )
     live_after = live_main_sha()
     if live_after != commit:
@@ -758,7 +960,10 @@ def main(argv: list[str] | None = None) -> int:
     eligibility.add_argument("--linux-offline", required=True)
     eligibility.add_argument("--dependency-integration", required=True)
     eligibility.add_argument("--cancelled", action="store_true")
-    eligibility.add_argument("--workflow-path", default=EXPECTED_WORKFLOW_PATH)
+    eligibility.add_argument("--workflow-path", required=True)
+    eligibility.add_argument("--mode", choices=("local", "ci"), required=True)
+    eligibility.add_argument("--run-id", default="")
+    eligibility.add_argument("--run-attempt", default="")
 
     generate = sub.add_parser("generate")
     generate.add_argument("--repo", default=".")
@@ -777,6 +982,7 @@ def main(argv: list[str] | None = None) -> int:
     validate.add_argument("--commit", required=True)
     validate.add_argument("--tree")
     validate.add_argument("--repository", default=EXPECTED_REPOSITORY)
+    validate.add_argument("--context", choices=("local", "hosted"), default="hosted")
 
     ci = sub.add_parser("ci-generate")
     ci.add_argument("--repo", default=".")
@@ -806,6 +1012,9 @@ def main(argv: list[str] | None = None) -> int:
                     "live_main_sha": args.live_main_sha,
                     "cancelled": args.cancelled,
                     "workflow_path": args.workflow_path,
+                    "mode": args.mode,
+                    "workflow_run_id": args.run_id,
+                    "workflow_run_attempt": args.run_attempt,
                     "prerequisites": {
                         "windows-offline": args.windows_offline,
                         "linux-offline": args.linux_offline,
@@ -830,18 +1039,13 @@ def main(argv: list[str] | None = None) -> int:
             _print_json({key: str(path) for key, path in generated.items()})
             return 0
         if args.command == "validate":
-            bundle_path = pathlib.Path(args.bundle)
-            validated = validate_bundle(
-                bundle_path,
+            validated = validate_independent_artifact(
+                pathlib.Path(args.bundle),
+                pathlib.Path(args.manifest),
                 expected_commit=args.commit,
                 expected_tree=args.tree,
-            )
-            validate_manifest(
-                pathlib.Path(args.manifest),
-                bundle_path,
-                expected_commit=args.commit,
-                expected_tree=validated["tree"],
                 expected_repository=args.repository,
+                context=args.context,
             )
             _print_json(validated)
             return 0

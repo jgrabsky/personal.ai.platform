@@ -124,6 +124,8 @@ jobs:
           CANDIDATE_REF: ${{ github.ref }}
           CANDIDATE_SHA: ${{ github.sha }}
           CANDIDATE_WORKFLOW_PATH: ${{ github.workflow_ref }}
+          CANDIDATE_RUN_ID: ${{ github.run_id }}
+          CANDIDATE_RUN_ATTEMPT: ${{ github.run_attempt }}
           CANDIDATE_WINDOWS_OFFLINE: ${{ needs.windows-offline.result }}
           CANDIDATE_LINUX_OFFLINE: ${{ needs.linux-offline.result }}
           CANDIDATE_DEPENDENCY_INTEGRATION: ${{ needs.dependency-integration.result }}

@@ -23,7 +23,7 @@ Local candidate packaging, using a disposable output directory outside the worki
 
 ```
 python ops/platform_candidate.py generate --repo . --output-dir <disposable-dir> --commit <40-character-sha>
-python ops/platform_candidate.py validate --bundle <bundle> --manifest <manifest> --commit <40-character-sha>
+python ops/platform_candidate.py validate --bundle <bundle> --manifest <manifest> --commit <40-character-sha> --context local
 ```
 
 A locally generated bundle is useful for packaging checks. It is not a retained CI candidate and is not production authorization.
@@ -73,16 +73,23 @@ The manifest records schema version, repository identity, source commit, source 
 
 ## Integrity and provenance
 
-Before retention, CI verifies bundle format, advertised refs, cloneability without the original object database, commit and tree identity, bootstrap entry points, executable modes, LF policy files, content hygiene, manifest consistency and SHA-256. Validation must not change candidate bytes.
+Independent downloaded-artifact validation first checks manifest structure, types, repository identity, source identity, workflow identity, filename, byte size and SHA-256. Only after those checks succeed does it inspect Git bundle integrity, cloneability, commit and tree identity, required entry points, executable modes, LF policy files and content hygiene. Standalone validation treats candidate content as untrusted and does not execute candidate-supplied Python, shell or Git hooks. Generation-time smoke testing uses the trusted source checkout, not downloaded candidate code. Static inspection does not prove complete deployment compatibility.
 
-GitHub-native provenance uses `actions/attest` v4.2.2 pinned at `1e69f48acb82d1966a394da916b4c1698aa569d6`. The attestation subjects are the bundle and the manifest. Verify a downloaded candidate with GitHub CLI:
+GitHub-native provenance uses `actions/attest` v4.2.2 pinned at `1e69f48acb82d1966a394da916b4c1698aa569d6`. The attestation subjects are the bundle and the manifest. Verify a downloaded candidate with GitHub CLI, constraining repository, signer workflow, source digest and source ref:
 
 ```
-gh attestation verify personal.ai.platform-<commit>.bundle --repo jgrabsky/personal.ai.platform
-gh attestation verify personal.ai.platform-<commit>.manifest.json --repo jgrabsky/personal.ai.platform
+gh attestation verify personal.ai.platform-<commit>.bundle --repo jgrabsky/personal.ai.platform --signer-workflow jgrabsky/personal.ai.platform/.github/workflows/ci.yml --source-digest <commit> --source-ref refs/heads/main
+gh attestation verify personal.ai.platform-<commit>.manifest.json --repo jgrabsky/personal.ai.platform --signer-workflow jgrabsky/personal.ai.platform/.github/workflows/ci.yml --source-digest <commit> --source-ref refs/heads/main
 ```
 
-Confirm that the attestation repository, source revision and trusted workflow identity match `jgrabsky/personal.ai.platform`, the expected commit and `.github/workflows/ci.yml`. An attestation from an unrelated workflow in the same repository is not sufficient. An unattested checksum file is not proof of authenticity.
+Verify the retained portable attestation material the same way:
+
+```
+gh attestation verify personal.ai.platform-<commit>.bundle --repo jgrabsky/personal.ai.platform --bundle attestation.sigstore.json --signer-workflow jgrabsky/personal.ai.platform/.github/workflows/ci.yml --source-digest <commit> --source-ref refs/heads/main
+gh attestation verify personal.ai.platform-<commit>.manifest.json --repo jgrabsky/personal.ai.platform --bundle attestation.sigstore.json --signer-workflow jgrabsky/personal.ai.platform/.github/workflows/ci.yml --source-digest <commit> --source-ref refs/heads/main
+```
+
+Both subjects must verify against the same trusted workflow, source digest and source ref. An attestation from an unrelated workflow in the same repository is not sufficient. An unattested checksum file is not proof of authenticity. Manifest self-consistency is not trusted authenticity.
 
 The candidate job permissions are `contents: read`, `id-token: write`, `attestations: write` and `actions: read`. `actions: read` is used only to detect an existing artifact for the same workflow run. Pull-request jobs remain read-only. The workflow does not grant `contents: write`.
 
@@ -98,9 +105,9 @@ No GitHub Release, draft release or production tag is created by this workflow.
 
 ## Content hygiene
 
-Candidate screening reuses the repository prohibitions against live inventory, expected host configuration, credentials and live identifiers in the current tree. Reachable history may contain the reviewed historical blob `config/host.json` at Git object `1648677dcc0a7354061be51f53d3b130df75b398`. Any other `config/host.json` blob is rejected. The current tracked successor remains `docs/history/reference-host.json`. History is not rewritten.
+Candidate screening reuses the repository prohibitions against live inventory, expected host configuration, credentials and live identifiers in the current tree. Reachable history is screened by path and by unique Git blob identity. Text blobs are inspected once for UUID, private-network address and private-key markers. Reachable history may contain the reviewed historical blob `config/host.json` at Git object `1648677dcc0a7354061be51f53d3b130df75b398`. Any other `config/host.json` blob is rejected. The current tracked successor remains `docs/history/reference-host.json`. History is not rewritten.
 
-Screening cannot prove the absence of every possible secret format. Suspected credential values are not printed.
+Screening cannot prove the absence of every possible secret format. It does not use an external scanning service. Suspected credential values are not printed.
 
 ## Timeouts
 
