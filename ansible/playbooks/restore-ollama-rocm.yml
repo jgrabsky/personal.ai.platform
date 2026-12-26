@@ -22,10 +22,6 @@
   ansible.builtin.set_fact:
     llamacpp_active_profile: ollama-rocm
 
-- name: Apply pending service changes before restoring Ollama
-  ansible.builtin.meta: flush_handlers
-  when: not ansible_check_mode | default(false)
-
 - name: Check whether the standalone unit is loaded before restoration stop
   ansible.builtin.command:
     argv:
@@ -67,6 +63,9 @@
       - validate-restore
   changed_when: false
   when: not ansible_check_mode | default(false)
+
+- name: Queue the restored Ollama restart after the activity recheck
+  ansible.builtin.include_tasks: notify-ollama-restart.yml
 
 - name: Apply pending Ollama restoration before qualification
   ansible.builtin.meta: flush_handlers

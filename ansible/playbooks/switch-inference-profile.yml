@@ -213,6 +213,19 @@
             - llamacpp_target_profile in ['llamacpp-hip', 'llamacpp-vulkan']
             - not ansible_check_mode
 
+        - name: Queue the Ollama restart after the activity recheck
+          ansible.builtin.include_tasks: notify-ollama-restart.yml
+          when: llamacpp_target_profile in ['ollama-rocm', 'ollama-vulkan']
+
+        - name: Record the standalone profile for the pending restart
+          ansible.builtin.set_fact:
+            llamacpp_active_profile: "{{ llamacpp_target_profile }}"
+          when: llamacpp_target_profile in ['llamacpp-hip', 'llamacpp-vulkan']
+
+        - name: Queue the standalone restart after the activity recheck
+          ansible.builtin.include_tasks: notify-llamacpp-restart.yml
+          when: llamacpp_target_profile in ['llamacpp-hip', 'llamacpp-vulkan']
+
         - name: Apply pending inference service changes
           ansible.builtin.meta: flush_handlers
           when: not ansible_check_mode

@@ -809,6 +809,16 @@ class PlaybookContractTest(unittest.TestCase):
         )[0]
         self.assertNotIn("failed_when: false", stop_block)
         self.assertIn("wait-listener", rollback)
+        restore = (ROOT / "ansible" / "playbooks" / "restore-inference-profile.yml").read_text(encoding="utf-8")
+        self.assertNotIn("Apply pending service changes before restoring the previous profile", restore)
+        self.assertLess(
+            restore.index("Restore an Ollama profile"),
+            restore.index("Apply pending restoration service changes"),
+        )
+        self.assertLess(
+            restore.index("Recheck runtime activity before applying pending restoration changes"),
+            restore.index("Queue the restored Ollama restart after the activity recheck"),
+        )
         llamacpp_rollback = (ROOT / "ansible" / "playbooks" / "rollback-llamacpp.yml").read_text(encoding="utf-8")
         llamacpp_stop = llamacpp_rollback.split("Stop the standalone runtime before rollback", 1)[1].split(
             "Restore the Ollama ROCm profile", 1
@@ -856,7 +866,11 @@ class PlaybookContractTest(unittest.TestCase):
                 if relative.endswith("switch-inference-profile.yml")
                 else "Enable and start the Ollama service"
             )
-            self.assertLess(block.index(recheck_name), block.index(flush_name))
+            notify_name = (
+                "Queue the Ollama restart after the activity recheck"
+            )
+            self.assertLess(block.index(recheck_name), block.index(notify_name))
+            self.assertLess(block.index(notify_name), block.index(flush_name))
             self.assertLess(block.index(flush_name), block.index(start_name))
             if relative.endswith("switch-inference-profile.yml"):
                 self.assertLess(

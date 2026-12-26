@@ -69,6 +69,8 @@ class RepoHygieneTest(unittest.TestCase):
             "ansible/playbooks/manage-llamacpp.yml",
             "ansible/playbooks/manage-platform.yml",
             "ansible/playbooks/stop-llamacpp-if-loaded.yml",
+            "ansible/playbooks/notify-ollama-restart.yml",
+            "ansible/playbooks/notify-llamacpp-restart.yml",
             "ansible/playbooks/acquire-mutation-lock.yml",
             "ansible/playbooks/release-mutation-lock.yml",
             "ansible/playbooks/validate-llamacpp.yml",

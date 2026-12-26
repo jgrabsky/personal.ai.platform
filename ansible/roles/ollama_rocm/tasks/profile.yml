@@ -48,7 +48,6 @@
     owner: root
     group: root
     mode: "0644"
-  notify: Reload systemd and restart ollama
 
 - name: Record the selected Vulkan device index
   ansible.builtin.copy:
@@ -58,7 +57,6 @@
     group: root
     mode: "0644"
   when: ollama_active_profile == "ollama-vulkan"
-  notify: Reload systemd and restart ollama
 
 - name: Install the Ollama systemd unit
   ansible.builtin.template:
@@ -67,4 +65,3 @@
     owner: root
     group: root
     mode: "0644"
-  notify: Reload systemd and restart ollama

@@ -162,6 +162,9 @@
   changed_when: false
   when: not ansible_check_mode
 
+- name: Queue the Ollama restart after the activity recheck
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/notify-ollama-restart.yml"
+
 - name: Apply pending service changes before validation
   ansible.builtin.meta: flush_handlers
   when: not ansible_check_mode

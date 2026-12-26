@@ -49,6 +49,9 @@
   changed_when: false
   when: not ansible_check_mode
 
+- name: Queue the standalone restart after the activity recheck
+  ansible.builtin.include_tasks: notify-llamacpp-restart.yml
+
 - name: Apply pending standalone service changes before qualification
   ansible.builtin.meta: flush_handlers
   when: not ansible_check_mode

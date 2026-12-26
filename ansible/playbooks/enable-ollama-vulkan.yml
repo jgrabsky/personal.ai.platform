@@ -188,6 +188,9 @@
               - ollama-vulkan
           changed_when: false
 
+        - name: Queue the Vulkan restart after the activity recheck
+          ansible.builtin.include_tasks: notify-ollama-restart.yml
+
         - name: Apply pending Vulkan service changes
           ansible.builtin.meta: flush_handlers
 
@@ -302,6 +305,10 @@
           changed_when: false
           when: platform_transition_started | bool
 
+        - name: Queue the ROCm restoration restart after the activity recheck
+          ansible.builtin.include_tasks: notify-ollama-restart.yml
+          when: platform_transition_started | bool
+
         - name: Apply pending ROCm restoration after failure
           ansible.builtin.meta: flush_handlers
           when: platform_transition_started | bool
@@ -366,6 +373,10 @@
               - "{{ llamacpp_helper }}"
               - validate-restore
           changed_when: false
+          when: platform_transition_started | bool
+
+        - name: Queue the default ROCm restoration restart after the activity recheck
+          ansible.builtin.include_tasks: notify-ollama-restart.yml
           when: platform_transition_started | bool
 
         - name: Apply pending ROCm restoration

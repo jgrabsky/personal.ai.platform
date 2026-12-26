@@ -113,4 +113,3 @@
     group: root
     mode: "0644"
   when: llamacpp_active_profile in ['llamacpp-hip', 'llamacpp-vulkan']
-  notify: Reload systemd and restart llamacpp

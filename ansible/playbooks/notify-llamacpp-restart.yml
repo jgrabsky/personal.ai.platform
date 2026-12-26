@@ -1,0 +1,8 @@
+- name: Queue the standalone service restart after activity is confirmed
+  ansible.builtin.debug:
+    msg: Queueing the standalone service restart after the activity recheck.
+  changed_when: true
+  notify: Reload systemd and restart llamacpp
+  when:
+    - not ansible_check_mode | default(false)
+    - llamacpp_active_profile | default('') in ['llamacpp-hip', 'llamacpp-vulkan']

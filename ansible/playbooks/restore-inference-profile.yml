@@ -20,12 +20,8 @@
 
 - name: Keep restoration from restarting the standalone runtime
   ansible.builtin.set_fact:
-    llamacpp_active_profile: "{{ llamacpp_previous_profile }}"
+    llamacpp_active_profile: "{{ llamacpp_previous_profile if llamacpp_previous_profile in ['ollama-rocm', 'ollama-vulkan'] else 'ollama-rocm' }}"
     llamacpp_defer_profile_record: true
-
-- name: Apply pending service changes before restoring the previous profile
-  ansible.builtin.meta: flush_handlers
-  when: not ansible_check_mode
 
 - name: Check whether the standalone unit is loaded before restoration stop
   ansible.builtin.command:
@@ -78,6 +74,19 @@
       - validate-restore
   changed_when: false
   when: not ansible_check_mode
+
+- name: Queue the restored Ollama restart after the activity recheck
+  ansible.builtin.include_tasks: notify-ollama-restart.yml
+  when: llamacpp_previous_profile in ['ollama-rocm', 'ollama-vulkan']
+
+- name: Record the restored standalone profile for the pending restart
+  ansible.builtin.set_fact:
+    llamacpp_active_profile: "{{ llamacpp_previous_profile }}"
+  when: llamacpp_previous_profile in ['llamacpp-hip', 'llamacpp-vulkan']
+
+- name: Queue the restored standalone restart after the activity recheck
+  ansible.builtin.include_tasks: notify-llamacpp-restart.yml
+  when: llamacpp_previous_profile in ['llamacpp-hip', 'llamacpp-vulkan']
 
 - name: Apply pending restoration service changes
   ansible.builtin.meta: flush_handlers
