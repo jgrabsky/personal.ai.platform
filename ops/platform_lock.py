@@ -105,7 +105,40 @@ def write_lock(path: pathlib.Path, payload: dict[str, Any]) -> None:
     temporary.replace(path)
 
 
+def process_command(pid: int) -> str:
+    cmdline = pathlib.Path(f"/proc/{pid}/cmdline")
+    if not cmdline.is_file():
+        return ""
+    try:
+        return cmdline.read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def parent_pid(pid: int) -> int:
+    stat_path = pathlib.Path(f"/proc/{pid}/stat")
+    if not stat_path.is_file():
+        return 0
+    try:
+        text = stat_path.read_text(encoding="utf-8")
+    except OSError:
+        return 0
+    close = text.rfind(")")
+    if close < 0:
+        return 0
+    fields = text[close + 2 :].split()
+    return int(fields[1]) if len(fields) > 1 else 0
+
+
 def current_owner_pid() -> int:
+    pid = os.getppid() if os.getppid() > 1 else os.getpid()
+    seen: set[int] = set()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        command = process_command(pid)
+        if "ansible-playbook" in command:
+            return pid
+        pid = parent_pid(pid)
     return os.getppid() if os.getppid() > 1 else os.getpid()
 
 

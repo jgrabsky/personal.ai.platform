@@ -7,5 +7,4 @@
       - --token
       - "{{ platform_mutation_lock_token }}"
   changed_when: false
-  failed_when: false
   when: not ansible_check_mode
