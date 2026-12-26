@@ -59,13 +59,6 @@
   vars:
     ollama_active_profile: ollama-rocm
 
-- name: Start the Ollama service
-  ansible.builtin.systemd:
-    name: ollama
-    enabled: true
-    state: started
-    daemon_reload: true
-
 - name: Recheck runtime activity before applying pending restoration changes
   ansible.builtin.command:
     argv:
@@ -78,6 +71,13 @@
 - name: Apply pending Ollama restoration before qualification
   ansible.builtin.meta: flush_handlers
   when: not ansible_check_mode | default(false)
+
+- name: Start the Ollama service
+  ansible.builtin.systemd:
+    name: ollama
+    enabled: true
+    state: started
+    daemon_reload: true
 
 - name: Wait for the restored Ollama listener
   ansible.builtin.command:

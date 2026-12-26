@@ -172,7 +172,7 @@ class HealthAndVersionTest(unittest.TestCase):
                 raise item
             return item
 
-        with mock.patch.object(platform_llamacpp, "service_active", return_value=True):
+        with mock.patch.object(platform_llamacpp, "service_run_state", return_value="active"):
             with mock.patch.object(platform_llamacpp, "api_request", side_effect=fake_request):
                 with mock.patch.object(platform_llamacpp.time, "sleep"):
                     payload = platform_llamacpp.wait_until_ready(pins, timeout_s=5)
@@ -180,7 +180,7 @@ class HealthAndVersionTest(unittest.TestCase):
 
     def test_wait_times_out_when_runtime_never_becomes_ready(self) -> None:
         pins = platform_llamacpp.load_pins()
-        with mock.patch.object(platform_llamacpp, "service_active", return_value=True):
+        with mock.patch.object(platform_llamacpp, "service_run_state", return_value="active"):
             with mock.patch.object(
                 platform_llamacpp,
                 "api_request",
@@ -204,7 +204,7 @@ class HealthAndVersionTest(unittest.TestCase):
 
     def test_wait_fails_when_service_terminates(self) -> None:
         pins = platform_llamacpp.load_pins()
-        with mock.patch.object(platform_llamacpp, "service_active", return_value=False):
+        with mock.patch.object(platform_llamacpp, "service_run_state", return_value="inactive"):
             with self.assertRaises(platform_llamacpp.LlamaCppError) as raised:
                 platform_llamacpp.wait_until_ready(pins, timeout_s=1)
         self.assertIn("terminated", str(raised.exception).lower())
@@ -246,7 +246,7 @@ class GpuEvidenceTest(unittest.TestCase):
 
 class ActivityProtectionTest(unittest.TestCase):
     def test_ollama_probe_failure_is_unknown(self) -> None:
-        with mock.patch.object(platform_llamacpp, "service_active", return_value=True):
+        with mock.patch.object(platform_llamacpp, "service_run_state", return_value="active"):
             with mock.patch(
                 "urllib.request.urlopen",
                 side_effect=platform_llamacpp.urllib.error.URLError("down"),
@@ -261,7 +261,7 @@ class ActivityProtectionTest(unittest.TestCase):
         response.read.return_value = payload
         response.__enter__.return_value = response
         response.__exit__.return_value = False
-        with mock.patch.object(platform_llamacpp, "service_active", return_value=True):
+        with mock.patch.object(platform_llamacpp, "service_run_state", return_value="active"):
             with mock.patch("urllib.request.urlopen", return_value=response):
                 activity = platform_llamacpp.ollama_activity()
         self.assertEqual(activity["state"], platform_llamacpp.ACTIVITY_RESIDENT)
@@ -269,16 +269,42 @@ class ActivityProtectionTest(unittest.TestCase):
 
     def test_llamacpp_processing_slot_is_active(self) -> None:
         pins = platform_llamacpp.load_pins()
-        with mock.patch.object(platform_llamacpp, "service_active", return_value=True):
+        with mock.patch.object(platform_llamacpp, "service_run_state", return_value="active"):
             with mock.patch.object(platform_llamacpp, "api_json", return_value=[{"is_processing": True}]):
                 activity = platform_llamacpp.llamacpp_activity(pins)
         self.assertEqual(activity["state"], platform_llamacpp.ACTIVITY_ACTIVE)
 
     def test_llamacpp_malformed_slots_are_unknown(self) -> None:
         pins = platform_llamacpp.load_pins()
-        with mock.patch.object(platform_llamacpp, "service_active", return_value=True):
+        with mock.patch.object(platform_llamacpp, "service_run_state", return_value="active"):
             with mock.patch.object(platform_llamacpp, "api_json", return_value={"slots": []}):
                 activity = platform_llamacpp.llamacpp_activity(pins)
+        self.assertEqual(activity["state"], platform_llamacpp.ACTIVITY_UNKNOWN)
+
+    def test_failed_service_probe_is_not_treated_as_inactive(self) -> None:
+        failed = subprocess.CompletedProcess(["systemctl", "is-active", "ollama"], 1, "", "Failed to connect to bus")
+        with mock.patch.object(platform_llamacpp, "run", return_value=failed):
+            with self.assertRaises(platform_llamacpp.LlamaCppError):
+                platform_llamacpp.ollama_activity()
+            with self.assertRaises(platform_llamacpp.LlamaCppError):
+                platform_llamacpp.llamacpp_activity(platform_llamacpp.load_pins())
+
+    def test_empty_service_probe_is_not_treated_as_inactive(self) -> None:
+        empty = subprocess.CompletedProcess(["systemctl", "is-active", "ollama"], 3, "", "")
+        with mock.patch.object(platform_llamacpp, "run", return_value=empty):
+            with self.assertRaises(platform_llamacpp.LlamaCppError):
+                platform_llamacpp.service_run_state("ollama")
+
+    def test_missing_unit_is_inactive(self) -> None:
+        missing = subprocess.CompletedProcess(["systemctl", "is-active", "llamacpp"], 4, "unknown\n", "")
+        with mock.patch.object(platform_llamacpp, "run", return_value=missing):
+            activity = platform_llamacpp.llamacpp_activity(platform_llamacpp.load_pins())
+        self.assertEqual(activity["state"], platform_llamacpp.ACTIVITY_INACTIVE)
+
+    def test_activating_service_is_unknown_not_inactive(self) -> None:
+        activating = subprocess.CompletedProcess(["systemctl", "is-active", "ollama"], 3, "activating\n", "")
+        with mock.patch.object(platform_llamacpp, "run", return_value=activating):
+            activity = platform_llamacpp.ollama_activity()
         self.assertEqual(activity["state"], platform_llamacpp.ACTIVITY_UNKNOWN)
 
     def test_switch_refuses_resident_ollama(self) -> None:
@@ -830,9 +856,17 @@ class PlaybookContractTest(unittest.TestCase):
                 if relative.endswith("switch-inference-profile.yml")
                 else "Enable and start the Ollama service"
             )
-            self.assertLess(block.index(recheck_name), block.index(start_name))
-            self.assertLess(block.index(start_name), block.index(flush_name))
+            self.assertLess(block.index(recheck_name), block.index(flush_name))
+            self.assertLess(block.index(flush_name), block.index(start_name))
             if relative.endswith("switch-inference-profile.yml"):
+                self.assertLess(
+                    block.index("Recheck runtime activity before applying pending standalone service changes"),
+                    block.index(flush_name),
+                )
+                self.assertLess(
+                    block.index(flush_name),
+                    block.index("Start the standalone llama.cpp service"),
+                )
                 self.assertLess(
                     block.index("Start the standalone llama.cpp service"),
                     block.index("Wait for standalone llama.cpp readiness"),

@@ -225,11 +225,11 @@ class GpuFallbackTest(unittest.TestCase):
         role = (ROOT / "ansible" / "roles" / "ollama_rocm" / "tasks" / "main.yml").read_text(encoding="utf-8")
         self.assertLess(
             role.index("Recheck runtime activity before restarting Ollama"),
-            role.index("Enable and start the Ollama service"),
+            role.index("Apply pending service changes before validation"),
         )
         self.assertLess(
-            role.index("Enable and start the Ollama service"),
             role.index("Apply pending service changes before validation"),
+            role.index("Enable and start the Ollama service"),
         )
 
     def test_ordinary_deploy_does_not_qualify_or_acquire_models(self) -> None:

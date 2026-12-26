@@ -918,9 +918,34 @@ def write_active_profile(profile: str, path: pathlib.Path | None = None) -> str:
     return selected
 
 
-def service_active(name: str) -> bool:
+STOPPED_SERVICE_STATES = {"inactive", "failed", "not-found"}
+TRANSITIONAL_SERVICE_STATES = {"activating", "deactivating", "reloading"}
+
+
+def service_run_state(name: str) -> str:
     result = run(["systemctl", "is-active", name])
-    return result.returncode == 0 and result.stdout.strip() == "active"
+    state = (result.stdout or "").strip()
+    if result.returncode == 4:
+        return "not-found"
+    if result.returncode not in {0, 3} or not state:
+        raise LlamaCppError(
+            (result.stderr or "").strip() or f"Unable to determine whether {name} is active"
+        )
+    if state == "active":
+        if result.returncode != 0:
+            raise LlamaCppError(f"Unable to determine whether {name} is active")
+        return "active"
+    if state in {"inactive", "failed"} | TRANSITIONAL_SERVICE_STATES:
+        return state
+    raise LlamaCppError(f"Unable to determine whether {name} is active: {state}")
+
+
+def service_active(name: str) -> bool:
+    return service_run_state(name) == "active"
+
+
+def service_stopped(name: str) -> bool:
+    return service_run_state(name) in STOPPED_SERVICE_STATES
 
 
 def listeners() -> str:
@@ -945,12 +970,20 @@ def concurrent_runtimes() -> bool:
 
 
 def ollama_activity() -> dict[str, Any]:
-    if not service_active("ollama"):
+    run_state = service_run_state("ollama")
+    if run_state in STOPPED_SERVICE_STATES:
         return {
             "runtime": "ollama",
             "state": ACTIVITY_INACTIVE,
             "detail": "Ollama service is inactive",
             "limitation": "",
+        }
+    if run_state != "active":
+        return {
+            "runtime": "ollama",
+            "state": ACTIVITY_UNKNOWN,
+            "detail": f"Ollama service state is {run_state}",
+            "limitation": "Ollama activity is unknown",
         }
     last_error = "Ollama activity probe failed"
     status = 0
@@ -1032,7 +1065,7 @@ def llamacpp_health_ready(pins: dict[str, Any]) -> bool:
 
 
 def llamacpp_unknown_allows_restore(pins: dict[str, Any]) -> bool:
-    if not service_active("llamacpp"):
+    if service_stopped("llamacpp"):
         return True
     return not llamacpp_health_ready(pins)
 
@@ -1047,18 +1080,26 @@ def ollama_health_ready() -> bool:
 
 
 def ollama_unknown_allows_restore() -> bool:
-    if not service_active("ollama"):
+    if service_stopped("ollama"):
         return True
     return not ollama_health_ready()
 
 
 def llamacpp_activity(pins: dict[str, Any]) -> dict[str, Any]:
-    if not service_active("llamacpp"):
+    run_state = service_run_state("llamacpp")
+    if run_state in STOPPED_SERVICE_STATES:
         return {
             "runtime": "llamacpp",
             "state": ACTIVITY_INACTIVE,
             "detail": "Standalone llama.cpp service is inactive",
             "limitation": "",
+        }
+    if run_state != "active":
+        return {
+            "runtime": "llamacpp",
+            "state": ACTIVITY_UNKNOWN,
+            "detail": f"Standalone llama.cpp service state is {run_state}",
+            "limitation": "llama.cpp activity is unknown",
         }
     last_error = "llama.cpp /slots probe failed"
     payload: Any = None
@@ -1202,8 +1243,13 @@ def wait_until_ready(pins: dict[str, Any], timeout_s: float | None = None) -> di
     deadline = time.monotonic() + overall
     last_error = "llama.cpp did not become ready"
     while time.monotonic() < deadline:
-        if not service_active("llamacpp"):
+        run_state = service_run_state("llamacpp")
+        if run_state in STOPPED_SERVICE_STATES:
             raise LlamaCppError("llama.cpp service terminated during startup")
+        if run_state != "active":
+            last_error = f"llama.cpp service state is {run_state}"
+            time.sleep(0.5)
+            continue
         remaining = deadline - time.monotonic()
         try:
             status, raw = api_request(pins, "/health", timeout=max(1, min(request_timeout, remaining)))
@@ -1415,7 +1461,7 @@ def validate_install(pins: dict[str, Any], expected: pathlib.Path) -> list[str]:
         require_loopback(int(pins["llamacpp_port"]))
         messages.append("Standalone listener bound to 127.0.0.1:11435")
     else:
-        if service_active("llamacpp"):
+        if not service_stopped("llamacpp"):
             raise LlamaCppError("Ordinary deployment requires the standalone runtime to be stopped")
         messages.append("Standalone runtime is installed and inactive")
     return messages
@@ -2063,6 +2109,10 @@ def verify_profile_consistency(pins: dict[str, Any]) -> list[str]:
     profile = read_active_profile()
     ollama_active = service_active("ollama")
     llamacpp_active = service_active("llamacpp")
+    if not ollama_active and not service_stopped("ollama"):
+        raise LlamaCppError("Unable to confirm whether the Ollama service is stopped")
+    if not llamacpp_active and not service_stopped("llamacpp"):
+        raise LlamaCppError("Unable to confirm whether the standalone service is stopped")
     messages = [
         f"Recorded inference profile: {profile}",
         f"Ollama active: {ollama_active}",

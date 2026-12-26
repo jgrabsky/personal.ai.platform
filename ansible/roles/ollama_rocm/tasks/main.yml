@@ -162,16 +162,16 @@
   changed_when: false
   when: not ansible_check_mode
 
+- name: Apply pending service changes before validation
+  ansible.builtin.meta: flush_handlers
+  when: not ansible_check_mode
+
 - name: Enable and start the Ollama service
   ansible.builtin.systemd:
     name: ollama
     enabled: true
     state: started
     daemon_reload: true
-  when: not ansible_check_mode
-
-- name: Apply pending service changes before validation
-  ansible.builtin.meta: flush_handlers
   when: not ansible_check_mode
 
 - name: Verify service account GPU device access

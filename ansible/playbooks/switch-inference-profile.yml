@@ -191,6 +191,32 @@
             - llamacpp_target_profile in ['ollama-rocm', 'ollama-vulkan']
             - not ansible_check_mode
 
+        - name: Apply a standalone llama.cpp profile
+          ansible.builtin.include_role:
+            name: llamacpp
+            tasks_from: profile.yml
+          vars:
+            llamacpp_active_profile: "{{ llamacpp_target_profile }}"
+            llamacpp_defer_profile_record: true
+          when: llamacpp_target_profile in ['llamacpp-hip', 'llamacpp-vulkan']
+
+        - name: Recheck runtime activity before applying pending standalone service changes
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ llamacpp_helper }}"
+              - validate-switch
+              - --profile
+              - "{{ llamacpp_target_profile }}"
+          changed_when: false
+          when:
+            - llamacpp_target_profile in ['llamacpp-hip', 'llamacpp-vulkan']
+            - not ansible_check_mode
+
+        - name: Apply pending inference service changes
+          ansible.builtin.meta: flush_handlers
+          when: not ansible_check_mode
+
         - name: Start the Ollama service
           ansible.builtin.systemd:
             name: ollama
@@ -201,15 +227,6 @@
             - llamacpp_target_profile in ['ollama-rocm', 'ollama-vulkan']
             - not ansible_check_mode
 
-        - name: Apply a standalone llama.cpp profile
-          ansible.builtin.include_role:
-            name: llamacpp
-            tasks_from: profile.yml
-          vars:
-            llamacpp_active_profile: "{{ llamacpp_target_profile }}"
-            llamacpp_defer_profile_record: true
-          when: llamacpp_target_profile in ['llamacpp-hip', 'llamacpp-vulkan']
-
         - name: Start the standalone llama.cpp service
           ansible.builtin.systemd:
             name: llamacpp
@@ -219,10 +236,6 @@
           when:
             - llamacpp_target_profile in ['llamacpp-hip', 'llamacpp-vulkan']
             - not ansible_check_mode
-
-        - name: Apply pending inference service changes
-          ansible.builtin.meta: flush_handlers
-          when: not ansible_check_mode
 
         - name: Wait for standalone llama.cpp readiness
           ansible.builtin.command:

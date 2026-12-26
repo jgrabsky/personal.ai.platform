@@ -61,14 +61,6 @@
     ollama_active_profile: "{{ llamacpp_previous_profile if llamacpp_previous_profile in ['ollama-rocm', 'ollama-vulkan'] else 'ollama-rocm' }}"
   when: llamacpp_previous_profile in ['ollama-rocm', 'ollama-vulkan']
 
-- name: Start Ollama after restoration
-  ansible.builtin.systemd:
-    name: ollama
-    enabled: true
-    state: started
-    daemon_reload: true
-  when: llamacpp_previous_profile in ['ollama-rocm', 'ollama-vulkan']
-
 - name: Restore a standalone llama.cpp profile
   ansible.builtin.include_role:
     name: llamacpp
@@ -76,13 +68,6 @@
   vars:
     llamacpp_active_profile: "{{ llamacpp_previous_profile }}"
     llamacpp_defer_profile_record: true
-  when: llamacpp_previous_profile in ['llamacpp-hip', 'llamacpp-vulkan']
-
-- name: Start llama.cpp after restoration
-  ansible.builtin.systemd:
-    name: llamacpp
-    state: started
-    daemon_reload: true
   when: llamacpp_previous_profile in ['llamacpp-hip', 'llamacpp-vulkan']
 
 - name: Recheck runtime activity before applying pending restoration changes
@@ -97,6 +82,21 @@
 - name: Apply pending restoration service changes
   ansible.builtin.meta: flush_handlers
   when: not ansible_check_mode
+
+- name: Start Ollama after restoration
+  ansible.builtin.systemd:
+    name: ollama
+    enabled: true
+    state: started
+    daemon_reload: true
+  when: llamacpp_previous_profile in ['ollama-rocm', 'ollama-vulkan']
+
+- name: Start llama.cpp after restoration
+  ansible.builtin.systemd:
+    name: llamacpp
+    state: started
+    daemon_reload: true
+  when: llamacpp_previous_profile in ['llamacpp-hip', 'llamacpp-vulkan']
 
 - name: Wait for restored standalone readiness
   ansible.builtin.command:
