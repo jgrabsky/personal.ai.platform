@@ -584,6 +584,19 @@ def installed_model_matches(pins: dict[str, Any]) -> bool:
     return True
 
 
+def approved_model_files_present(pins: dict[str, Any]) -> bool:
+    model = pins["ollama_model"]
+    return any(
+        path.is_file()
+        for path in (
+            manifest_path(pins),
+            blob_path(pins, str(model["manifest_sha256"])),
+            blob_path(pins, str(model["weight_sha256"])),
+            blob_path(pins, str(model["projector_sha256"])),
+        )
+    )
+
+
 def ollama_env(pins: dict[str, Any]) -> dict[str, str]:
     env = os.environ.copy()
     env["HOME"] = str(pins["ollama_cache_dir"])
@@ -616,10 +629,12 @@ def acquire_model(pins: dict[str, Any], expected: pathlib.Path, check: bool) -> 
     require_storage(expected)
     fetch_registry_manifest(pins)
     models = pathlib.Path(str(pins["ollama_models_dir"]))
-    if not str(models).startswith("/srv/ai/"):
+    if not str(pins["ollama_models_dir"]).startswith("/srv/ai/"):
         raise OllamaError("Model store is outside /srv/ai")
     if installed_model_matches(pins):
         return "OK approved model already present"
+    if approved_model_files_present(pins):
+        raise OllamaError("Approved model is present but failed integrity validation")
     if check:
         return "CHANGED approved model acquisition required"
     if os.geteuid() != 0:

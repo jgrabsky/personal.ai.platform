@@ -201,6 +201,26 @@ class GpuFallbackTest(unittest.TestCase):
         self.assertIn("OLLAMA_VULKAN=0", unit)
         self.assertIn("UMask=0027", unit)
 
+    def test_corrupt_approved_model_is_not_pulled(self) -> None:
+        pins = dict(platform_ollama.load_pins())
+        pins["ollama_models_dir"] = "/srv/ai/models/ollama"
+        with mock.patch.object(platform_ollama, "require_storage"):
+            with mock.patch.object(platform_ollama, "fetch_registry_manifest"):
+                with mock.patch.object(platform_ollama, "installed_model_matches", return_value=False):
+                    with mock.patch.object(platform_ollama, "approved_model_files_present", return_value=True):
+                        with mock.patch.object(platform_ollama, "pull_model") as pull:
+                            with self.assertRaises(platform_ollama.OllamaError) as raised:
+                                platform_ollama.acquire_model(pins, pathlib.Path("expected.yml"), False)
+        pull.assert_not_called()
+        self.assertIn("integrity", str(raised.exception).lower())
+
+    def test_ordinary_deploy_rechecks_activity_before_handler_restart(self) -> None:
+        role = (ROOT / "ansible" / "roles" / "ollama_rocm" / "tasks" / "main.yml").read_text(encoding="utf-8")
+        self.assertLess(
+            role.index("Recheck runtime activity before applying pending Ollama service changes"),
+            role.index("Apply pending service changes before validation"),
+        )
+
     def test_ordinary_deploy_does_not_qualify_or_acquire_models(self) -> None:
         deploy = (ROOT / "ops" / "Invoke-PlatformDeploy.ps1").read_text(encoding="utf-8")
         self.assertNotIn("qualify-ollama-rocm.yml", deploy)
