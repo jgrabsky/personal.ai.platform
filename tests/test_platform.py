@@ -367,6 +367,8 @@ class DeployAndBootstrapTest(unittest.TestCase):
                 link.symlink_to(previous, target_is_directory=True)
             except OSError:
                 self.skipTest("directory symlinks are required for activation rollback tests")
+            if os.name == "nt":
+                self.skipTest("POSIX directory symlink replacement is required")
             checkout = pathlib.Path(temp) / "checkout"
 
             def fail_verify(venv_dir, _checkout):

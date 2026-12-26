@@ -127,6 +127,8 @@ class RecoveryTest(unittest.TestCase):
                 current.symlink_to(current_version.name, target_is_directory=True)
             except OSError:
                 self.skipTest("directory symlinks are required for rollback tests")
+            if os.name == "nt":
+                self.skipTest("POSIX directory symlink replacement is required")
             (runtime / ".previous-version").write_text("0.40.25\n", encoding="utf-8")
             result = platform_ollama.restore_runtime(pins)
             self.assertIn("0.40.25", result)

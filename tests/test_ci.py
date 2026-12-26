@@ -28,6 +28,8 @@ class CiContractTest(unittest.TestCase):
         dependency = (ROOT / "tests" / "run_dependency_checks.py").read_text(encoding="utf-8")
         self.assertIn("install_offline_network_guard", offline)
         self.assertIn("--require-posix", offline)
+        self.assertIn("POSIX directory symlink replacement is required", (ROOT / "tests" / "test_ollama.py").read_text(encoding="utf-8"))
+        self.assertIn("POSIX directory symlink replacement is required", (ROOT / "tests" / "test_platform.py").read_text(encoding="utf-8"))
         self.assertNotIn("pypi.org", offline)
         self.assertIn("https://pypi.org/simple", dependency)
         self.assertIn("DEPENDENCY_CHECK", dependency)

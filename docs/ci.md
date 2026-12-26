@@ -24,7 +24,7 @@ The offline suite needs PyYAML, which is already pinned in `ansible/requirements
 - GitHub-hosted `windows-2025` and `ubuntu-24.04` runners.
 - Python 3.12, matching the Ubuntu 24.04 controller. Local Windows development may use a newer CPython if the offline suite still passes.
 - Version-controlled text files, including `.gitattributes` and `.gitignore`, must remain LF in the working tree. `.gitattributes` sets `eol=lf` so Git for Windows `core.autocrlf=true` checkouts do not rewrite those policy files to CRLF.
-- Windows may skip directory-symlink, file-symlink and POSIX marker-mode tests when the filesystem does not support those semantics.
+- Windows may skip directory-symlink, file-symlink and POSIX marker-mode tests when the filesystem does not support those semantics. Windows also skips directory-symlink replacement cases because `os.replace` cannot overwrite an existing directory symlink.
 - Linux CI fails if any of the five historical POSIX cases, or the symlink-escape hygiene case, is missing or skipped.
 
 ## Jobs and check names
