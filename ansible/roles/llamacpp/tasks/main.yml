@@ -97,12 +97,28 @@
   changed_when: false
   when: not ansible_check_mode
 
+- name: Check whether the standalone unit is already installed
+  ansible.builtin.command:
+    argv:
+      - systemctl
+      - show
+      - -p
+      - LoadState
+      - --value
+      - llamacpp
+  register: llamacpp_unit_load_state
+  changed_when: false
+  failed_when: false
+  when: not ansible_check_mode
+
 - name: Stop the standalone runtime before replacing runtime files
   ansible.builtin.systemd:
     name: llamacpp
     enabled: false
     state: stopped
-  when: not ansible_check_mode
+  when:
+    - not ansible_check_mode
+    - llamacpp_unit_load_state.stdout | trim == "loaded"
 
 - name: Install the pinned llama.cpp runtimes
   ansible.builtin.command:
