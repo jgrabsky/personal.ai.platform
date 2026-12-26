@@ -1899,7 +1899,9 @@ def release_owned_residency(pins: dict[str, Any]) -> list[str]:
         messages.append("Released the resident Ollama model after the owned enablement request completed")
         ollama = ollama_activity()
         messages.append(f"Ollama activity after release: {ollama['state']}")
-        if ollama["state"] not in {ACTIVITY_INACTIVE, ACTIVITY_IDLE}:
+        if ollama["state"] in {ACTIVITY_UNKNOWN, ACTIVITY_UNAVAILABLE}:
+            messages.append("Ollama activity is unknown after release; restoration may recover the failed startup")
+        elif ollama["state"] not in {ACTIVITY_INACTIVE, ACTIVITY_IDLE}:
             refuse_if_disruptive(ollama, "restore after releasing owned residency")
     return messages
 
