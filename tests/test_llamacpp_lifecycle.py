@@ -569,6 +569,18 @@ class PlaybookContractTest(unittest.TestCase):
         self.assertIn("validate-switch", switch)
         self.assertIn("Stop llama.cpp before starting Ollama", switch)
 
+    def test_refused_activity_recheck_does_not_mark_transition_started(self) -> None:
+        for relative in (
+            "ansible/playbooks/switch-inference-profile.yml",
+            "ansible/playbooks/switch-ollama-profile.yml",
+        ):
+            text = (ROOT / relative).read_text(encoding="utf-8")
+            block = text.split("Activate the requested", 1)[1].split("rescue:", 1)[0]
+            self.assertLess(
+                block.index("Recheck runtime activity after acquiring the mutation lock"),
+                block.index("Mark that the profile transition has started"),
+            )
+
     def test_check_mode_discovers_real_rocm_paths(self) -> None:
         manage = (ROOT / "ansible" / "roles" / "llamacpp" / "tasks" / "main.yml").read_text(encoding="utf-8")
         self.assertNotIn("Use placeholder ROCm library directories in check mode", manage)

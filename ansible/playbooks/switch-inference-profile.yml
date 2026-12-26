@@ -99,10 +99,6 @@
 
     - name: Activate the requested inference profile
       block:
-        - name: Mark that the profile transition has started
-          ansible.builtin.set_fact:
-            platform_transition_started: true
-
         - name: Recheck runtime activity after acquiring the mutation lock
           ansible.builtin.command:
             argv:
@@ -113,6 +109,10 @@
               - "{{ llamacpp_target_profile }}"
           changed_when: false
           when: not ansible_check_mode
+
+        - name: Mark that the profile transition has started
+          ansible.builtin.set_fact:
+            platform_transition_started: true
 
         - name: Stop Ollama before starting standalone llama.cpp
           ansible.builtin.systemd:
@@ -209,6 +209,11 @@
         - name: Report the original profile activation failure
           ansible.builtin.fail:
             msg: Inference profile activation failed. The previous profile was restored.
+          when: platform_transition_started | bool
+        - name: Report the rejected profile activation
+          ansible.builtin.fail:
+            msg: Inference profile activation was rejected before the runtime changed.
+          when: not platform_transition_started | bool
       always:
         - name: Release the mutation lock
           ansible.builtin.include_tasks: release-mutation-lock.yml
