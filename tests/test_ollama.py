@@ -199,6 +199,7 @@ class GpuFallbackTest(unittest.TestCase):
         self.assertIn("ROCR_VISIBLE_DEVICES=-1", unit)
         self.assertIn("GGML_VK_VISIBLE_DEVICES=", unit)
         self.assertIn("OLLAMA_VULKAN=0", unit)
+        self.assertIn("UMask=0027", unit)
 
     def test_ordinary_deploy_does_not_qualify_or_acquire_models(self) -> None:
         deploy = (ROOT / "ops" / "Invoke-PlatformDeploy.ps1").read_text(encoding="utf-8")

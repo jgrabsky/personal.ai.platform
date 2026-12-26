@@ -16,6 +16,7 @@ ExecStart={{ ollama_runtime_root }}/current/bin/ollama serve
 Restart=on-failure
 RestartSec=3
 TimeoutStartSec=60
+UMask=0027
 Environment=HOME={{ ollama_cache_dir }}
 Environment=TMPDIR={{ ollama_cache_dir }}/tmp
 Environment=OLLAMA_HOST={{ ollama_host }}

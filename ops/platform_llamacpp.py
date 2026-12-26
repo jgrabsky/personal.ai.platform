@@ -687,6 +687,13 @@ def require_acl(path: pathlib.Path, spec: str) -> None:
         raise LlamaCppError(detail or f"Unable to set ACL {spec} on {path}")
 
 
+def require_default_acl(path: pathlib.Path, spec: str) -> None:
+    result = run(["setfacl", "-d", "-m", spec, str(path)])
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()
+        raise LlamaCppError(detail or f"Unable to set default ACL {spec} on {path}")
+
+
 def restrict_ollama_store(store: pathlib.Path, weight: pathlib.Path) -> None:
     manifests = store / "manifests"
     blobs = weight.parent
@@ -695,12 +702,21 @@ def restrict_ollama_store(store: pathlib.Path, weight: pathlib.Path) -> None:
     os.chmod(store, 0o750)
     os.chmod(manifests, 0o750)
     os.chmod(blobs, 0o750)
+    require_default_acl(blobs, "u::rw,g::r,o::---")
+    for entry in blobs.iterdir():
+        if entry.is_file() and not entry.is_symlink():
+            os.chmod(entry, 0o640)
     os.chmod(weight, 0o640)
 
 
 def llamacpp_can_list(user: str, path: pathlib.Path) -> bool:
     listing = run(["runuser", "-u", user, "--", "ls", str(path)])
     return listing.returncode == 0
+
+
+def llamacpp_can_read(user: str, path: pathlib.Path) -> bool:
+    access = run(["runuser", "-u", user, "--", "test", "-r", str(path)])
+    return access.returncode == 0
 
 
 def expose_model(pins: dict[str, Any]) -> str:
@@ -722,6 +738,7 @@ def expose_model(pins: dict[str, Any]) -> str:
         require_acl(parent, f"u:{pins['llamacpp_user']}:x")
     require_acl(weight, f"u:{pins['llamacpp_user']}:r")
     restrict_ollama_store(store, weight)
+    require_acl(weight, f"u:{pins['llamacpp_user']}:r")
     if link.exists() or link.is_symlink():
         link.unlink()
     link.symlink_to(weight)
@@ -735,6 +752,12 @@ def expose_model(pins: dict[str, Any]) -> str:
         for path in (store, store / "manifests", weight.parent)
     ):
         raise LlamaCppError("llama.cpp identity has unrestricted access to the Ollama model store")
+    projector = ollama_blob_path(str(model["projector_sha256"]))
+    if projector.is_file() and llamacpp_can_read(user, projector):
+        raise LlamaCppError("llama.cpp identity can read the projector blob")
+    for entry in weight.parent.iterdir():
+        if entry.is_file() and not entry.is_symlink() and entry != weight and llamacpp_can_read(user, entry):
+            raise LlamaCppError("llama.cpp identity can read an unapproved Ollama blob")
     return "CHANGED approved GGUF exposed read-only"
 
 
