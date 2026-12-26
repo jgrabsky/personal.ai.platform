@@ -102,6 +102,7 @@ The controller needs read access to the approved commit. It does not need Git wr
 - If the repository is publicly readable, clone over HTTPS.
 - If the repository is private, copy a Git bundle or an existing checkout from an authorized client, or use a server-local read-only deploy key.
 - Offline bundle deployment is explicit. Fetch failures are not ignored.
+- After successful trusted `main` CI, the repository may stage a self-contained Git bundle and manifest as a release candidate. Staging, digest verification and GitHub-native attestation do not authorize production execution.
 - Do not embed credentials in this repository.
 
 ## Controller packages
