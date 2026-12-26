@@ -86,7 +86,7 @@ def read_lock(path: pathlib.Path) -> dict[str, Any] | None:
 def ensure_lock_dir(directory: pathlib.Path) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     if os.name != "nt":
-        os.chmod(directory, 0o755)
+        os.chmod(directory, 0o700)
         try:
             os.chown(directory, 0, 0)
         except OSError:
@@ -117,7 +117,12 @@ def mutation_guard(directory: pathlib.Path, timeout_s: float) -> Iterator[None]:
     import fcntl
 
     guard = directory / "mutation.guard"
-    fd = os.open(str(guard), os.O_CREAT | os.O_RDWR, 0o644)
+    fd = os.open(str(guard), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        os.chmod(guard, 0o600)
+        os.chown(guard, 0, 0)
+    except OSError:
+        pass
     deadline = time.monotonic() + max(timeout_s, 0)
     try:
         while True:
