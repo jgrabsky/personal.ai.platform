@@ -1,0 +1,14 @@
+- name: Acquire the host-local platform mutation lock
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ playbook_dir }}/../../ops/platform_lock.py"
+      - acquire
+      - --token
+      - "{{ platform_mutation_lock_token }}"
+      - --timeout
+      - "15"
+      - --owner-pid
+      - "{{ lookup('ansible.builtin.env', 'PLATFORM_MUTATION_OWNER_PID') | default(ansible_pid, true) }}"
+  changed_when: false
+  when: not ansible_check_mode

@@ -16,6 +16,8 @@
     ollama_unit_path: /etc/systemd/system/ollama.service
     ollama_profile_path: /srv/platform/controller/managed/ollama-profile
     ollama_vulkan_device_path: /srv/platform/controller/managed/ollama-vulkan-device
+    platform_mutation_lock_token: enable-llamacpp
+    platform_transition_started: false
   tasks:
     - name: Confirm privilege escalation
       ansible.builtin.command:
@@ -32,22 +34,37 @@
           - llamacpp_become_uid.stdout == "0"
         fail_msg: Privilege escalation did not take effect. Privileged llama.cpp tasks must run as root.
 
+    - name: Confirm the ordinary profile is Ollama ROCm before switching
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ llamacpp_helper }}"
+          - active-profile
+      register: llamacpp_starting_profile
+      changed_when: false
+
+    - name: Require the starting profile to be Ollama ROCm
+      ansible.builtin.assert:
+        that:
+          - llamacpp_starting_profile.stdout | trim == "ollama-rocm"
+        fail_msg: Standalone qualification must start from the Ollama ROCm profile.
+
+    - name: Require the approved model before standalone qualification
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ llamacpp_helper }}"
+          - verify-model
+      changed_when: false
+
+    - name: Acquire the mutation lock after preconditions succeed
+      ansible.builtin.include_tasks: acquire-mutation-lock.yml
+
     - name: Qualify standalone backends and restore Ollama ROCm
       block:
-        - name: Confirm the ordinary profile is Ollama ROCm before switching
-          ansible.builtin.command:
-            argv:
-              - "{{ ansible_playbook_python }}"
-              - "{{ llamacpp_helper }}"
-              - active-profile
-          register: llamacpp_starting_profile
-          changed_when: false
-
-        - name: Require the starting profile to be Ollama ROCm
-          ansible.builtin.assert:
-            that:
-              - llamacpp_starting_profile.stdout | trim == "ollama-rocm"
-            fail_msg: Standalone qualification must start from the Ollama ROCm profile.
+        - name: Mark that standalone qualification has started
+          ansible.builtin.set_fact:
+            platform_transition_started: true
 
         - name: Qualify the current Ollama ROCm profile
           ansible.builtin.command:
@@ -66,12 +83,14 @@
           ansible.builtin.debug:
             var: ollama_rocm_qualify_before.stdout_lines
 
-        - name: Unload the approved Ollama model before switching
+        - name: Require idle runtime activity before switching
           ansible.builtin.command:
             argv:
               - "{{ ansible_playbook_python }}"
-              - "{{ ollama_helper }}"
-              - unload-model
+              - "{{ llamacpp_helper }}"
+              - validate-switch
+              - --profile
+              - llamacpp-hip
           changed_when: false
 
         - name: Activate the standalone HIP profile
@@ -154,12 +173,14 @@
       rescue:
         - name: Restore Ollama ROCm after a standalone qualification failure
           ansible.builtin.include_tasks: restore-ollama-rocm.yml
+          when: platform_transition_started | bool
         - name: Report the original standalone qualification failure
           ansible.builtin.fail:
             msg: Standalone llama.cpp qualification failed. The Ollama ROCm profile was restored.
       always:
         - name: Restore the default Ollama ROCm profile
           ansible.builtin.include_tasks: restore-ollama-rocm.yml
+          when: platform_transition_started | bool
 
         - name: Qualify the restored Ollama ROCm profile
           ansible.builtin.command:
@@ -173,7 +194,12 @@
               - ollama-rocm
           register: ollama_rocm_qualify_after
           changed_when: false
+          when: platform_transition_started | bool
 
         - name: Show restored Ollama ROCm qualification
           ansible.builtin.debug:
             var: ollama_rocm_qualify_after.stdout_lines
+          when: platform_transition_started | bool
+
+        - name: Release the mutation lock
+          ansible.builtin.include_tasks: release-mutation-lock.yml

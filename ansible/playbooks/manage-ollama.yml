@@ -7,6 +7,8 @@
   vars:
     ansible_become: true
     ollama_active_profile: ollama-rocm
+    llamacpp_helper: "{{ playbook_dir }}/../../ops/platform_llamacpp.py"
+    platform_mutation_lock_token: manage-ollama
   pre_tasks:
     - name: Confirm privilege escalation
       ansible.builtin.command:
@@ -23,6 +25,20 @@
           - ollama_become_uid.stdout == "0"
         fail_msg: Privilege escalation did not take effect. Privileged Ollama tasks must run as root.
 
+    - name: Acquire the mutation lock
+      ansible.builtin.include_tasks: acquire-mutation-lock.yml
+
+    - name: Assess standalone activity before ordinary deployment stops llama.cpp
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ llamacpp_helper }}"
+          - validate-switch
+          - --profile
+          - ollama-rocm
+      changed_when: false
+      when: not ansible_check_mode
+
     - name: Stop the standalone llama.cpp runtime before restoring Ollama
       ansible.builtin.systemd:
         name: llamacpp
@@ -32,3 +48,16 @@
       when: not ansible_check_mode
   roles:
     - role: ollama_rocm
+  post_tasks:
+    - name: Record the ordinary Ollama ROCm inference profile
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ llamacpp_helper }}"
+          - record-profile
+          - --profile
+          - ollama-rocm
+      when: not ansible_check_mode
+
+    - name: Release the mutation lock
+      ansible.builtin.include_tasks: release-mutation-lock.yml

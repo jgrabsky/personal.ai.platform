@@ -13,6 +13,9 @@
     ollama_unit_path: /etc/systemd/system/ollama.service
     ollama_profile_path: /srv/platform/controller/managed/ollama-profile
     ollama_vulkan_device_path: /srv/platform/controller/managed/ollama-vulkan-device
+    llamacpp_helper: "{{ playbook_dir }}/../../ops/platform_llamacpp.py"
+    platform_mutation_lock_token: enable-ollama-vulkan
+    platform_transition_started: false
   tasks:
     - name: Confirm privilege escalation
       ansible.builtin.command:
@@ -29,22 +32,29 @@
           - ollama_become_uid.stdout == "0"
         fail_msg: Privilege escalation did not take effect. Privileged Ollama tasks must run as root.
 
+    - name: Confirm the ordinary profile is ROCm before switching
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ ollama_helper }}"
+          - active-profile
+      register: ollama_starting_profile
+      changed_when: false
+
+    - name: Require the starting profile to be ROCm
+      ansible.builtin.assert:
+        that:
+          - ollama_starting_profile.stdout | trim == "ollama-rocm"
+        fail_msg: Vulkan enablement must start from the ROCm profile.
+
+    - name: Acquire the mutation lock after preconditions succeed
+      ansible.builtin.include_tasks: acquire-mutation-lock.yml
+
     - name: Run Vulkan enablement and restore the ROCm profile
       block:
-        - name: Confirm the ordinary profile is ROCm before switching
-          ansible.builtin.command:
-            argv:
-              - "{{ ansible_playbook_python }}"
-              - "{{ ollama_helper }}"
-              - active-profile
-          register: ollama_starting_profile
-          changed_when: false
-
-        - name: Require the starting profile to be ROCm
-          ansible.builtin.assert:
-            that:
-              - ollama_starting_profile.stdout | trim == "ollama-rocm"
-            fail_msg: Vulkan enablement must start from the ROCm profile.
+        - name: Mark that Vulkan enablement has started
+          ansible.builtin.set_fact:
+            platform_transition_started: true
 
         - name: Validate Vulkan prerequisites
           ansible.builtin.command:
@@ -162,9 +172,21 @@
             tasks_from: profile.yml
           vars:
             ollama_active_profile: ollama-rocm
+          when: platform_transition_started | bool
 
         - name: Apply pending ROCm restoration after failure
           ansible.builtin.meta: flush_handlers
+          when: platform_transition_started | bool
+
+        - name: Record the restored Ollama ROCm inference profile
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ llamacpp_helper }}"
+              - record-profile
+              - --profile
+              - ollama-rocm
+          when: platform_transition_started | bool
 
         - name: Report the original Vulkan enablement failure
           ansible.builtin.fail:
@@ -176,9 +198,21 @@
             tasks_from: profile.yml
           vars:
             ollama_active_profile: ollama-rocm
+          when: platform_transition_started | bool
 
         - name: Apply pending ROCm restoration
           ansible.builtin.meta: flush_handlers
+          when: platform_transition_started | bool
+
+        - name: Record the restored Ollama ROCm inference profile after enablement
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ llamacpp_helper }}"
+              - record-profile
+              - --profile
+              - ollama-rocm
+          when: platform_transition_started | bool
 
         - name: Qualify the restored ROCm profile
           ansible.builtin.command:
@@ -192,7 +226,12 @@
               - ollama-rocm
           register: ollama_rocm_qualify_after
           changed_when: false
+          when: platform_transition_started | bool
 
         - name: Show restored ROCm qualification
           ansible.builtin.debug:
             var: ollama_rocm_qualify_after.stdout_lines
+          when: platform_transition_started | bool
+
+        - name: Release the mutation lock
+          ansible.builtin.include_tasks: release-mutation-lock.yml

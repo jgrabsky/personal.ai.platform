@@ -1,11 +1,21 @@
----
+- name: Assess standalone activity before restoration
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ llamacpp_helper }}"
+      - validate-switch
+      - --profile
+      - ollama-rocm
+  changed_when: false
+  when: not ansible_check_mode | default(false)
+
 - name: Keep restoration from restarting the standalone runtime
   ansible.builtin.set_fact:
     llamacpp_active_profile: ollama-rocm
 
 - name: Apply pending service changes before restoring Ollama
   ansible.builtin.meta: flush_handlers
-  when: not ansible_check_mode
+  when: not ansible_check_mode | default(false)
 
 - name: Stop the standalone runtime
   ansible.builtin.systemd:
@@ -30,12 +40,22 @@
 
 - name: Apply pending Ollama restoration before qualification
   ansible.builtin.meta: flush_handlers
-  when: not ansible_check_mode
+  when: not ansible_check_mode | default(false)
 
 - name: Record the restored Ollama ROCm inference profile
-  ansible.builtin.copy:
-    dest: /srv/platform/controller/managed/inference-profile
-    content: "ollama-rocm\n"
-    owner: root
-    group: root
-    mode: "0644"
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ llamacpp_helper }}"
+      - record-profile
+      - --profile
+      - ollama-rocm
+
+- name: Verify restored service and profile-marker consistency
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ llamacpp_helper }}"
+      - verify-consistency
+  changed_when: false
+  when: not ansible_check_mode | default(false)

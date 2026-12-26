@@ -1,0 +1,13 @@
+- name: Release the host-local platform mutation lock
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ playbook_dir }}/../../ops/platform_lock.py"
+      - release
+      - --token
+      - "{{ platform_mutation_lock_token }}"
+      - --owner-pid
+      - "{{ lookup('ansible.builtin.env', 'PLATFORM_MUTATION_OWNER_PID') | default(ansible_pid, true) }}"
+  changed_when: false
+  failed_when: false
+  when: not ansible_check_mode

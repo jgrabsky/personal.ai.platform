@@ -1,4 +1,3 @@
----
 - name: Switch the managed inference profile
   hosts: localhost
   connection: local
@@ -19,6 +18,8 @@
     ollama_vulkan_device_path: /srv/platform/controller/managed/ollama-vulkan-device
     llamacpp_target_profile: "{{ lookup('ansible.builtin.env', 'PLATFORM_TARGET_PROFILE') | default('ollama-rocm', true) }}"
     llamacpp_previous_profile: ollama-rocm
+    platform_mutation_lock_token: "switch-{{ llamacpp_target_profile }}"
+    platform_transition_started: false
   tasks:
     - name: Confirm privilege escalation
       ansible.builtin.command:
@@ -69,8 +70,15 @@
       changed_when: false
       when: not ansible_check_mode
 
+    - name: Acquire the mutation lock after preconditions succeed
+      ansible.builtin.include_tasks: acquire-mutation-lock.yml
+
     - name: Activate the requested inference profile
       block:
+        - name: Mark that the profile transition has started
+          ansible.builtin.set_fact:
+            platform_transition_started: true
+
         - name: Stop Ollama before starting standalone llama.cpp
           ansible.builtin.systemd:
             name: ollama
@@ -113,6 +121,7 @@
             tasks_from: profile.yml
           vars:
             llamacpp_active_profile: "{{ llamacpp_target_profile }}"
+            llamacpp_defer_profile_record: true
           when: llamacpp_target_profile in ['llamacpp-hip', 'llamacpp-vulkan']
 
         - name: Start the standalone llama.cpp service
@@ -125,24 +134,46 @@
             - llamacpp_target_profile in ['llamacpp-hip', 'llamacpp-vulkan']
             - not ansible_check_mode
 
-        - name: Record the requested profile before applying service changes
-          ansible.builtin.set_fact:
-            llamacpp_active_profile: "{{ llamacpp_target_profile }}"
-
         - name: Apply pending inference service changes
           ansible.builtin.meta: flush_handlers
           when: not ansible_check_mode
 
-        - name: Record the standalone inference profile
-          ansible.builtin.include_role:
-            name: llamacpp
-            tasks_from: profile.yml
-          vars:
-            llamacpp_active_profile: "{{ llamacpp_target_profile }}"
-          when: llamacpp_target_profile in ['ollama-rocm', 'ollama-vulkan']
+        - name: Wait for standalone llama.cpp readiness
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ llamacpp_helper }}"
+              - wait-ready
+          changed_when: false
+          when:
+            - llamacpp_target_profile in ['llamacpp-hip', 'llamacpp-vulkan']
+            - not ansible_check_mode
+
+        - name: Record the successfully activated inference profile
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ llamacpp_helper }}"
+              - record-profile
+              - --profile
+              - "{{ llamacpp_target_profile }}"
+          when: not ansible_check_mode
+
+        - name: Verify service and profile-marker consistency
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ llamacpp_helper }}"
+              - verify-consistency
+          changed_when: false
+          when: not ansible_check_mode
       rescue:
         - name: Restore the previous inference profile after a failed activation
           ansible.builtin.include_tasks: restore-inference-profile.yml
+          when: platform_transition_started | bool
         - name: Report the original profile activation failure
           ansible.builtin.fail:
             msg: Inference profile activation failed. The previous profile was restored.
+      always:
+        - name: Release the mutation lock
+          ansible.builtin.include_tasks: release-mutation-lock.yml

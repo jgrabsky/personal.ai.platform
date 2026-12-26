@@ -1,7 +1,7 @@
----
 - name: Keep restoration from restarting the standalone runtime
   ansible.builtin.set_fact:
     llamacpp_active_profile: "{{ llamacpp_previous_profile }}"
+    llamacpp_defer_profile_record: true
 
 - name: Apply pending service changes before restoring the previous profile
   ansible.builtin.meta: flush_handlers
@@ -36,6 +36,7 @@
     tasks_from: profile.yml
   vars:
     llamacpp_active_profile: "{{ llamacpp_previous_profile }}"
+    llamacpp_defer_profile_record: true
   when: llamacpp_previous_profile in ['llamacpp-hip', 'llamacpp-vulkan']
 
 - name: Start llama.cpp after restoration
@@ -49,10 +50,31 @@
   ansible.builtin.meta: flush_handlers
   when: not ansible_check_mode
 
+- name: Wait for restored standalone readiness
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ llamacpp_helper }}"
+      - wait-ready
+  changed_when: false
+  when:
+    - llamacpp_previous_profile in ['llamacpp-hip', 'llamacpp-vulkan']
+    - not ansible_check_mode
+
 - name: Record the restored inference profile
-  ansible.builtin.copy:
-    dest: /srv/platform/controller/managed/inference-profile
-    content: "{{ llamacpp_previous_profile }}\n"
-    owner: root
-    group: root
-    mode: "0644"
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ llamacpp_helper }}"
+      - record-profile
+      - --profile
+      - "{{ llamacpp_previous_profile }}"
+
+- name: Verify restored service and profile-marker consistency
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ llamacpp_helper }}"
+      - verify-consistency
+  changed_when: false
+  when: not ansible_check_mode

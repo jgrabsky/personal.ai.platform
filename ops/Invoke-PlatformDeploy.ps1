@@ -79,11 +79,10 @@ fi
 (
   cd "`$ansible_dir"
   if [[ -n "`$check_flag" ]]; then
-    "`$CONTROLLER_ROOT/venv/bin/ansible-playbook" -i "`$PLATFORM_PRIVATE_DIR/inventory.yml" --become --ask-become-pass playbooks/manage-ollama.yml --check
-    "`$CONTROLLER_ROOT/venv/bin/ansible-playbook" -i "`$PLATFORM_PRIVATE_DIR/inventory.yml" --become --ask-become-pass playbooks/manage-llamacpp.yml --check
+    "`$CONTROLLER_ROOT/venv/bin/ansible-playbook" -i "`$PLATFORM_PRIVATE_DIR/inventory.yml" --become --ask-become-pass playbooks/manage-platform.yml --check
     echo "Check-mode deployment did not record an applied platform revision."
   else
-    "`$CONTROLLER_ROOT/venv/bin/ansible-playbook" -i "`$PLATFORM_PRIVATE_DIR/inventory.yml" --become --ask-become-pass playbooks/manage-ollama.yml playbooks/manage-llamacpp.yml playbooks/validate-ollama.yml playbooks/validate-llamacpp.yml
+    "`$CONTROLLER_ROOT/venv/bin/ansible-playbook" -i "`$PLATFORM_PRIVATE_DIR/inventory.yml" --become --ask-become-pass playbooks/manage-platform.yml playbooks/validate-ollama.yml playbooks/validate-llamacpp.yml
     "`$CONTROLLER_ROOT/venv/bin/ansible-playbook" -i "`$PLATFORM_PRIVATE_DIR/inventory.yml" "`$ansible_dir/playbooks/manage-controller.yml"
     applied=`$(tr -d '\n' < "`$CONTROLLER_ROOT/managed/active-revision")
     echo "Selected controller revision: `$REVISION"

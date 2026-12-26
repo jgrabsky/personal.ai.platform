@@ -7,6 +7,7 @@
   vars:
     ansible_become: true
     llamacpp_active_profile: ollama-rocm
+    platform_mutation_lock_token: manage-llamacpp
   pre_tasks:
     - name: Confirm privilege escalation
       ansible.builtin.command:
@@ -22,5 +23,11 @@
         that:
           - llamacpp_become_uid.stdout == "0"
         fail_msg: Privilege escalation did not take effect. Privileged llama.cpp tasks must run as root.
+
+    - name: Acquire the mutation lock
+      ansible.builtin.include_tasks: acquire-mutation-lock.yml
   roles:
     - role: llamacpp
+  post_tasks:
+    - name: Release the mutation lock
+      ansible.builtin.include_tasks: release-mutation-lock.yml

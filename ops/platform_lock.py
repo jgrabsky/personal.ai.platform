@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""Host-local exclusive lock for conflicting platform mutations.
+
+The lock lives on the platform host so concurrent operator workstations
+cannot interleave deployment, switching, acquisition or rollback.
+Read-only validation does not take this lock.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pathlib
+import sys
+import time
+from typing import Any
+
+DEFAULT_LOCK_DIR = pathlib.Path("/run/personal-ai-platform")
+DEFAULT_LOCK_NAME = "mutation.lock"
+DEFAULT_TIMEOUT_S = 15
+
+
+class LockError(Exception):
+    """Raised when the mutation lock cannot be acquired or released."""
+
+
+def lock_paths(lock_dir: pathlib.Path | None = None) -> tuple[pathlib.Path, pathlib.Path]:
+    directory = lock_dir or DEFAULT_LOCK_DIR
+    return directory, directory / DEFAULT_LOCK_NAME
+
+
+def pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def read_lock(path: pathlib.Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {"owner_pid": 0, "holder_pid": 0, "token": "", "corrupt": True}
+    if not isinstance(loaded, dict):
+        return {"owner_pid": 0, "holder_pid": 0, "token": "", "corrupt": True}
+    return loaded
+
+
+def ensure_lock_dir(directory: pathlib.Path) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        os.chmod(directory, 0o755)
+        try:
+            os.chown(directory, 0, 0)
+        except OSError:
+            pass
+
+
+def write_lock(path: pathlib.Path, payload: dict[str, Any]) -> None:
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    if os.name != "nt":
+        os.chmod(temporary, 0o644)
+        try:
+            os.chown(temporary, 0, 0)
+        except OSError:
+            pass
+    temporary.replace(path)
+
+
+def current_owner_pid() -> int:
+    return os.getppid() if os.getppid() > 1 else os.getpid()
+
+
+def acquire_lock(
+    *,
+    token: str,
+    timeout_s: float = DEFAULT_TIMEOUT_S,
+    lock_dir: pathlib.Path | None = None,
+    owner_pid: int | None = None,
+) -> dict[str, Any]:
+    directory, path = lock_paths(lock_dir)
+    ensure_lock_dir(directory)
+    owner = owner_pid or current_owner_pid()
+    deadline = time.monotonic() + max(timeout_s, 0)
+    last_holder = "none"
+    while True:
+        existing = read_lock(path)
+        if existing:
+            holder_pid = int(existing.get("holder_pid") or 0)
+            existing_owner = int(existing.get("owner_pid") or 0)
+            existing_token = str(existing.get("token") or "")
+            alive = pid_alive(existing_owner) or pid_alive(holder_pid)
+            if alive and existing_owner == owner:
+                return existing
+            if alive:
+                last_holder = (
+                    f"token={existing_token or 'unknown'} "
+                    f"owner_pid={existing_owner} holder_pid={holder_pid}"
+                )
+                if time.monotonic() >= deadline:
+                    raise LockError(
+                        "Platform mutation lock is held by another operation: " + last_holder
+                    )
+                time.sleep(0.1)
+                continue
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+        payload = {
+            "token": token,
+            "owner_pid": owner,
+            "holder_pid": os.getpid(),
+            "acquired_monotonic": time.monotonic(),
+        }
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+        try:
+            fd = os.open(str(path), flags, 0o644)
+        except FileExistsError:
+            if time.monotonic() >= deadline:
+                raise LockError(
+                    "Platform mutation lock is held by another operation: " + last_holder
+                )
+            time.sleep(0.1)
+            continue
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, indent=2)
+                handle.write("\n")
+        except Exception:
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+            raise
+        if os.name != "nt":
+            try:
+                os.chown(path, 0, 0)
+            except OSError:
+                pass
+        return payload
+
+
+def release_lock(
+    *,
+    token: str,
+    lock_dir: pathlib.Path | None = None,
+    owner_pid: int | None = None,
+) -> str:
+    _, path = lock_paths(lock_dir)
+    existing = read_lock(path)
+    if existing is None:
+        return "OK mutation lock already released"
+    owner = owner_pid or current_owner_pid()
+    existing_token = str(existing.get("token") or "")
+    existing_owner = int(existing.get("owner_pid") or 0)
+    if existing_owner != owner:
+        raise LockError("Refusing to release a mutation lock owned by another operation")
+    if existing_token != token:
+        return "OK nested mutation lock remains held by the outer operation"
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return "OK mutation lock already released"
+    return "CHANGED mutation lock released"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Host-local platform mutation lock")
+    sub = parser.add_subparsers(dest="command", required=True)
+    acquire = sub.add_parser("acquire")
+    acquire.add_argument("--token", required=True)
+    acquire.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S)
+    acquire.add_argument("--lock-dir")
+    acquire.add_argument("--owner-pid", type=int)
+    release = sub.add_parser("release")
+    release.add_argument("--token", required=True)
+    release.add_argument("--lock-dir")
+    release.add_argument("--owner-pid", type=int)
+    status = sub.add_parser("status")
+    status.add_argument("--lock-dir")
+    args = parser.parse_args(argv)
+    try:
+        lock_dir = pathlib.Path(args.lock_dir) if getattr(args, "lock_dir", None) else None
+        if args.command == "acquire":
+            payload = acquire_lock(
+                token=args.token,
+                timeout_s=args.timeout,
+                lock_dir=lock_dir,
+                owner_pid=args.owner_pid,
+            )
+            print("OK mutation lock acquired")
+            print(json.dumps(payload))
+            return 0
+        if args.command == "release":
+            print(release_lock(token=args.token, lock_dir=lock_dir, owner_pid=args.owner_pid))
+            return 0
+        _, path = lock_paths(lock_dir)
+        payload = read_lock(path)
+        json.dump(payload or {"held": False}, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+        return 0
+    except (LockError, OSError, ValueError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
