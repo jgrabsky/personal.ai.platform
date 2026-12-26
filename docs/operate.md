@@ -98,7 +98,7 @@ Ordinary Ollama validation checks the HTTP service, the ROCm profile, ROCm GPU d
 
 Privileged playbooks must prompt for the sudo password with `--ask-become-pass`. Do not rely on a previous `sudo -v` timestamp.
 
-The selected controller revision is the `venv` symlink target. The applied platform revision is `managed/active-revision` and is recorded only after Ollama and llama.cpp management and validation succeed.
+The selected controller revision is the `venv` symlink target. The applied platform revision is `managed/active-revision` and is recorded only after Ollama and llama.cpp management and validation succeed. Ordinary deployment preserves an already-correct inference-profile marker and reports a change only when that marker is written. Ansible play recaps are cumulative when several playbooks run in one invocation.
 
 ```
 cd $CONTROLLER_ROOT/revisions/$REVISION/ansible

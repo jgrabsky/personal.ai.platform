@@ -256,11 +256,7 @@
   when: not ansible_check_mode
 
 - name: Record the ordinary Ollama ROCm inference profile after the standalone runtime stops
-  ansible.builtin.command:
-    argv:
-      - "{{ ansible_playbook_python }}"
-      - "{{ llamacpp_helper }}"
-      - record-profile
-      - --profile
-      - ollama-rocm
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/record-inference-profile.yml"
+  vars:
+    llamacpp_record_profile: ollama-rocm
   when: not ansible_check_mode

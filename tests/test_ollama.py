@@ -453,6 +453,7 @@ GPU1:
         validate = (ROOT / "ansible" / "playbooks" / "validate-ollama.yml").read_text(encoding="utf-8")
         self.assertIn('ollama_active_profile.stdout | trim == "ollama-rocm"', validate)
         self.assertIn("validate-vulkan-env", validate)
+        self.assertIn("changed_when: false", validate.split("Query the local API version", 1)[1].split("Require the pinned API version", 1)[0])
 
 
 if __name__ == "__main__":

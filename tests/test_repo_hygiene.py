@@ -73,6 +73,7 @@ class RepoHygieneTest(unittest.TestCase):
             "ansible/playbooks/notify-llamacpp-restart.yml",
             "ansible/playbooks/acquire-mutation-lock.yml",
             "ansible/playbooks/release-mutation-lock.yml",
+            "ansible/playbooks/record-inference-profile.yml",
             "ansible/playbooks/validate-llamacpp.yml",
             "ansible/playbooks/qualify-llamacpp-hip.yml",
             "ansible/playbooks/qualify-llamacpp-vulkan.yml",

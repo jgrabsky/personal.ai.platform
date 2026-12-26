@@ -844,9 +844,13 @@ class PlaybookContractTest(unittest.TestCase):
 
     def test_ollama_switch_records_inference_profile(self) -> None:
         switch = (ROOT / "ansible" / "playbooks" / "switch-ollama-profile.yml").read_text(encoding="utf-8")
-        self.assertIn("record-profile", switch)
+        self.assertIn("record-inference-profile.yml", switch)
         self.assertIn("validate-switch", switch)
         self.assertIn("Stop llama.cpp before starting Ollama", switch)
+        record = (ROOT / "ansible" / "playbooks" / "record-inference-profile.yml").read_text(encoding="utf-8")
+        self.assertIn("record-profile", record)
+        self.assertIn("'CHANGED' in llamacpp_profile_record.stdout", record)
+        self.assertNotIn("changed_when: false", record)
 
     def test_refused_activity_recheck_does_not_mark_transition_started(self) -> None:
         for relative in (
@@ -907,6 +911,62 @@ class PlaybookContractTest(unittest.TestCase):
         self.assertIn("manage-platform.yml", deploy)
         lock = (ROOT / "ansible" / "playbooks" / "acquire-mutation-lock.yml").read_text(encoding="utf-8")
         self.assertIn("when: not ansible_check_mode", lock)
+
+    def test_ordinary_deploy_records_profile_only_when_marker_changes(self) -> None:
+        manage = (ROOT / "ansible" / "playbooks" / "manage-platform.yml").read_text(encoding="utf-8")
+        role = (ROOT / "ansible" / "roles" / "llamacpp" / "tasks" / "main.yml").read_text(encoding="utf-8")
+        record = (ROOT / "ansible" / "playbooks" / "record-inference-profile.yml").read_text(encoding="utf-8")
+        self.assertIn("record-inference-profile.yml", manage)
+        self.assertIn("record-inference-profile.yml", role)
+        self.assertIn("'CHANGED' in llamacpp_profile_record.stdout", record)
+        validate = (ROOT / "ansible" / "playbooks" / "validate-ollama.yml").read_text(encoding="utf-8")
+        self.assertIn("changed_when: false", validate.split("Query the local API version", 1)[1].split("Require the pinned API version", 1)[0])
+
+
+class ProfileMarkerIdempotenceTest(unittest.TestCase):
+    def test_matching_marker_is_preserved_without_rewrite(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = pathlib.Path(temp) / "inference-profile"
+            first = platform_llamacpp.record_active_profile("ollama-rocm", path)
+            self.assertEqual(first, "CHANGED ollama-rocm")
+            before = path.read_bytes()
+            mtime = path.stat().st_mtime_ns
+            inode = path.stat().st_ino
+            second = platform_llamacpp.record_active_profile("ollama-rocm", path)
+            self.assertEqual(second, "UNCHANGED ollama-rocm")
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(path.stat().st_mtime_ns, mtime)
+            self.assertEqual(path.stat().st_ino, inode)
+            self.assertEqual(platform_llamacpp.read_active_profile(path), "ollama-rocm")
+
+    def test_incorrect_marker_is_corrected_atomically(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = pathlib.Path(temp) / "inference-profile"
+            path.write_text("llamacpp-hip\n", encoding="utf-8")
+            result = platform_llamacpp.record_active_profile("ollama-rocm", path)
+            self.assertEqual(result, "CHANGED ollama-rocm")
+            self.assertEqual(path.read_text(encoding="utf-8"), "ollama-rocm\n")
+            self.assertFalse(path.with_suffix(".tmp").exists())
+
+    def test_missing_trailing_newline_is_corrected(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = pathlib.Path(temp) / "inference-profile"
+            path.write_text("ollama-rocm", encoding="utf-8")
+            result = platform_llamacpp.record_active_profile("ollama-rocm", path)
+            self.assertEqual(result, "CHANGED ollama-rocm")
+            self.assertEqual(path.read_text(encoding="utf-8"), "ollama-rocm\n")
+
+    def test_wrong_mode_is_corrected_on_posix(self) -> None:
+        if os.name == "nt":
+            self.skipTest("POSIX marker mode is required")
+        with tempfile.TemporaryDirectory() as temp:
+            path = pathlib.Path(temp) / "inference-profile"
+            platform_llamacpp.record_active_profile("ollama-rocm", path)
+            os.chmod(path, 0o600)
+            result = platform_llamacpp.record_active_profile("ollama-rocm", path)
+            self.assertEqual(result, "CHANGED ollama-rocm")
+            self.assertEqual(path.stat().st_mode & 0o777, 0o644)
+            self.assertEqual(path.read_text(encoding="utf-8"), "ollama-rocm\n")
 
 
 if __name__ == "__main__":

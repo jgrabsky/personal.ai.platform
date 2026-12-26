@@ -90,13 +90,9 @@
   when: not ansible_check_mode | default(false)
 
 - name: Record the restored Ollama ROCm inference profile
-  ansible.builtin.command:
-    argv:
-      - "{{ ansible_playbook_python }}"
-      - "{{ llamacpp_helper }}"
-      - record-profile
-      - --profile
-      - ollama-rocm
+  ansible.builtin.include_tasks: record-inference-profile.yml
+  vars:
+    llamacpp_record_profile: ollama-rocm
 
 - name: Verify restored service and profile-marker consistency
   ansible.builtin.command:

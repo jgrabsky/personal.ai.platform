@@ -147,6 +147,7 @@
         url: "http://{{ ollama_host }}/api/version"
         return_content: true
       register: ollama_api_version
+      changed_when: false
       check_mode: false
 
     - name: Require the pinned API version

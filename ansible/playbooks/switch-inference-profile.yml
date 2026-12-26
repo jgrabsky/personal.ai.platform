@@ -275,13 +275,9 @@
             - not ansible_check_mode
 
         - name: Record the successfully activated inference profile
-          ansible.builtin.command:
-            argv:
-              - "{{ ansible_playbook_python }}"
-              - "{{ llamacpp_helper }}"
-              - record-profile
-              - --profile
-              - "{{ llamacpp_target_profile }}"
+          ansible.builtin.include_tasks: record-inference-profile.yml
+          vars:
+            llamacpp_record_profile: "{{ llamacpp_target_profile }}"
           when: not ansible_check_mode
 
         - name: Verify service and profile-marker consistency

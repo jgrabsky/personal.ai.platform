@@ -94,13 +94,9 @@
     mode: "0750"
 
 - name: Record the active inference profile
-  ansible.builtin.command:
-    argv:
-      - "{{ ansible_playbook_python }}"
-      - "{{ llamacpp_helper }}"
-      - record-profile
-      - --profile
-      - "{{ llamacpp_active_profile }}"
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/record-inference-profile.yml"
+  vars:
+    llamacpp_record_profile: "{{ llamacpp_active_profile }}"
   when:
     - not (llamacpp_defer_profile_record | default(false))
     - not ansible_check_mode

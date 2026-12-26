@@ -46,13 +46,9 @@
     - role: ollama_rocm
   post_tasks:
     - name: Record the ordinary Ollama ROCm inference profile
-      ansible.builtin.command:
-        argv:
-          - "{{ ansible_playbook_python }}"
-          - "{{ llamacpp_helper }}"
-          - record-profile
-          - --profile
-          - ollama-rocm
+      ansible.builtin.include_tasks: record-inference-profile.yml
+      vars:
+        llamacpp_record_profile: ollama-rocm
       when: not ansible_check_mode
 
     - name: Release the mutation lock

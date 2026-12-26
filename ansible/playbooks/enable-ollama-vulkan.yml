@@ -314,13 +314,9 @@
           when: platform_transition_started | bool
 
         - name: Record the restored Ollama ROCm inference profile
-          ansible.builtin.command:
-            argv:
-              - "{{ ansible_playbook_python }}"
-              - "{{ llamacpp_helper }}"
-              - record-profile
-              - --profile
-              - ollama-rocm
+          ansible.builtin.include_tasks: record-inference-profile.yml
+          vars:
+            llamacpp_record_profile: ollama-rocm
           when: platform_transition_started | bool
 
         - name: Report the original Vulkan enablement failure
@@ -384,13 +380,9 @@
           when: platform_transition_started | bool
 
         - name: Record the restored Ollama ROCm inference profile after enablement
-          ansible.builtin.command:
-            argv:
-              - "{{ ansible_playbook_python }}"
-              - "{{ llamacpp_helper }}"
-              - record-profile
-              - --profile
-              - ollama-rocm
+          ansible.builtin.include_tasks: record-inference-profile.yml
+          vars:
+            llamacpp_record_profile: ollama-rocm
           when: platform_transition_started | bool
 
         - name: Qualify the restored ROCm profile

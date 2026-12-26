@@ -47,6 +47,7 @@ ALLOWED_PROFILES = (
 STANDALONE_PROFILES = (PROFILE_HIP, PROFILE_VULKAN)
 PROFILE_PATH = pathlib.Path("/srv/platform/controller/managed/inference-profile")
 OLLAMA_PROFILE_PATH = pathlib.Path("/srv/platform/controller/managed/ollama-profile")
+PROFILE_MARKER_MODE = 0o644
 SOFTWARE_VULKAN_RE = re.compile(r"llvmpipe|lavapipe|swiftshader|software rasterizer", re.I)
 AMD_DEVICE_RE = re.compile(r"8060S|RADV|AMD Radeon|gfx1151", re.I)
 OFFLOAD_RE = re.compile(r"offloaded\s+(\d+)\s*/\s*(\d+)\s+layers", re.I)
@@ -902,20 +903,56 @@ def read_active_profile(path: pathlib.Path | None = None) -> str:
     return require_profile_name(value)
 
 
+def profile_marker_text(profile: str) -> str:
+    return require_profile_name(profile) + "\n"
+
+
+def profile_marker_matches(profile: str, path: pathlib.Path | None = None) -> bool:
+    selected = require_profile_name(profile)
+    profile_path = path or PROFILE_PATH
+    if profile_path.is_symlink() or not profile_path.is_file():
+        return False
+    try:
+        current = profile_path.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    if current != profile_marker_text(selected):
+        return False
+    if os.name == "nt":
+        return True
+    info = profile_path.stat()
+    if (info.st_mode & 0o777) != PROFILE_MARKER_MODE:
+        return False
+    if os.geteuid() == 0 and (info.st_uid != 0 or info.st_gid != 0):
+        return False
+    return True
+
+
 def write_active_profile(profile: str, path: pathlib.Path | None = None) -> str:
     selected = require_profile_name(profile)
     profile_path = path or PROFILE_PATH
+    if profile_marker_matches(selected, profile_path):
+        return selected
     profile_path.parent.mkdir(parents=True, exist_ok=True)
     temporary = profile_path.with_suffix(".tmp")
-    temporary.write_text(selected + "\n", encoding="utf-8")
+    temporary.write_text(profile_marker_text(selected), encoding="utf-8")
     if os.name != "nt":
-        os.chmod(temporary, 0o644)
+        os.chmod(temporary, PROFILE_MARKER_MODE)
         try:
             os.chown(temporary, 0, 0)
         except OSError:
             pass
     temporary.replace(profile_path)
     return selected
+
+
+def record_active_profile(profile: str, path: pathlib.Path | None = None) -> str:
+    selected = require_profile_name(profile)
+    profile_path = path or PROFILE_PATH
+    if profile_marker_matches(selected, profile_path):
+        return f"UNCHANGED {selected}"
+    write_active_profile(selected, profile_path)
+    return f"CHANGED {selected}"
 
 
 STOPPED_SERVICE_STATES = {"inactive", "failed", "not-found"}
@@ -2255,7 +2292,7 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write("\n")
             return 0
         if args.command == "record-profile":
-            print(write_active_profile(args.profile))
+            print(record_active_profile(args.profile))
             return 0
         if args.command == "active-profile":
             print(read_active_profile())
