@@ -810,6 +810,15 @@ class PlaybookContractTest(unittest.TestCase):
                 else "Recheck runtime activity before applying pending Ollama service changes"
             )
             self.assertLess(block.index(recheck_name), block.index(flush_name))
+            if relative.endswith("switch-inference-profile.yml"):
+                self.assertLess(
+                    block.index("Recheck runtime activity before applying pending inference service changes"),
+                    block.index("Start the standalone llama.cpp service"),
+                )
+                self.assertLess(
+                    block.index("Start the standalone llama.cpp service"),
+                    block.index("Wait for standalone llama.cpp readiness"),
+                )
 
     def test_check_mode_discovers_real_rocm_paths(self) -> None:
         manage = (ROOT / "ansible" / "roles" / "llamacpp" / "tasks" / "main.yml").read_text(encoding="utf-8")
