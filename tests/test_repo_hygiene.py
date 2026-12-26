@@ -5,11 +5,16 @@ from __future__ import annotations
 
 import pathlib
 import re
+import sys
 import unittest
 
 import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tests"))
+
+import ci_support
+
 FORBIDDEN_PATHS = [
     ROOT / "ansible" / "inventory" / "localhost.yml",
     ROOT / "ansible" / "inventory" / "hosts",
@@ -20,8 +25,6 @@ UUID_RE = re.compile(
     r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
 )
 PRIVATE_NET_RE = re.compile(r"\b192\.168\.\d{1,3}\.\d{1,3}\b")
-SKIP_DIRS = {".git", ".venv", "__pycache__"}
-TEXT_SUFFIXES = {".md", ".yml", ".yaml", ".json", ".txt", ".cfg", ".sh", ".py", ".ps1", ".j2", ".service"}
 
 
 class RepoHygieneTest(unittest.TestCase):
@@ -30,13 +33,7 @@ class RepoHygieneTest(unittest.TestCase):
             self.assertFalse(path.exists(), f"private file must stay out of Git: {path}")
 
     def test_tracked_text_has_no_live_identifiers(self) -> None:
-        for path in ROOT.rglob("*"):
-            if not path.is_file():
-                continue
-            if any(part in SKIP_DIRS for part in path.parts):
-                continue
-            if path.suffix.lower() not in TEXT_SUFFIXES:
-                continue
+        for path in ci_support.policy_text_files(ROOT):
             text = path.read_text(encoding="utf-8")
             self.assertIsNone(UUID_RE.search(text), f"UUID found in {path.relative_to(ROOT)}")
             self.assertIsNone(
@@ -95,12 +92,16 @@ class RepoHygieneTest(unittest.TestCase):
             "ops/platform_venv.py",
             "docs/history/install.md",
             "docs/history/reference-host.json",
+            "docs/ci.md",
+            "tests/run_offline.py",
+            "tests/run_dependency_checks.py",
+            ".github/workflows/ci.yml",
         ]:
             self.assertTrue((ROOT / relative).is_file(), relative)
 
     def test_yaml_files_parse(self) -> None:
-        for path in list(ROOT.rglob("*.yml")) + list(ROOT.rglob("*.yaml")):
-            if any(part in SKIP_DIRS for part in path.parts):
+        for path in ci_support.git_listed_files(ROOT):
+            if path.suffix.lower() not in {".yml", ".yaml"}:
                 continue
             loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
             self.assertIsNotNone(loaded, path.relative_to(ROOT))
@@ -118,15 +119,14 @@ class RepoHygieneTest(unittest.TestCase):
             self.assertNotIn("min_gib", mount)
 
     def test_text_files_use_lf(self) -> None:
-        for path in ROOT.rglob("*"):
-            if not path.is_file():
-                continue
-            if any(part in SKIP_DIRS for part in path.parts):
-                continue
-            if path.suffix.lower() not in TEXT_SUFFIXES and path.name != ".gitattributes":
-                continue
+        attributes = (ROOT / ".gitattributes").read_text(encoding="utf-8")
+        self.assertIn(".gitattributes text eol=lf", attributes)
+        self.assertIn(".gitignore text eol=lf", attributes)
+        for path in ci_support.policy_text_files(ROOT):
             data = path.read_bytes()
             self.assertNotIn(b"\r\n", data, f"CRLF found in {path.relative_to(ROOT)}")
+        gitignore = ROOT / ".gitignore"
+        self.assertNotIn(b"\r\n", gitignore.read_bytes(), ".gitignore")
 
 
 if __name__ == "__main__":
