@@ -375,6 +375,26 @@ class ExposureIdempotenceTest(unittest.TestCase):
 
 
 class MutationLockTest(unittest.TestCase):
+    def test_pid_alive_reports_the_current_process(self) -> None:
+        self.assertTrue(platform_lock.pid_alive(os.getpid()))
+        self.assertFalse(platform_lock.pid_alive(0))
+        self.assertFalse(platform_lock.pid_alive(-1))
+
+    @unittest.skipUnless(os.name == "nt", "Windows console interrupt collision")
+    def test_windows_pid_alive_does_not_send_console_interrupt(self) -> None:
+        with mock.patch.object(platform_lock.os, "kill") as killed:
+            self.assertTrue(platform_lock.pid_alive(os.getpid()))
+            killed.assert_not_called()
+        completed = subprocess.run(
+            [sys.executable, "-c", "print('ok')"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(completed.returncode, 0)
+        self.assertIn("ok", completed.stdout)
+
     def test_second_process_observes_contention(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             lock_dir = pathlib.Path(temp)

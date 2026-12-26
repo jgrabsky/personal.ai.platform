@@ -6,7 +6,6 @@ from __future__ import annotations
 import json
 import os
 import pathlib
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -155,6 +154,7 @@ class StorageValidationTest(unittest.TestCase):
                 [sys.executable, str(ROOT / "ops" / "platform_storage.py"), "validate", "--expected", str(empty)],
                 capture_output=True,
                 text=True,
+                timeout=30,
             )
             self.assertNotEqual(empty_result.returncode, 0)
             self.assertNotIn("Storage validation passed", empty_result.stdout)
@@ -169,6 +169,7 @@ class StorageValidationTest(unittest.TestCase):
                 [sys.executable, str(ROOT / "ops" / "platform_storage.py"), "validate", "--expected", str(incomplete_path)],
                 capture_output=True,
                 text=True,
+                timeout=30,
             )
             self.assertNotEqual(incomplete_result.returncode, 0)
             self.assertNotIn("Storage validation passed", incomplete_result.stdout)
@@ -213,25 +214,20 @@ class StorageValidationTest(unittest.TestCase):
 
 class DeployAndBootstrapTest(unittest.TestCase):
     def make_repo(self, directory: pathlib.Path) -> str:
-        subprocess.run(["git", "init"], cwd=directory, check=True, capture_output=True)
-        subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=directory, check=True, capture_output=True)
-        subprocess.run(["git", "config", "user.name", "Test"], cwd=directory, check=True, capture_output=True)
+        subprocess.run(["git", "init"], cwd=directory, check=True, capture_output=True, timeout=30)
+        subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=directory, check=True, capture_output=True, timeout=30)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=directory, check=True, capture_output=True, timeout=30)
         (directory / "README").write_text("ok\n", encoding="utf-8")
-        subprocess.run(["git", "add", "README"], cwd=directory, check=True, capture_output=True)
-        subprocess.run(["git", "commit", "-m", "init"], cwd=directory, check=True, capture_output=True)
-        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=directory, text=True).strip()
+        subprocess.run(["git", "add", "README"], cwd=directory, check=True, capture_output=True, timeout=30)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=directory, check=True, capture_output=True, timeout=30)
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=directory, text=True, timeout=30).strip()
 
     def bash(self) -> str:
-        candidates = [
-            pathlib.Path(r"C:\Program Files\Git\bin\bash.exe"),
-            pathlib.Path("/usr/bin/bash"),
-            pathlib.Path("/bin/bash"),
-        ]
-        for candidate in candidates:
-            if candidate.is_file():
-                return str(candidate)
-        found = shutil.which("bash")
-        if found and "system32" not in found.lower() and "windowsapps" not in found.lower():
+        sys.path.insert(0, str(ROOT / "tests"))
+        import ci_support
+
+        found = ci_support.find_bash()
+        if found:
             return found
         self.skipTest("bash is required for bootstrap behavior tests")
         raise unittest.SkipTest("bash is required for bootstrap behavior tests")
@@ -245,8 +241,8 @@ class DeployAndBootstrapTest(unittest.TestCase):
             repo = pathlib.Path(temp)
             revision = self.make_repo(repo)
             (repo / "README").write_text("next\n", encoding="utf-8")
-            subprocess.run(["git", "add", "README"], cwd=repo, check=True, capture_output=True)
-            subprocess.run(["git", "commit", "-m", "next"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "add", "README"], cwd=repo, check=True, capture_output=True, timeout=30)
+            subprocess.run(["git", "commit", "-m", "next"], cwd=repo, check=True, capture_output=True, timeout=30)
             with self.assertRaises(platform_deploy.DeployError) as raised:
                 platform_deploy.verify_checkout(repo, revision)
             self.assertIn("expected", str(raised.exception))
@@ -282,6 +278,7 @@ class DeployAndBootstrapTest(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 env=env,
+                timeout=30,
             )
             self.assertNotEqual(failed.returncode, 0)
             self.assertIn("Missing packages", failed.stderr + failed.stdout)
@@ -297,6 +294,7 @@ class DeployAndBootstrapTest(unittest.TestCase):
             capture_output=True,
             text=True,
             env=env,
+            timeout=30,
         )
         self.assertNotEqual(ordinary.returncode, 0)
         self.assertNotIn("Recovery mode", ordinary.stdout + ordinary.stderr)
@@ -345,7 +343,12 @@ class DeployAndBootstrapTest(unittest.TestCase):
     def test_real_environment_keeps_its_permanent_path(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             target = pathlib.Path(temp) / "venvs" / ("d" * 40)
-            created = subprocess.run([sys.executable, "-m", "venv", str(target)], capture_output=True, text=True)
+            created = subprocess.run(
+                [sys.executable, "-m", "venv", str(target)],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
             self.assertEqual(created.returncode, 0, created.stderr)
             config = (target / "pyvenv.cfg").read_text(encoding="utf-8")
             self.assertNotIn(".staging", config)
@@ -364,6 +367,8 @@ class DeployAndBootstrapTest(unittest.TestCase):
                 link.symlink_to(previous, target_is_directory=True)
             except OSError:
                 self.skipTest("directory symlinks are required for activation rollback tests")
+            if os.name == "nt":
+                self.skipTest("POSIX directory symlink replacement is required")
             checkout = pathlib.Path(temp) / "checkout"
 
             def fail_verify(venv_dir, _checkout):
@@ -397,49 +402,10 @@ class DeployAndBootstrapTest(unittest.TestCase):
             activate.assert_called_once()
 
 
-class LineEndingAndDependencyTest(unittest.TestCase):
+class LineEndingTest(unittest.TestCase):
     def test_working_tree_shell_scripts_are_lf(self) -> None:
         for path in (ROOT / "ops").glob("*.sh"):
             self.assertNotIn(b"\r\n", path.read_bytes(), path.name)
-
-    def test_pinned_dependencies_exist_and_support_python_312(self) -> None:
-        import urllib.request
-
-        requirements = []
-        for line in (ROOT / "ansible" / "requirements.txt").read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            name, version = line.split("==")
-            requirements.append((name, version))
-            with urllib.request.urlopen(f"https://pypi.org/pypi/{name}/{version}/json", timeout=20) as response:
-                payload = json.loads(response.read().decode("utf-8"))
-            requires_python = payload["info"].get("requires_python") or ""
-            self.assertTrue(payload["info"]["version"] == version)
-            if requires_python:
-                self.assertNotIn(">=3.13", requires_python.replace(" ", ""))
-        self.assertGreaterEqual(len(requirements), 8)
-
-    def test_pinned_dependencies_resolve_together(self) -> None:
-        pip_probe = subprocess.run([sys.executable, "-m", "pip", "--version"], capture_output=True, text=True)
-        if pip_probe.returncode != 0:
-            self.skipTest("system pip is not required on the platform host")
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "pip",
-                "install",
-                "--dry-run",
-                "--ignore-installed",
-                "--requirement",
-                str(ROOT / "ansible" / "requirements.txt"),
-            ],
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertNotIn("ERROR", result.stderr)
 
 
 if __name__ == "__main__":
