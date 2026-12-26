@@ -478,8 +478,9 @@ class JournalBindingTest(unittest.TestCase):
                 "llamacpp_activity",
                 return_value={"runtime": "llamacpp", "state": "inactive", "detail": "", "limitation": ""},
             ):
-                with mock.patch("platform_ollama.unload_model") as unload:
-                    messages = platform_llamacpp.release_owned_residency(pins)
+                with mock.patch.object(platform_llamacpp, "ollama_unknown_allows_restore", return_value=True):
+                    with mock.patch("platform_ollama.unload_model") as unload:
+                        messages = platform_llamacpp.release_owned_residency(pins)
         unload.assert_not_called()
         self.assertTrue(any("failed startup" in item for item in messages))
 
@@ -505,8 +506,9 @@ class JournalBindingTest(unittest.TestCase):
                 return_value={"runtime": "llamacpp", "state": "inactive", "detail": "", "limitation": ""},
             ):
                 with mock.patch("platform_ollama.load_pins", return_value={"ollama_model": {"tag": "qwen4"}}):
-                    with mock.patch("platform_ollama.unload_model") as unload:
-                        messages = platform_llamacpp.release_owned_residency(pins)
+                    with mock.patch.object(platform_llamacpp, "ollama_unknown_allows_restore", return_value=True):
+                        with mock.patch("platform_ollama.unload_model") as unload:
+                            messages = platform_llamacpp.release_owned_residency(pins)
         unload.assert_called_once()
         self.assertTrue(any("unknown after release" in item for item in messages))
 
@@ -559,11 +561,12 @@ class JournalBindingTest(unittest.TestCase):
                 return_value={"runtime": "llamacpp", "state": "inactive", "detail": "", "limitation": ""},
             ):
                 with mock.patch("platform_ollama.load_pins", return_value={"ollama_model": {"tag": "qwen4"}}):
-                    with mock.patch(
-                        "platform_ollama.unload_model",
-                        side_effect=platform_ollama.OllamaError("Local Ollama API request failed"),
-                    ):
-                        messages = platform_llamacpp.release_owned_residency(pins)
+                    with mock.patch.object(platform_llamacpp, "ollama_unknown_allows_restore", return_value=True):
+                        with mock.patch(
+                            "platform_ollama.unload_model",
+                            side_effect=platform_ollama.OllamaError("Local Ollama API request failed"),
+                        ):
+                            messages = platform_llamacpp.release_owned_residency(pins)
         self.assertTrue(any("unknown after release" in item for item in messages))
 
     def test_restore_allows_unready_standalone_startup(self) -> None:
@@ -686,7 +689,8 @@ class JournalBindingTest(unittest.TestCase):
                 "llamacpp_activity",
                 return_value={"runtime": "llamacpp", "state": "inactive", "detail": "", "limitation": ""},
             ):
-                messages = platform_llamacpp.validate_restore(pins)
+                with mock.patch.object(platform_llamacpp, "ollama_unknown_allows_restore", return_value=True):
+                    messages = platform_llamacpp.validate_restore(pins)
         self.assertTrue(any("failed startup" in item for item in messages))
 
     def test_ordinary_deploy_refuses_resident_ollama(self) -> None:
@@ -768,6 +772,7 @@ class PlaybookContractTest(unittest.TestCase):
         self.assertIn("Require the ordinary Ollama ROCm profile before standalone runtime replacement", manage)
         rollback = (ROOT / "ansible" / "playbooks" / "rollback-ollama.yml").read_text(encoding="utf-8")
         self.assertIn("Start the restored Ollama service", rollback)
+        self.assertIn("Require an Ollama inference profile before runtime rollback", rollback)
         self.assertLess(
             ollama.index("Release owned Ollama residency before restoring the default ROCm profile"),
             ollama.index("Restore the default ROCm profile"),

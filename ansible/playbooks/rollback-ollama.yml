@@ -27,6 +27,21 @@
           - ollama_become_uid.stdout == "0"
         fail_msg: Privilege escalation did not take effect. Privileged Ollama tasks must run as root.
 
+    - name: Read the current inference profile before Ollama rollback
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ llamacpp_helper }}"
+          - active-profile
+      register: ollama_rollback_profile
+      changed_when: false
+
+    - name: Require an Ollama inference profile before runtime rollback
+      ansible.builtin.assert:
+        that:
+          - ollama_rollback_profile.stdout | trim in ['ollama-rocm', 'ollama-vulkan']
+        fail_msg: Ollama runtime rollback requires an Ollama inference profile.
+
     - name: Validate runtime activity before Ollama rollback
       ansible.builtin.command:
         argv:

@@ -1037,6 +1037,21 @@ def llamacpp_unknown_allows_restore(pins: dict[str, Any]) -> bool:
     return not llamacpp_health_ready(pins)
 
 
+def ollama_health_ready() -> bool:
+    try:
+        request = urllib.request.Request("http://127.0.0.1:11434/api/version")
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return int(getattr(response, "status", 200)) == 200
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return False
+
+
+def ollama_unknown_allows_restore() -> bool:
+    if not service_active("ollama"):
+        return True
+    return not ollama_health_ready()
+
+
 def llamacpp_activity(pins: dict[str, Any]) -> dict[str, Any]:
     if not service_active("llamacpp"):
         return {
@@ -1864,12 +1879,9 @@ def wait_until_idle(pins: dict[str, Any], timeout_s: float = 30) -> list[str]:
             llamacpp["state"] in {ACTIVITY_UNKNOWN, ACTIVITY_UNAVAILABLE}
             and llamacpp_unknown_allows_restore(pins)
         )
-        ollama_ready_for_restore = ollama["state"] in {
-            ACTIVITY_INACTIVE,
-            ACTIVITY_IDLE,
-            ACTIVITY_UNKNOWN,
-            ACTIVITY_UNAVAILABLE,
-        }
+        ollama_ready_for_restore = ollama["state"] in {ACTIVITY_INACTIVE, ACTIVITY_IDLE} or (
+            ollama["state"] in {ACTIVITY_UNKNOWN, ACTIVITY_UNAVAILABLE} and ollama_unknown_allows_restore()
+        )
         if llamacpp_ready_for_restore and ollama_ready_for_restore:
             return [
                 f"Ollama activity: {ollama['state']}",
@@ -1900,6 +1912,10 @@ def validate_restore(pins: dict[str, Any]) -> list[str]:
     if ollama["state"] in {ACTIVITY_ACTIVE, ACTIVITY_QUEUED, ACTIVITY_RESIDENT}:
         refuse_if_disruptive(ollama, "restore Ollama")
     if ollama["state"] in {ACTIVITY_UNKNOWN, ACTIVITY_UNAVAILABLE}:
+        if not ollama_unknown_allows_restore():
+            raise LlamaCppError(
+                "Refusing to restore while Ollama is healthy and activity is unknown: " + str(ollama["detail"])
+            )
         messages.append("Ollama runtime is unhealthy or unready; restoration may recover the failed startup")
     messages.append("Restoration activity checks passed")
     return messages
@@ -1929,6 +1945,11 @@ def release_owned_residency(pins: dict[str, Any]) -> list[str]:
             + str(llamacpp["detail"])
         )
     if ollama["state"] in {ACTIVITY_UNKNOWN, ACTIVITY_UNAVAILABLE}:
+        if not ollama_unknown_allows_restore():
+            raise LlamaCppError(
+                "Refusing to release owned residency while Ollama is healthy and activity is unknown: "
+                + str(ollama["detail"])
+            )
         messages.append("Ollama activity is unknown; owned residency was not released and restoration may recover the failed startup")
         return messages
     if ollama["state"] == ACTIVITY_RESIDENT:
@@ -1943,7 +1964,7 @@ def release_owned_residency(pins: dict[str, Any]) -> list[str]:
             ollama = ollama_activity()
             messages.append(f"Owned unload did not complete: {exc}")
             messages.append(f"Ollama activity after release: {ollama['state']}")
-            if ollama["state"] in {ACTIVITY_UNKNOWN, ACTIVITY_UNAVAILABLE}:
+            if ollama["state"] in {ACTIVITY_UNKNOWN, ACTIVITY_UNAVAILABLE} and ollama_unknown_allows_restore():
                 messages.append("Ollama activity is unknown after release; restoration may recover the failed startup")
                 return messages
             raise LlamaCppError(str(exc)) from exc
@@ -1951,6 +1972,11 @@ def release_owned_residency(pins: dict[str, Any]) -> list[str]:
         ollama = ollama_activity()
         messages.append(f"Ollama activity after release: {ollama['state']}")
         if ollama["state"] in {ACTIVITY_UNKNOWN, ACTIVITY_UNAVAILABLE}:
+            if not ollama_unknown_allows_restore():
+                raise LlamaCppError(
+                    "Refusing to restore while Ollama is healthy and activity is unknown after release: "
+                    + str(ollama["detail"])
+                )
             messages.append("Ollama activity is unknown after release; restoration may recover the failed startup")
         elif ollama["state"] not in {ACTIVITY_INACTIVE, ACTIVITY_IDLE}:
             refuse_if_disruptive(ollama, "restore after releasing owned residency")
@@ -1971,8 +1997,16 @@ def validate_rollback(pins: dict[str, Any], action: str) -> list[str]:
     if llamacpp["state"] in {ACTIVITY_ACTIVE, ACTIVITY_QUEUED}:
         refuse_if_disruptive(llamacpp, action)
     if ollama["state"] in {ACTIVITY_UNKNOWN, ACTIVITY_UNAVAILABLE}:
+        if not ollama_unknown_allows_restore():
+            raise LlamaCppError(
+                "Refusing to roll back while Ollama is healthy and activity is unknown: " + str(ollama["detail"])
+            )
         messages.append("Ollama activity is unknown; rollback may recover a failed startup")
     if llamacpp["state"] in {ACTIVITY_UNKNOWN, ACTIVITY_UNAVAILABLE}:
+        if not llamacpp_unknown_allows_restore(pins):
+            raise LlamaCppError(
+                "Refusing to roll back while llama.cpp is healthy and activity is unknown: " + str(llamacpp["detail"])
+            )
         messages.append("llama.cpp activity is unknown; rollback may recover a failed startup")
     messages.append(f"Runtime activity allows {action}")
     return messages

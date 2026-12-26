@@ -110,10 +110,6 @@
           ansible.builtin.set_fact:
             platform_transition_started: true
 
-        - name: Record that this enablement is about to load the approved model
-          ansible.builtin.set_fact:
-            platform_owned_model_loaded: true
-
         - name: Qualify the current Ollama ROCm profile
           ansible.builtin.command:
             argv:
@@ -126,6 +122,10 @@
               - ollama-rocm
           register: ollama_rocm_qualify_before
           changed_when: false
+
+        - name: Record that this enablement loaded the approved model
+          ansible.builtin.set_fact:
+            platform_owned_model_loaded: true
 
         - name: Show Ollama ROCm qualification before switching
           ansible.builtin.debug:
