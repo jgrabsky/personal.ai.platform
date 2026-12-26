@@ -41,6 +41,30 @@ def pid_alive(pid: int) -> bool:
     return True
 
 
+def pid_starttime(pid: int) -> str:
+    stat_path = pathlib.Path(f"/proc/{pid}/stat")
+    if not stat_path.is_file():
+        return ""
+    try:
+        text = stat_path.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    close = text.rfind(")")
+    if close < 0:
+        return ""
+    fields = text[close + 2 :].split()
+    return fields[19] if len(fields) > 19 else ""
+
+
+def owner_alive(pid: int, starttime: str) -> bool:
+    if not pid_alive(pid):
+        return False
+    if not starttime:
+        return True
+    current = pid_starttime(pid)
+    return not current or current == starttime
+
+
 def read_lock(path: pathlib.Path) -> dict[str, Any] | None:
     if not path.is_file():
         return None
@@ -136,7 +160,7 @@ def acquire_lock(
             holder_pid = int(existing.get("holder_pid") or 0)
             existing_owner = int(existing.get("owner_pid") or 0)
             existing_token = str(existing.get("token") or "")
-            alive = pid_alive(existing_owner) or pid_alive(holder_pid)
+            alive = owner_alive(existing_owner, str(existing.get("owner_starttime") or "")) or pid_alive(holder_pid)
             if alive and existing_owner == owner:
                 return existing
             if alive:
@@ -157,6 +181,7 @@ def acquire_lock(
         payload = {
             "token": token,
             "owner_pid": owner,
+            "owner_starttime": pid_starttime(owner),
             "holder_pid": os.getpid(),
             "acquired_monotonic": time.monotonic(),
         }

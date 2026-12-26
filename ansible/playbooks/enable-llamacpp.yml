@@ -60,6 +60,29 @@
     - name: Acquire the mutation lock after preconditions succeed
       ansible.builtin.include_tasks: acquire-mutation-lock.yml
 
+    - name: Reconfirm the starting profile after acquiring the mutation lock
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ llamacpp_helper }}"
+          - active-profile
+      register: llamacpp_starting_profile_locked
+      changed_when: false
+
+    - name: Require the locked starting profile to remain Ollama ROCm
+      ansible.builtin.assert:
+        that:
+          - llamacpp_starting_profile_locked.stdout | trim == "ollama-rocm"
+        fail_msg: Standalone qualification must start from the Ollama ROCm profile.
+
+    - name: Reconfirm the approved model after acquiring the mutation lock
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ llamacpp_helper }}"
+          - verify-model
+      changed_when: false
+
     - name: Qualify standalone backends and restore Ollama ROCm
       block:
         - name: Mark that standalone qualification has started

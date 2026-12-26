@@ -84,6 +84,30 @@
     - name: Acquire the mutation lock after preconditions succeed
       ansible.builtin.include_tasks: acquire-mutation-lock.yml
 
+    - name: Refresh the previous inference profile after acquiring the mutation lock
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ llamacpp_helper }}"
+          - active-profile
+      register: llamacpp_current_profile_locked
+      changed_when: false
+
+    - name: Remember the locked previous inference profile
+      ansible.builtin.set_fact:
+        llamacpp_previous_profile: "{{ llamacpp_current_profile_locked.stdout | trim }}"
+
+    - name: Revalidate the requested Ollama profile after acquiring the mutation lock
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ llamacpp_helper }}"
+          - validate-switch
+          - --profile
+          - "{{ ollama_target_profile }}"
+      changed_when: false
+      when: not ansible_check_mode
+
     - name: Activate the requested Ollama profile
       block:
         - name: Mark that the profile transition has started
