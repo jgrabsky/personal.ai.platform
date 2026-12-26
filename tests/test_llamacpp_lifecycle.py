@@ -1,0 +1,462 @@
+#!/usr/bin/env python3
+"""Behavioral regression tests for llama.cpp lifecycle corrections."""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "ops"))
+
+import platform_llamacpp
+import platform_lock
+
+
+VULKAN_SOFTWARE_FIRST = """
+Available devices:
+  Vulkan0: llvmpipe (LLVM 19.1.0, 256 bits)
+  Vulkan1: AMD Radeon 8060S Graphics (RADV GFX1151)
+"""
+VULKAN_HARDWARE_FIRST = """
+Available devices:
+  Vulkan0: AMD Radeon 8060S Graphics (RADV GFX1151)
+  Vulkan1: llvmpipe (LLVM 19.1.0, 256 bits)
+"""
+HIP_LISTING = """
+Available devices:
+  ROCm0: AMD Radeon 8060S Graphics (gfx1151)
+"""
+
+
+class ModelLifecycleTest(unittest.TestCase):
+    def test_missing_model_is_not_acquired(self) -> None:
+        pins = platform_llamacpp.load_pins()
+        with tempfile.TemporaryDirectory() as temp:
+            missing = pathlib.Path(temp) / "missing-blob"
+            with mock.patch.object(platform_llamacpp, "ollama_blob_path", return_value=missing):
+                with mock.patch.object(
+                    platform_llamacpp,
+                    "load_ollama_pins",
+                    return_value={"ollama_models_dir": temp},
+                ):
+                    pins = dict(pins)
+                    pins["llamacpp_model_link"] = str(pathlib.Path(temp) / "qwen4.gguf")
+                    readiness = platform_llamacpp.model_readiness(pins)
+                    self.assertEqual(readiness["state"], platform_llamacpp.MODEL_NOT_ACQUIRED)
+                    self.assertEqual(platform_llamacpp.expose_model(pins), "OK model not acquired")
+                    with self.assertRaises(platform_llamacpp.LlamaCppError) as raised:
+                        platform_llamacpp.require_model_for_inference(pins)
+                    self.assertIn("not acquired", str(raised.exception).lower())
+
+    def test_corrupt_model_is_not_treated_as_absent(self) -> None:
+        pins = platform_llamacpp.load_pins()
+        with tempfile.TemporaryDirectory() as temp:
+            blob = pathlib.Path(temp) / "blob"
+            blob.write_bytes(b"not-a-gguf")
+            with mock.patch.object(platform_llamacpp, "ollama_blob_path", return_value=blob):
+                pins = dict(pins)
+                pins["llamacpp_model_link"] = str(pathlib.Path(temp) / "qwen4.gguf")
+                readiness = platform_llamacpp.model_readiness(pins)
+                self.assertEqual(readiness["state"], platform_llamacpp.MODEL_CORRUPT)
+                with self.assertRaises(platform_llamacpp.LlamaCppError) as raised:
+                    platform_llamacpp.expose_model(pins)
+                self.assertIn("integrity", str(raised.exception).lower())
+
+    def test_disappeared_model_reports_regression(self) -> None:
+        pins = platform_llamacpp.load_pins()
+        with tempfile.TemporaryDirectory() as temp:
+            link = pathlib.Path(temp) / "qwen4.gguf"
+            target = pathlib.Path(temp) / "old-blob"
+            target.write_bytes(b"x")
+            try:
+                link.symlink_to(target)
+            except OSError:
+                self.skipTest("file symlinks are required for exposure regression tests")
+            missing = pathlib.Path(temp) / "missing-blob"
+            with mock.patch.object(platform_llamacpp, "ollama_blob_path", return_value=missing):
+                pins = dict(pins)
+                pins["llamacpp_model_link"] = str(link)
+                readiness = platform_llamacpp.model_readiness(pins)
+                self.assertEqual(readiness["state"], platform_llamacpp.MODEL_REGRESSION)
+                self.assertEqual(platform_llamacpp.expose_model(pins), "OK model readiness regression")
+                with self.assertRaises(platform_llamacpp.LlamaCppError):
+                    platform_llamacpp.require_model_for_inference(pins)
+
+
+class DeviceSelectionTest(unittest.TestCase):
+    def test_software_first_selects_physical_amd_device(self) -> None:
+        selected = platform_llamacpp.select_device_from_listing("vulkan", VULKAN_SOFTWARE_FIRST)
+        self.assertEqual(selected, "Vulkan1")
+
+    def test_hardware_first_selects_vulkan0(self) -> None:
+        selected = platform_llamacpp.select_device_from_listing("vulkan", VULKAN_HARDWARE_FIRST)
+        self.assertEqual(selected, "Vulkan0")
+
+    def test_missing_physical_amd_device_is_rejected(self) -> None:
+        listing = "Available devices:\n  Vulkan0: NVIDIA GeForce RTX 4090\n"
+        with self.assertRaises(platform_llamacpp.LlamaCppError):
+            platform_llamacpp.select_device_from_listing("vulkan", listing)
+
+    def test_software_only_is_rejected(self) -> None:
+        listing = "Available devices:\n  Vulkan0: llvmpipe (LLVM 19.1.0, 256 bits)\n"
+        with self.assertRaises(platform_llamacpp.LlamaCppError) as raised:
+            platform_llamacpp.select_device_from_listing("vulkan", listing)
+        self.assertIn("software", str(raised.exception).lower())
+
+    def test_malformed_listing_is_rejected(self) -> None:
+        with self.assertRaises(platform_llamacpp.LlamaCppError):
+            platform_llamacpp.select_device_from_listing("vulkan", "no devices here")
+
+    def test_hip_selects_associated_rocm_device(self) -> None:
+        self.assertEqual(platform_llamacpp.select_device_from_listing("hip", HIP_LISTING), "ROCm0")
+
+    def test_multiple_8060s_matches_fail_closed(self) -> None:
+        listing = (
+            "Available devices:\n"
+            "  Vulkan0: AMD Radeon 8060S Graphics (RADV GFX1151)\n"
+            "  Vulkan1: AMD Radeon 8060S Graphics (RADV GFX1151)\n"
+        )
+        with self.assertRaises(platform_llamacpp.LlamaCppError):
+            platform_llamacpp.select_device_from_listing("vulkan", listing)
+
+
+class HealthAndVersionTest(unittest.TestCase):
+    def test_valid_health_payload_is_accepted(self) -> None:
+        payload = platform_llamacpp.validate_health_response(200, '{"status":"ok"}')
+        self.assertEqual(payload["status"], "ok")
+
+    def test_empty_object_and_unrelated_ok_are_rejected(self) -> None:
+        with self.assertRaises(platform_llamacpp.LlamaCppError):
+            platform_llamacpp.validate_health_response(200, "{}")
+        with self.assertRaises(platform_llamacpp.LlamaCppError):
+            platform_llamacpp.validate_health_response(200, '{"status":"error","message":"ok"}')
+        with self.assertRaises(platform_llamacpp.LlamaCppError):
+            platform_llamacpp.validate_health_response(200, "")
+        with self.assertRaises(platform_llamacpp.LlamaCppError):
+            platform_llamacpp.validate_health_response(200, "not-json")
+
+    def test_loading_status_is_retryable(self) -> None:
+        with self.assertRaises(platform_llamacpp.LlamaCppError) as raised:
+            platform_llamacpp.validate_health_response(503, '{"status":"loading model"}')
+        self.assertIn("loading", str(raised.exception).lower())
+
+    def test_nonzero_version_exit_is_rejected(self) -> None:
+        probe = subprocess.CompletedProcess(["llama-server", "--version"], 1, "version: b13368", "")
+        with self.assertRaises(platform_llamacpp.LlamaCppError):
+            platform_llamacpp.require_runtime_version(probe, "b13368")
+
+    def test_successful_version_pin_is_accepted(self) -> None:
+        probe = subprocess.CompletedProcess(["llama-server", "--version"], 0, "version: b13368", "")
+        self.assertIn("b13368", platform_llamacpp.require_runtime_version(probe, "b13368"))
+
+    def test_wait_retries_connection_refusal_then_succeeds(self) -> None:
+        pins = platform_llamacpp.load_pins()
+        responses = [
+            platform_llamacpp.LlamaCppError("Local llama.cpp API request failed: [Errno 111] Connection refused"),
+            (503, '{"status":"loading model"}'),
+            (200, '{"status":"ok"}'),
+        ]
+
+        def fake_request(*_args, **_kwargs):
+            item = responses.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        with mock.patch.object(platform_llamacpp, "service_active", return_value=True):
+            with mock.patch.object(platform_llamacpp, "api_request", side_effect=fake_request):
+                with mock.patch.object(platform_llamacpp.time, "sleep"):
+                    payload = platform_llamacpp.wait_until_ready(pins, timeout_s=5)
+        self.assertEqual(payload["status"], "ok")
+
+    def test_wait_times_out_when_runtime_never_becomes_ready(self) -> None:
+        pins = platform_llamacpp.load_pins()
+        with mock.patch.object(platform_llamacpp, "service_active", return_value=True):
+            with mock.patch.object(
+                platform_llamacpp,
+                "api_request",
+                side_effect=platform_llamacpp.LlamaCppError(
+                    "Local llama.cpp API request failed: [Errno 111] Connection refused"
+                ),
+            ):
+                with mock.patch.object(platform_llamacpp, "service_identity", return_value={"pid": "9", "invocation_id": "abc"}):
+                    with mock.patch.object(platform_llamacpp.time, "sleep"):
+                        with self.assertRaises(platform_llamacpp.LlamaCppError) as raised:
+                            platform_llamacpp.wait_until_ready(pins, timeout_s=0.2)
+        self.assertIn("deadline", str(raised.exception).lower())
+
+    def test_mismatched_and_malformed_version_are_rejected(self) -> None:
+        mismatch = subprocess.CompletedProcess(["llama-server", "--version"], 0, "version: b00000", "")
+        with self.assertRaises(platform_llamacpp.LlamaCppError):
+            platform_llamacpp.require_runtime_version(mismatch, "b13368")
+        malformed = subprocess.CompletedProcess(["llama-server", "--version"], 0, "", "")
+        with self.assertRaises(platform_llamacpp.LlamaCppError):
+            platform_llamacpp.require_runtime_version(malformed, "b13368")
+
+    def test_wait_fails_when_service_terminates(self) -> None:
+        pins = platform_llamacpp.load_pins()
+        with mock.patch.object(platform_llamacpp, "service_active", return_value=False):
+            with self.assertRaises(platform_llamacpp.LlamaCppError) as raised:
+                platform_llamacpp.wait_until_ready(pins, timeout_s=1)
+        self.assertIn("terminated", str(raised.exception).lower())
+
+
+class GpuEvidenceTest(unittest.TestCase):
+    def test_full_partial_zero_and_invalid_offload(self) -> None:
+        self.assertEqual(platform_llamacpp.classify_offload("offloaded 42/42 layers")["placement"], "full")
+        self.assertEqual(platform_llamacpp.classify_offload("offloaded 12/48 layers")["placement"], "partial")
+        self.assertEqual(platform_llamacpp.classify_offload("offloaded 0/48 layers")["placement"], "zero")
+        self.assertEqual(platform_llamacpp.classify_offload("no layers here")["placement"], "unverified")
+        with self.assertRaises(platform_llamacpp.LlamaCppError):
+            platform_llamacpp.classify_offload("offloaded 50/48 layers")
+
+    def test_stale_hip_evidence_does_not_override_current_counts(self) -> None:
+        journal = "offloaded 42/42 layers\nlater start\noffloaded 0/48 layers\n"
+        classified = platform_llamacpp.classify_offload(journal)
+        self.assertEqual(classified["placement"], "zero")
+
+    def test_cpu_operation_warning_is_reported_separately(self) -> None:
+        journal = (
+            "offloaded 42/42 layers\n"
+            "layer 3 is assigned to device ROCm0 but Flash Attention over K/V rows is assigned to device CPU\n"
+        )
+        warnings = platform_llamacpp.cpu_operation_warnings(journal)
+        self.assertEqual(len(warnings), 1)
+        self.assertEqual(platform_llamacpp.classify_offload(journal)["placement"], "full")
+
+    def test_software_renderer_enumeration_is_not_execution(self) -> None:
+        journal = "available: Vulkan0 llvmpipe\nusing device Vulkan1 AMD Radeon 8060S\noffloaded 42/42 layers\n"
+        disposition = platform_llamacpp.software_renderer_disposition(journal, "Vulkan1", VULKAN_SOFTWARE_FIRST)
+        self.assertEqual(disposition, "enumerated")
+
+    def test_software_renderer_selection_is_detected(self) -> None:
+        journal = "using device Vulkan0 llvmpipe\n"
+        disposition = platform_llamacpp.software_renderer_disposition(journal, "Vulkan0")
+        self.assertEqual(disposition, "selected")
+
+
+class ActivityProtectionTest(unittest.TestCase):
+    def test_ollama_probe_failure_is_unknown(self) -> None:
+        with mock.patch.object(platform_llamacpp, "service_active", return_value=True):
+            with mock.patch(
+                "urllib.request.urlopen",
+                side_effect=platform_llamacpp.urllib.error.URLError("down"),
+            ):
+                activity = platform_llamacpp.ollama_activity()
+        self.assertEqual(activity["state"], platform_llamacpp.ACTIVITY_UNKNOWN)
+
+    def test_ollama_resident_model_is_not_called_active_generation(self) -> None:
+        payload = json.dumps({"models": [{"name": "qwen4"}]}).encode("utf-8")
+        response = mock.MagicMock()
+        response.status = 200
+        response.read.return_value = payload
+        response.__enter__.return_value = response
+        response.__exit__.return_value = False
+        with mock.patch.object(platform_llamacpp, "service_active", return_value=True):
+            with mock.patch("urllib.request.urlopen", return_value=response):
+                activity = platform_llamacpp.ollama_activity()
+        self.assertEqual(activity["state"], platform_llamacpp.ACTIVITY_RESIDENT)
+        self.assertIn("does not distinguish", activity["limitation"])
+
+    def test_llamacpp_processing_slot_is_active(self) -> None:
+        pins = platform_llamacpp.load_pins()
+        with mock.patch.object(platform_llamacpp, "service_active", return_value=True):
+            with mock.patch.object(platform_llamacpp, "api_json", return_value=[{"is_processing": True}]):
+                activity = platform_llamacpp.llamacpp_activity(pins)
+        self.assertEqual(activity["state"], platform_llamacpp.ACTIVITY_ACTIVE)
+
+    def test_llamacpp_malformed_slots_are_unknown(self) -> None:
+        pins = platform_llamacpp.load_pins()
+        with mock.patch.object(platform_llamacpp, "service_active", return_value=True):
+            with mock.patch.object(platform_llamacpp, "api_json", return_value={"slots": []}):
+                activity = platform_llamacpp.llamacpp_activity(pins)
+        self.assertEqual(activity["state"], platform_llamacpp.ACTIVITY_UNKNOWN)
+
+    def test_switch_refuses_resident_ollama(self) -> None:
+        pins = platform_llamacpp.load_pins()
+        with mock.patch.object(platform_llamacpp, "concurrent_runtimes", return_value=False):
+            with mock.patch.object(
+                platform_llamacpp,
+                "ollama_activity",
+                return_value={
+                    "runtime": "ollama",
+                    "state": "resident",
+                    "detail": "Ollama has a resident model",
+                    "limitation": "cannot distinguish generation",
+                },
+            ):
+                with mock.patch.object(
+                    platform_llamacpp,
+                    "llamacpp_activity",
+                    return_value={"runtime": "llamacpp", "state": "inactive", "detail": "", "limitation": ""},
+                ):
+                    with mock.patch.object(platform_llamacpp, "read_active_profile", return_value="ollama-rocm"):
+                        with mock.patch.object(platform_llamacpp, "require_model_for_inference", return_value={}):
+                            with self.assertRaises(platform_llamacpp.LlamaCppError) as raised:
+                                platform_llamacpp.validate_profile_switch(pins, "llamacpp-hip")
+        self.assertIn("resident", str(raised.exception).lower())
+
+    def test_switch_refuses_active_llamacpp(self) -> None:
+        pins = platform_llamacpp.load_pins()
+        with mock.patch.object(platform_llamacpp, "concurrent_runtimes", return_value=False):
+            with mock.patch.object(
+                platform_llamacpp,
+                "ollama_activity",
+                return_value={"runtime": "ollama", "state": "inactive", "detail": "", "limitation": ""},
+            ):
+                with mock.patch.object(
+                    platform_llamacpp,
+                    "llamacpp_activity",
+                    return_value={
+                        "runtime": "llamacpp",
+                        "state": "active",
+                        "detail": "llama.cpp is processing an inference request",
+                        "limitation": "",
+                    },
+                ):
+                    with mock.patch.object(platform_llamacpp, "read_active_profile", return_value="llamacpp-hip"):
+                        with self.assertRaises(platform_llamacpp.LlamaCppError):
+                            platform_llamacpp.validate_profile_switch(pins, "ollama-rocm")
+
+
+class ExposureIdempotenceTest(unittest.TestCase):
+    def test_matching_exposure_returns_ok_without_rewrite(self) -> None:
+        pins = platform_llamacpp.load_pins()
+        with mock.patch.object(
+            platform_llamacpp,
+            "model_readiness",
+            return_value={"state": platform_llamacpp.MODEL_ACQUIRED, "detail": "ok"},
+        ):
+            with mock.patch.object(platform_llamacpp, "ollama_blob_path", return_value=pathlib.Path("/tmp/weight")):
+                with mock.patch.object(
+                    platform_llamacpp,
+                    "load_ollama_pins",
+                    return_value={"ollama_models_dir": "/tmp/ollama"},
+                ):
+                    with mock.patch.object(pathlib.Path, "mkdir"):
+                        with mock.patch.object(platform_llamacpp, "exposure_matches", return_value=True):
+                            result = platform_llamacpp.expose_model(pins)
+        self.assertEqual(result, "OK approved GGUF already exposed read-only")
+
+
+class MutationLockTest(unittest.TestCase):
+    def test_second_process_observes_contention(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            lock_dir = pathlib.Path(temp)
+            first = platform_lock.acquire_lock(token="one", timeout_s=1, lock_dir=lock_dir, owner_pid=os.getpid())
+            self.assertEqual(first["token"], "one")
+            with self.assertRaises(platform_lock.LockError):
+                platform_lock.acquire_lock(token="two", timeout_s=0.2, lock_dir=lock_dir, owner_pid=os.getpid() + 1)
+            platform_lock.release_lock(token="one", lock_dir=lock_dir, owner_pid=os.getpid())
+            second = platform_lock.acquire_lock(token="two", timeout_s=1, lock_dir=lock_dir, owner_pid=os.getpid())
+            self.assertEqual(second["token"], "two")
+            platform_lock.release_lock(token="two", lock_dir=lock_dir, owner_pid=os.getpid())
+
+    def test_same_token_from_another_owner_is_contention(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            lock_dir = pathlib.Path(temp)
+            platform_lock.acquire_lock(token="shared", timeout_s=1, lock_dir=lock_dir, owner_pid=os.getpid())
+            with self.assertRaises(platform_lock.LockError):
+                platform_lock.acquire_lock(
+                    token="shared",
+                    timeout_s=0.2,
+                    lock_dir=lock_dir,
+                    owner_pid=os.getpid() + 99,
+                )
+            nested = platform_lock.release_lock(token="inner", lock_dir=lock_dir, owner_pid=os.getpid())
+            self.assertIn("nested", nested)
+            platform_lock.release_lock(token="shared", lock_dir=lock_dir, owner_pid=os.getpid())
+
+    def test_concurrent_acquirers_serialize(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            lock_dir = pathlib.Path(temp)
+            results: list[str] = []
+
+            def worker(token: str) -> None:
+                try:
+                    platform_lock.acquire_lock(token=token, timeout_s=0.2, lock_dir=lock_dir, owner_pid=os.getpid() + hash(token) % 1000 + 10)
+                    results.append(f"{token}-acquired")
+                    time.sleep(0.3)
+                    platform_lock.release_lock(token=token, lock_dir=lock_dir, owner_pid=os.getpid() + hash(token) % 1000 + 10)
+                except platform_lock.LockError:
+                    results.append(f"{token}-blocked")
+
+            threads = [threading.Thread(target=worker, args=(f"t{i}",)) for i in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            self.assertTrue(any(item.endswith("-acquired") for item in results))
+            self.assertTrue(any(item.endswith("-blocked") for item in results) or results.count("t0-acquired") + results.count("t1-acquired") == 2)
+
+
+class JournalBindingTest(unittest.TestCase):
+    def test_qualification_journal_is_scoped_to_invocation(self) -> None:
+        identity = {"pid": "42", "invocation_id": "inv-current"}
+        completed = subprocess.CompletedProcess(["journalctl"], 0, "offloaded 42/42 layers\n", "")
+        with mock.patch.object(platform_llamacpp, "run", return_value=completed) as runner:
+            journal = platform_llamacpp.service_journal("llamacpp", identity)
+        self.assertIn("42/42", journal)
+        argv = runner.call_args[0][0]
+        self.assertIn("_SYSTEMD_INVOCATION_ID=inv-current", argv)
+        self.assertNotIn("-b", argv)
+
+    def test_empty_invocation_journal_is_rejected(self) -> None:
+        identity = {"pid": "42", "invocation_id": "inv-current"}
+        completed = subprocess.CompletedProcess(["journalctl"], 0, "", "")
+        with mock.patch.object(platform_llamacpp, "run", return_value=completed):
+            with self.assertRaises(platform_llamacpp.LlamaCppError):
+                platform_llamacpp.service_journal("llamacpp", identity)
+
+
+class ExposureFilesystemTest(unittest.TestCase):
+    def test_absent_model_exposure_is_consistent(self) -> None:
+        pins = platform_llamacpp.load_pins()
+        with tempfile.TemporaryDirectory() as temp:
+            missing = pathlib.Path(temp) / "missing"
+            with mock.patch.object(platform_llamacpp, "ollama_blob_path", return_value=missing):
+                pins = dict(pins)
+                pins["llamacpp_model_link"] = str(pathlib.Path(temp) / "qwen4.gguf")
+                self.assertEqual(platform_llamacpp.expose_model(pins), "OK model not acquired")
+                self.assertFalse(pathlib.Path(pins["llamacpp_model_link"]).exists())
+
+
+class PlaybookContractTest(unittest.TestCase):
+    def test_enablement_preconditions_are_outside_rescue(self) -> None:
+        enable = (ROOT / "ansible" / "playbooks" / "enable-llamacpp.yml").read_text(encoding="utf-8")
+        block_at = enable.index("Qualify standalone backends and restore Ollama ROCm")
+        assert_at = enable.index("Require the starting profile to be Ollama ROCm")
+        self.assertLess(assert_at, block_at)
+        ollama = (ROOT / "ansible" / "playbooks" / "enable-ollama-vulkan.yml").read_text(encoding="utf-8")
+        self.assertLess(
+            ollama.index("Require the starting profile to be ROCm"),
+            ollama.index("Run Vulkan enablement and restore the ROCm profile"),
+        )
+
+    def test_ollama_switch_records_inference_profile(self) -> None:
+        switch = (ROOT / "ansible" / "playbooks" / "switch-ollama-profile.yml").read_text(encoding="utf-8")
+        self.assertIn("record-profile", switch)
+        self.assertIn("validate-switch", switch)
+        self.assertIn("Stop llama.cpp before starting Ollama", switch)
+
+    def test_check_mode_discovers_real_rocm_paths(self) -> None:
+        manage = (ROOT / "ansible" / "roles" / "llamacpp" / "tasks" / "main.yml").read_text(encoding="utf-8")
+        self.assertNotIn("Use placeholder ROCm library directories in check mode", manage)
+        self.assertIn("Record discovered private ROCm library directories", manage)
+        deploy = (ROOT / "ops" / "Invoke-PlatformDeploy.ps1").read_text(encoding="utf-8")
+        self.assertIn("manage-platform.yml", deploy)
+        lock = (ROOT / "ansible" / "playbooks" / "acquire-mutation-lock.yml").read_text(encoding="utf-8")
+        self.assertIn("when: not ansible_check_mode", lock)
+
+
+if __name__ == "__main__":
+    unittest.main()

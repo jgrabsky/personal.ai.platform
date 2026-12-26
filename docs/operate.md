@@ -102,15 +102,13 @@ The selected controller revision is the `venv` symlink target. The applied platf
 
 ```
 cd $CONTROLLER_ROOT/revisions/$REVISION/ansible
-$CONTROLLER_ROOT/venv/bin/ansible-playbook -i $PLATFORM_PRIVATE_DIR/inventory.yml --become --ask-become-pass --check playbooks/manage-ollama.yml
-$CONTROLLER_ROOT/venv/bin/ansible-playbook -i $PLATFORM_PRIVATE_DIR/inventory.yml --become --ask-become-pass --check playbooks/manage-llamacpp.yml
-$CONTROLLER_ROOT/venv/bin/ansible-playbook -i $PLATFORM_PRIVATE_DIR/inventory.yml --become --ask-become-pass playbooks/manage-ollama.yml
-$CONTROLLER_ROOT/venv/bin/ansible-playbook -i $PLATFORM_PRIVATE_DIR/inventory.yml --become --ask-become-pass playbooks/manage-llamacpp.yml
+$CONTROLLER_ROOT/venv/bin/ansible-playbook -i $PLATFORM_PRIVATE_DIR/inventory.yml --become --ask-become-pass --check playbooks/manage-platform.yml
+$CONTROLLER_ROOT/venv/bin/ansible-playbook -i $PLATFORM_PRIVATE_DIR/inventory.yml --become --ask-become-pass playbooks/manage-platform.yml
 $CONTROLLER_ROOT/venv/bin/ansible-playbook -i $PLATFORM_PRIVATE_DIR/inventory.yml --become --ask-become-pass playbooks/validate-ollama.yml
 $CONTROLLER_ROOT/venv/bin/ansible-playbook -i $PLATFORM_PRIVATE_DIR/inventory.yml --become --ask-become-pass playbooks/validate-llamacpp.yml
 ```
 
-Acquire the approved model separately. Routine deployment does not download or update models.
+Acquire the approved model separately. Routine deployment does not download or update models. Ordinary deployment and runtime validation succeed when the approved model is absent and report `model-not-acquired`. After acquisition, the supported model playbook verifies the weights and establishes the restricted llama.cpp GGUF exposure. Inference qualification fails with an actionable model-unavailable message until that model is present.
 
 ```
 $CONTROLLER_ROOT/venv/bin/ansible-playbook -i $PLATFORM_PRIVATE_DIR/inventory.yml --become --ask-become-pass $CONTROLLER_ROOT/revisions/$REVISION/ansible/playbooks/acquire-ollama-model.yml
@@ -142,7 +140,7 @@ Standalone llama.cpp uses the same approved Qwen4 GGUF through a read-only expos
 .\ops\Invoke-PlatformLlamaCpp.ps1 -Revision <approved-40-character-git-commit> -Target <user@platform-host> -Action EnableLlamaCpp
 ```
 
-`EnableLlamaCpp` qualifies Ollama ROCm, switches to llama.cpp HIP, qualifies and observes HIP, switches to llama.cpp Vulkan, qualifies and observes Vulkan, then restores Ollama ROCm even after failure. Individual actions are `SwitchHip`, `SwitchVulkan`, `SwitchRocm`, `QualifyHip`, `QualifyVulkan`, `ObserveHip`, `ObserveVulkan`, `RestoreRocm` and `Rollback`. Ordinary deployment returns the host to Ollama ROCm if a previous operator action left a standalone profile active.
+`EnableLlamaCpp` qualifies Ollama ROCm, switches to llama.cpp HIP, qualifies and observes HIP, switches to llama.cpp Vulkan, qualifies and observes Vulkan, then restores Ollama ROCm even after failure. Standalone startup waits for a bounded `/health` readiness deadline of 180 seconds. Profile switches refuse active, queued, resident-Ollama or unknown runtime activity and record the inference profile only after readiness succeeds. Ollama 0.40.26 `/api/ps` reports residency and cannot distinguish generation from an idle loaded model, so a resident Ollama model is preserved until it is idle. Individual actions are `SwitchHip`, `SwitchVulkan`, `SwitchRocm`, `QualifyHip`, `QualifyVulkan`, `ObserveHip`, `ObserveVulkan`, `RestoreRocm` and `Rollback`. Ordinary deployment returns the host to Ollama ROCm if a previous operator action left a standalone profile active.
 
 To roll back Vulkan configuration, restore the ROCm profile and redeploy the accepted previous revision if needed. Leave the Vulkan packages installed unless a later authorized change removes them. Do not remove pre-existing packages, models or the accepted ROCm runtime.
 

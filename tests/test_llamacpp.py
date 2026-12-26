@@ -213,8 +213,8 @@ class ArchitectureAndRecoveryTest(unittest.TestCase):
         self.assertIn("LD_LIBRARY_PATH=", unit)
         self.assertNotIn("HSA_OVERRIDE_GFX_VERSION", unit)
         helper = (ROOT / "ops" / "platform_llamacpp.py").read_text(encoding="utf-8")
-        self.assertIn('["journalctl", "-u", unit, "-b", "--no-pager", "--output=cat"]', helper)
-        self.assertNotIn('"-n", "400"', helper)
+        self.assertIn("_SYSTEMD_INVOCATION_ID=", helper)
+        self.assertNotIn('["journalctl", "-u", unit, "-b", "--no-pager", "--output=cat"]', helper)
         ollama = (ROOT / "ansible" / "roles" / "ollama_rocm" / "templates" / "ollama.service.j2").read_text(
             encoding="utf-8"
         )
@@ -222,7 +222,7 @@ class ArchitectureAndRecoveryTest(unittest.TestCase):
 
     def test_ordinary_deploy_installs_runtime_without_qualifying(self) -> None:
         deploy = (ROOT / "ops" / "Invoke-PlatformDeploy.ps1").read_text(encoding="utf-8")
-        self.assertIn("manage-llamacpp.yml", deploy)
+        self.assertIn("manage-platform.yml", deploy)
         self.assertIn("validate-llamacpp.yml", deploy)
         self.assertNotIn("qualify-llamacpp-hip.yml", deploy)
         self.assertNotIn("enable-llamacpp.yml", deploy)
@@ -236,11 +236,11 @@ class ArchitectureAndRecoveryTest(unittest.TestCase):
         self.assertIn("restore-ollama-rocm.yml", enable)
         self.assertNotIn("manage-controller.yml", enable)
         qualify_at = enable.index("Qualify the current Ollama ROCm profile")
-        unload_at = enable.index("Unload the approved Ollama model before switching")
+        idle_at = enable.index("Require idle runtime activity before switching")
         switch_at = enable.index("Activate the standalone HIP profile")
-        self.assertLess(qualify_at, unload_at)
-        self.assertLess(unload_at, switch_at)
-        self.assertIn("unload-model", enable)
+        self.assertLess(qualify_at, idle_at)
+        self.assertLess(idle_at, switch_at)
+        self.assertIn("validate-switch", enable)
         switch = (ROOT / "ansible" / "playbooks" / "switch-standalone.yml").read_text(encoding="utf-8")
         restore = (ROOT / "ansible" / "playbooks" / "restore-ollama-rocm.yml").read_text(encoding="utf-8")
         self.assertIn("flush_handlers", switch)
