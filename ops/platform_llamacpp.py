@@ -1888,7 +1888,8 @@ def release_owned_residency(pins: dict[str, Any]) -> list[str]:
     if llamacpp["state"] in {ACTIVITY_ACTIVE, ACTIVITY_QUEUED}:
         refuse_if_disruptive(llamacpp, "release owned Ollama residency")
     if ollama["state"] in {ACTIVITY_UNKNOWN, ACTIVITY_UNAVAILABLE}:
-        refuse_if_disruptive(ollama, "release owned Ollama residency")
+        messages.append("Ollama activity is unknown; owned residency was not released and restoration may recover the failed startup")
+        return messages
     if ollama["state"] == ACTIVITY_RESIDENT:
         from platform_ollama import load_pins as load_ollama_runtime_pins
         from platform_ollama import unload_model

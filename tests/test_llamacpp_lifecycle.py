@@ -461,6 +461,28 @@ class JournalBindingTest(unittest.TestCase):
         unload.assert_called_once()
         self.assertTrue(any("Released the resident Ollama model" in item for item in messages))
 
+    def test_unknown_ollama_activity_does_not_block_owned_restore(self) -> None:
+        pins = platform_llamacpp.load_pins()
+        with mock.patch.object(
+            platform_llamacpp,
+            "ollama_activity",
+            return_value={
+                "runtime": "ollama",
+                "state": "unknown",
+                "detail": "Ollama /api/ps probe failed",
+                "limitation": "Ollama activity is unknown",
+            },
+        ):
+            with mock.patch.object(
+                platform_llamacpp,
+                "llamacpp_activity",
+                return_value={"runtime": "llamacpp", "state": "inactive", "detail": "", "limitation": ""},
+            ):
+                with mock.patch("platform_ollama.unload_model") as unload:
+                    messages = platform_llamacpp.release_owned_residency(pins)
+        unload.assert_not_called()
+        self.assertTrue(any("failed startup" in item for item in messages))
+
     def test_restore_allows_unready_standalone_startup(self) -> None:
         pins = platform_llamacpp.load_pins()
         with mock.patch.object(
