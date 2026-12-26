@@ -65,10 +65,24 @@
           - roll back the Ollama runtime
       changed_when: false
 
+    - name: Check whether the Ollama unit is already installed
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - show
+          - -p
+          - LoadState
+          - --value
+          - ollama
+      register: ollama_unit_load_state
+      changed_when: false
+      failed_when: false
+
     - name: Stop the inference service before runtime rollback
       ansible.builtin.systemd:
         name: ollama
         state: stopped
+      when: ollama_unit_load_state.stdout | trim == "loaded"
 
     - name: Restore the previous runtime or deactivate the initial install
       ansible.builtin.command:

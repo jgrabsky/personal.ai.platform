@@ -49,11 +49,25 @@
           - roll back the llama.cpp runtime
       changed_when: false
 
+    - name: Check whether the standalone unit is already installed
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - show
+          - -p
+          - LoadState
+          - --value
+          - llamacpp
+      register: llamacpp_unit_load_state
+      changed_when: false
+      failed_when: false
+
     - name: Stop the standalone runtime before rollback
       ansible.builtin.systemd:
         name: llamacpp
         enabled: false
         state: stopped
+      when: llamacpp_unit_load_state.stdout | trim == "loaded"
 
     - name: Restore the Ollama ROCm profile
       ansible.builtin.include_tasks: restore-ollama-rocm.yml

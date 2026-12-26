@@ -13,6 +13,16 @@
     name: ollama
     state: stopped
 
+- name: Recheck runtime activity before restarting the standalone backend
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ llamacpp_helper }}"
+      - validate-switch
+      - --profile
+      - "{{ llamacpp_target_profile }}"
+  changed_when: false
+
 - name: Stop any previous standalone backend
   ansible.builtin.systemd:
     name: llamacpp
