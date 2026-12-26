@@ -68,12 +68,13 @@ class CiContractTest(unittest.TestCase):
         loaded = yaml.safe_load(text)
         self.assertIsInstance(loaded, dict)
         self.assertNotIn("pull_request_target", text)
-        self.assertNotIn("id-token", text)
+        self.assertNotIn("workflow_run", text)
         self.assertNotIn("contents: write", text)
         self.assertIn("contents: read", text)
         self.assertIn("windows-offline", text)
         self.assertIn("linux-offline", text)
         self.assertIn("dependency-integration", text)
+        self.assertIn("release-candidate", text)
         self.assertIn("persist-credentials: false", text)
         self.assertIn("python tests/run_offline.py", text)
         self.assertIn("python tests/run_offline.py --require-posix", text)
@@ -85,8 +86,40 @@ class CiContractTest(unittest.TestCase):
             self.assertRegex(line, PINNED_USES)
         self.assertIn("3d3c42e5aac5ba805825da76410c181273ba90b1", text)
         self.assertIn("6d4fd22b20465ccc0f7354476588e8df7c9ca0e0", text)
+        self.assertIn("1e69f48acb82d1966a394da916b4c1698aa569d6", text)
+        self.assertIn("cf430e030ddbb5b0abf93d22962f4752f3646cd9", text)
         self.assertNotIn("self-hosted", text)
         self.assertNotIn("secrets.", text)
+        self.assertEqual(loaded.get("permissions"), {"contents": "read"})
+        jobs = loaded["jobs"]
+        self.assertEqual(set(jobs), {"windows-offline", "linux-offline", "dependency-integration", "release-candidate"})
+        self.assertNotIn("permissions", jobs["windows-offline"])
+        self.assertNotIn("permissions", jobs["linux-offline"])
+        self.assertNotIn("permissions", jobs["dependency-integration"])
+        candidate = jobs["release-candidate"]
+        self.assertEqual(
+            candidate.get("needs"),
+            ["windows-offline", "linux-offline", "dependency-integration"],
+        )
+        self.assertEqual(
+            candidate.get("permissions"),
+            {
+                "contents": "read",
+                "id-token": "write",
+                "attestations": "write",
+                "actions": "read",
+            },
+        )
+        self.assertIn("github.event_name == 'push'", candidate.get("if", ""))
+        self.assertIn("github.ref == 'refs/heads/main'", candidate.get("if", ""))
+        self.assertIn("needs.windows-offline.result == 'success'", candidate.get("if", ""))
+        self.assertIn("needs.linux-offline.result == 'success'", candidate.get("if", ""))
+        self.assertIn("needs.dependency-integration.result == 'success'", candidate.get("if", ""))
+        self.assertIn("retention-days: 90", text)
+        self.assertIn("overwrite: false", text)
+        self.assertNotIn("gh release", text)
+        self.assertNotIn("packages: write", text)
+        self.assertNotIn("artifact-metadata", text)
 
 
 if __name__ == "__main__":

@@ -42,6 +42,8 @@ Offline bundle deployment:
 bash ops/bootstrap-controller.sh --offline --bundle /path/to/platform.bundle <approved-40-character-git-commit>
 ```
 
+A retained CI candidate bundle is compatible with this offline bootstrap path. Using that bundle still requires independent production authorization of the exact commit. Candidate generation, artifact retention and attestation do not authorize deployment.
+
 Explicit recovery:
 
 ```
