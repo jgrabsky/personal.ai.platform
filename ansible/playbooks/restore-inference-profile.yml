@@ -90,6 +90,19 @@
     - llamacpp_previous_profile in ['llamacpp-hip', 'llamacpp-vulkan']
     - not ansible_check_mode
 
+- name: Wait for the restored Ollama listener
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ ollama_helper }}"
+      - validate-runtime
+      - --expected
+      - "{{ ollama_expected_file | default(llamacpp_expected_file) }}"
+  changed_when: false
+  when:
+    - llamacpp_previous_profile in ['ollama-rocm', 'ollama-vulkan']
+    - not ansible_check_mode
+
 - name: Record the restored inference profile
   ansible.builtin.command:
     argv:

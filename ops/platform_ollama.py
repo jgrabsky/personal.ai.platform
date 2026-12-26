@@ -664,17 +664,26 @@ def validate_service(pins: dict[str, Any]) -> list[str]:
     if vulkan_lib is None:
         raise OllamaError("Bundled Vulkan library is missing")
     messages.append("Bundled Vulkan library present")
-    listeners = run(["ss", "-ltn"])
-    if listeners.returncode != 0:
-        raise OllamaError("Unable to inspect listeners")
-    loopback = f"127.0.0.1:11434"
-    if loopback not in listeners.stdout:
-        raise OllamaError("Ollama is not listening on the loopback address")
-    for forbidden in ("0.0.0.0:11434", "[::]:11434", "*:11434"):
-        if forbidden in listeners.stdout:
-            raise OllamaError("Ollama has a non-loopback listener")
+    wait_for_loopback_listener()
     messages.append("Listener bound to 127.0.0.1:11434")
     return messages
+
+
+def wait_for_loopback_listener(timeout_s: float = 60) -> None:
+    deadline = time.monotonic() + timeout_s
+    last_error = "Ollama is not listening on the loopback address"
+    loopback = "127.0.0.1:11434"
+    while time.monotonic() < deadline:
+        listeners = run(["ss", "-ltn"])
+        if listeners.returncode != 0:
+            raise OllamaError("Unable to inspect listeners")
+        if loopback in listeners.stdout:
+            for forbidden in ("0.0.0.0:11434", "[::]:11434", "*:11434"):
+                if forbidden in listeners.stdout:
+                    raise OllamaError("Ollama has a non-loopback listener")
+            return
+        time.sleep(0.5)
+    raise OllamaError(last_error)
 
 
 ROCM_DISCOVERY_RE = re.compile(r"library=ROCm\b")
@@ -1126,6 +1135,34 @@ def service_journal(pid: str) -> str:
     return result.stdout
 
 
+def wait_for_version(pins: dict[str, Any], timeout_s: float = 60) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout_s
+    last_error = "Local Ollama API did not become ready"
+    while time.monotonic() < deadline:
+        try:
+            return api_json(pins, "/api/version", timeout=5)
+        except OllamaError as exc:
+            last_error = str(exc)
+            time.sleep(0.5)
+    raise OllamaError(last_error)
+
+
+def wait_for_discovery(timeout_s: float = 60) -> tuple[str, str]:
+    deadline = time.monotonic() + timeout_s
+    last_journal = ""
+    last_discovery = "unknown"
+    while time.monotonic() < deadline:
+        try:
+            last_journal = service_journal(service_main_pid())
+            last_discovery = classify_discovery(last_journal)
+            if last_discovery != "unknown":
+                return last_journal, last_discovery
+        except OllamaError:
+            pass
+        time.sleep(0.5)
+    return last_journal, last_discovery
+
+
 def api_json(pins: dict[str, Any], path: str, payload: dict[str, Any] | None = None, timeout: int = 30) -> dict[str, Any]:
     url = f"http://{pins['ollama_host']}{path}"
     data = None if payload is None else json.dumps(payload).encode("utf-8")
@@ -1145,15 +1182,14 @@ def api_json(pins: dict[str, Any], path: str, payload: dict[str, Any] | None = N
 def validate_discovery(pins: dict[str, Any], profile: str | None = None) -> list[str]:
     selected = require_profile_name(profile or read_active_profile())
     messages = validate_service(pins)
-    version = api_json(pins, "/api/version")
+    version = wait_for_version(pins)
     if pins["ollama_version"] not in str(version.get("version") or ""):
         raise OllamaError("Local Ollama API did not report the pinned version")
     messages.append("HTTP service is healthy")
     environment = service_environment()
     messages.extend(validate_profile_environment(selected, environment))
-    journal = service_journal(service_main_pid())
+    journal, discovery = wait_for_discovery()
     forced = forced_llm_library(journal)
-    discovery = classify_discovery(journal)
     if forced:
         raise OllamaError(
             f"Ollama reported OLLAMA_LLM_LIBRARY={forced}; backend selection must remain automatic"

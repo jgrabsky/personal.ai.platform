@@ -161,6 +161,17 @@
           ansible.builtin.meta: flush_handlers
           when: not ansible_check_mode
 
+        - name: Wait for the Ollama listener after the profile switch
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ ollama_helper }}"
+              - validate-runtime
+              - --expected
+              - "{{ ollama_expected_file }}"
+          changed_when: false
+          when: not ansible_check_mode
+
         - name: Record the successfully activated inference profile
           ansible.builtin.command:
             argv:

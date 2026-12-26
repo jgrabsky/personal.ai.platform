@@ -60,6 +60,17 @@
   ansible.builtin.meta: flush_handlers
   when: not ansible_check_mode | default(false)
 
+- name: Wait for the restored Ollama listener
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ ollama_helper }}"
+      - validate-runtime
+      - --expected
+      - "{{ ollama_expected_file | default(llamacpp_expected_file) }}"
+  changed_when: false
+  when: not ansible_check_mode | default(false)
+
 - name: Record the restored Ollama ROCm inference profile
   ansible.builtin.command:
     argv:

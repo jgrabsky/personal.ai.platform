@@ -201,6 +201,13 @@ class GpuFallbackTest(unittest.TestCase):
         self.assertIn("OLLAMA_VULKAN=0", unit)
         self.assertIn("UMask=0027", unit)
 
+    def test_loopback_listener_wait_retries_until_bound(self) -> None:
+        missing = mock.Mock(returncode=0, stdout="State Recv-Q\n")
+        present = mock.Mock(returncode=0, stdout="LISTEN 127.0.0.1:11434\n")
+        with mock.patch.object(platform_ollama, "run", side_effect=[missing, present]):
+            with mock.patch.object(platform_ollama.time, "sleep"):
+                platform_ollama.wait_for_loopback_listener(timeout_s=2)
+
     def test_corrupt_approved_model_is_not_pulled(self) -> None:
         pins = dict(platform_ollama.load_pins())
         pins["ollama_models_dir"] = "/srv/ai/models/ollama"
