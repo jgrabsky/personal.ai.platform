@@ -231,6 +231,12 @@ class GpuFallbackTest(unittest.TestCase):
             role.index("Apply pending service changes before validation"),
             role.index("Enable and start the Ollama service"),
         )
+        notify = (ROOT / "ansible" / "playbooks" / "notify-ollama-restart.yml").read_text(encoding="utf-8")
+        self.assertIn("ollama_install.changed", notify)
+        self.assertIn("ollama_profile_copy.changed", notify)
+        self.assertIn("ollama_unit_install.changed", notify)
+        self.assertNotIn("changed_when: true", notify)
+        self.assertNotIn("notify: Reload systemd and restart ollama", role)
 
     def test_ordinary_deploy_does_not_qualify_or_acquire_models(self) -> None:
         deploy = (ROOT / "ops" / "Invoke-PlatformDeploy.ps1").read_text(encoding="utf-8")

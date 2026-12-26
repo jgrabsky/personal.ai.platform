@@ -1,6 +1,13 @@
 - name: Queue the Ollama service restart after activity is confirmed
   ansible.builtin.debug:
     msg: Queueing the Ollama service restart after the activity recheck.
-  changed_when: true
+  changed_when: false
   notify: Reload systemd and restart ollama
-  when: not ansible_check_mode | default(false)
+  when:
+    - not ansible_check_mode | default(false)
+    - >
+      (ollama_install is defined and ollama_install.changed | default(false))
+      or (ollama_profile_copy is defined and ollama_profile_copy.changed | default(false))
+      or (ollama_unit_install is defined and ollama_unit_install.changed | default(false))
+      or (ollama_vulkan_device_copy is defined and ollama_vulkan_device_copy.changed | default(false))
+      or (platform_force_ollama_restart | default(false) | bool)

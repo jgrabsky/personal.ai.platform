@@ -106,7 +106,6 @@
   register: ollama_install
   changed_when: "'CHANGED' in ollama_install.stdout"
   check_mode: false
-  notify: Reload systemd and restart ollama
   when: not ansible_check_mode
 
 - name: Report intended runtime installation in check mode
