@@ -1254,15 +1254,26 @@ def unload_model(pins: dict[str, Any], tag: str) -> None:
         timeout=120,
     )
     deadline = time.monotonic() + 60
+    last_error = "Approved model remained loaded after the unload request"
+    probed = False
     while time.monotonic() < deadline:
-        payload = api_json(pins, "/api/ps")
+        try:
+            payload = api_json(pins, "/api/ps")
+        except OllamaError as exc:
+            last_error = str(exc)
+            time.sleep(1)
+            continue
+        probed = True
         names = []
         for model in payload.get("models") or []:
             if isinstance(model, dict):
                 names.extend([str(model.get("name") or ""), str(model.get("model") or "")])
         if tag not in names:
             return
+        last_error = "Approved model remained loaded after the unload request"
         time.sleep(1)
+    if not probed:
+        raise OllamaError(last_error)
     raise OllamaError("Approved model remained loaded after the unload request")
 
 

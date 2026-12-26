@@ -510,6 +510,62 @@ class JournalBindingTest(unittest.TestCase):
         unload.assert_called_once()
         self.assertTrue(any("unknown after release" in item for item in messages))
 
+    def test_owned_restore_waits_for_active_llamacpp_before_release(self) -> None:
+        pins = platform_llamacpp.load_pins()
+        llamacpp_states = [
+            {"runtime": "llamacpp", "state": "active", "detail": "llama.cpp is processing an inference request", "limitation": ""},
+            {"runtime": "llamacpp", "state": "idle", "detail": "llama.cpp is active and idle", "limitation": ""},
+            {"runtime": "llamacpp", "state": "idle", "detail": "llama.cpp is active and idle", "limitation": ""},
+        ]
+
+        def fake_llamacpp(_pins):
+            return llamacpp_states.pop(0) if llamacpp_states else {
+                "runtime": "llamacpp",
+                "state": "idle",
+                "detail": "llama.cpp is active and idle",
+                "limitation": "",
+            }
+
+        with mock.patch.object(platform_llamacpp, "llamacpp_activity", side_effect=fake_llamacpp):
+            with mock.patch.object(
+                platform_llamacpp,
+                "ollama_activity",
+                return_value={"runtime": "ollama", "state": "inactive", "detail": "", "limitation": ""},
+            ):
+                messages = platform_llamacpp.release_owned_residency(pins)
+        self.assertTrue(any("llama.cpp activity: idle" in item for item in messages))
+
+    def test_unload_probe_failure_does_not_block_owned_restore(self) -> None:
+        pins = platform_llamacpp.load_pins()
+        import platform_ollama
+
+        states = [
+            {"runtime": "ollama", "state": "resident", "detail": "Ollama has a resident model", "limitation": "x"},
+            {
+                "runtime": "ollama",
+                "state": "unknown",
+                "detail": "Ollama /api/ps probe failed",
+                "limitation": "Ollama activity is unknown",
+            },
+        ]
+
+        def fake_ollama():
+            return states.pop(0)
+
+        with mock.patch.object(platform_llamacpp, "ollama_activity", side_effect=fake_ollama):
+            with mock.patch.object(
+                platform_llamacpp,
+                "llamacpp_activity",
+                return_value={"runtime": "llamacpp", "state": "inactive", "detail": "", "limitation": ""},
+            ):
+                with mock.patch("platform_ollama.load_pins", return_value={"ollama_model": {"tag": "qwen4"}}):
+                    with mock.patch(
+                        "platform_ollama.unload_model",
+                        side_effect=platform_ollama.OllamaError("Local Ollama API request failed"),
+                    ):
+                        messages = platform_llamacpp.release_owned_residency(pins)
+        self.assertTrue(any("unknown after release" in item for item in messages))
+
     def test_restore_allows_unready_standalone_startup(self) -> None:
         pins = platform_llamacpp.load_pins()
         with mock.patch.object(

@@ -1881,8 +1881,12 @@ def validate_restore(pins: dict[str, Any]) -> list[str]:
 
 def release_owned_residency(pins: dict[str, Any]) -> list[str]:
     messages = ["Releasing owned Ollama residency before restoration"]
-    ollama = ollama_activity()
+    deadline = time.monotonic() + 180
     llamacpp = llamacpp_activity(pins)
+    while llamacpp["state"] in {ACTIVITY_ACTIVE, ACTIVITY_QUEUED} and time.monotonic() < deadline:
+        time.sleep(0.5)
+        llamacpp = llamacpp_activity(pins)
+    ollama = ollama_activity()
     messages.append(f"Ollama activity: {ollama['state']}")
     messages.append(f"llama.cpp activity: {llamacpp['state']}")
     if llamacpp["state"] in {ACTIVITY_ACTIVE, ACTIVITY_QUEUED}:
@@ -1891,11 +1895,21 @@ def release_owned_residency(pins: dict[str, Any]) -> list[str]:
         messages.append("Ollama activity is unknown; owned residency was not released and restoration may recover the failed startup")
         return messages
     if ollama["state"] == ACTIVITY_RESIDENT:
+        from platform_ollama import OllamaError
         from platform_ollama import load_pins as load_ollama_runtime_pins
         from platform_ollama import unload_model
 
         ollama_pins = load_ollama_runtime_pins()
-        unload_model(ollama_pins, str(ollama_pins["ollama_model"]["tag"]))
+        try:
+            unload_model(ollama_pins, str(ollama_pins["ollama_model"]["tag"]))
+        except OllamaError as exc:
+            ollama = ollama_activity()
+            messages.append(f"Owned unload did not complete: {exc}")
+            messages.append(f"Ollama activity after release: {ollama['state']}")
+            if ollama["state"] in {ACTIVITY_UNKNOWN, ACTIVITY_UNAVAILABLE}:
+                messages.append("Ollama activity is unknown after release; restoration may recover the failed startup")
+                return messages
+            raise LlamaCppError(str(exc)) from exc
         messages.append("Released the resident Ollama model after the owned enablement request completed")
         ollama = ollama_activity()
         messages.append(f"Ollama activity after release: {ollama['state']}")
