@@ -111,7 +111,6 @@ jobs:
           CANDIDATE_WINDOWS_OFFLINE: ${{ needs.windows-offline.result }}
           CANDIDATE_LINUX_OFFLINE: ${{ needs.linux-offline.result }}
           CANDIDATE_DEPENDENCY_INTEGRATION: ${{ needs.dependency-integration.result }}
-          CANDIDATE_CANCELLED: ${{ cancelled() }}
           CANDIDATE_OUTPUT_DIR: ${{ runner.temp }}/release-candidate
           GITHUB_TOKEN: ${{ github.token }}
         run: python ops/platform_candidate.py ci-generate --repo . --output-dir "$CANDIDATE_OUTPUT_DIR"
@@ -125,7 +124,6 @@ jobs:
           CANDIDATE_WINDOWS_OFFLINE: ${{ needs.windows-offline.result }}
           CANDIDATE_LINUX_OFFLINE: ${{ needs.linux-offline.result }}
           CANDIDATE_DEPENDENCY_INTEGRATION: ${{ needs.dependency-integration.result }}
-          CANDIDATE_CANCELLED: ${{ cancelled() }}
         run: python ops/platform_candidate.py ci-recheck --repo .
       - name: Attest the candidate bundle and manifest
         id: attest

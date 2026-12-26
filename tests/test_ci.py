@@ -117,6 +117,8 @@ class CiContractTest(unittest.TestCase):
         self.assertIn("needs.dependency-integration.result == 'success'", candidate.get("if", ""))
         self.assertIn("retention-days: 90", text)
         self.assertIn("overwrite: false", text)
+        self.assertNotIn("CANDIDATE_CANCELLED: ${{ cancelled() }}", text)
+        self.assertIn("!cancelled()", candidate.get("if", ""))
         self.assertNotIn("gh release", text)
         self.assertNotIn("packages: write", text)
         self.assertNotIn("artifact-metadata", text)
