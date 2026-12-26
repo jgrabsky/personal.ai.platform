@@ -146,6 +146,17 @@
             daemon_reload: true
           when: not ansible_check_mode
 
+        - name: Recheck runtime activity before applying pending Ollama service changes
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ llamacpp_helper }}"
+              - validate-switch
+              - --profile
+              - "{{ ollama_target_profile }}"
+          changed_when: false
+          when: not ansible_check_mode
+
         - name: Apply pending service changes before validation
           ansible.builtin.meta: flush_handlers
           when: not ansible_check_mode

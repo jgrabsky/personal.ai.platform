@@ -66,6 +66,15 @@
     daemon_reload: true
   when: llamacpp_previous_profile in ['llamacpp-hip', 'llamacpp-vulkan']
 
+- name: Recheck runtime activity before applying pending restoration changes
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ llamacpp_helper }}"
+      - validate-restore
+  changed_when: false
+  when: not ansible_check_mode
+
 - name: Apply pending restoration service changes
   ansible.builtin.meta: flush_handlers
   when: not ansible_check_mode

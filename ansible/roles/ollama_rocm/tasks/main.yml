@@ -84,6 +84,17 @@
     - "{{ ollama_cache_dir }}"
     - "{{ ollama_cache_dir }}/tmp"
 
+- name: Recheck runtime activity before replacing the Ollama runtime
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ llamacpp_helper | default(playbook_dir + '/../../ops/platform_llamacpp.py') }}"
+      - validate-switch
+      - --profile
+      - "{{ ollama_active_profile | default('ollama-rocm') }}"
+  changed_when: false
+  when: not ansible_check_mode
+
 - name: Install the pinned Ollama runtime
   ansible.builtin.command:
     argv:

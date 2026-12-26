@@ -795,10 +795,21 @@ class PlaybookContractTest(unittest.TestCase):
         ):
             text = (ROOT / relative).read_text(encoding="utf-8")
             block = text.split("Activate the requested", 1)[1].split("rescue:", 1)[0]
-            self.assertLess(
-                block.index("Recheck runtime activity after acquiring the mutation lock"),
-                block.index("Mark that the profile transition has started"),
-            )
+        self.assertLess(
+            block.index("Recheck runtime activity after acquiring the mutation lock"),
+            block.index("Mark that the profile transition has started"),
+        )
+        flush_name = (
+            "Apply pending inference service changes"
+            if relative.endswith("switch-inference-profile.yml")
+            else "Apply pending service changes before validation"
+        )
+        recheck_name = (
+            "Recheck runtime activity before applying pending inference service changes"
+            if relative.endswith("switch-inference-profile.yml")
+            else "Recheck runtime activity before applying pending Ollama service changes"
+        )
+        self.assertLess(block.index(recheck_name), block.index(flush_name))
 
     def test_check_mode_discovers_real_rocm_paths(self) -> None:
         manage = (ROOT / "ansible" / "roles" / "llamacpp" / "tasks" / "main.yml").read_text(encoding="utf-8")

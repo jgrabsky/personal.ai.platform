@@ -47,6 +47,15 @@
     state: started
     daemon_reload: true
 
+- name: Recheck runtime activity before applying pending restoration changes
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ llamacpp_helper }}"
+      - validate-restore
+  changed_when: false
+  when: not ansible_check_mode | default(false)
+
 - name: Apply pending Ollama restoration before qualification
   ansible.builtin.meta: flush_handlers
   when: not ansible_check_mode | default(false)
