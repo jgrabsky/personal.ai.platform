@@ -468,6 +468,12 @@ def install_runtime(pins: dict[str, Any], expected: pathlib.Path, check: bool) -
         protect_runtime_tree(staging)
         write_marker(staging, pins)
         target = version_dir(pins)
+        from platform_llamacpp import load_pins as load_llamacpp_pins
+        from platform_llamacpp import read_active_profile
+        from platform_llamacpp import validate_profile_switch
+
+        current_profile = read_active_profile()
+        validate_profile_switch(load_llamacpp_pins(), current_profile)
         if target.exists():
             shutil.rmtree(target)
         staging.rename(target)

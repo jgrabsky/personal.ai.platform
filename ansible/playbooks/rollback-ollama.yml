@@ -69,7 +69,6 @@
       ansible.builtin.systemd:
         name: ollama
         state: stopped
-      failed_when: false
 
     - name: Restore the previous runtime or deactivate the initial install
       ansible.builtin.command:
@@ -92,6 +91,17 @@
         enabled: true
         state: started
         daemon_reload: true
+      when: "'runtime restored' in ollama_rollback.stdout"
+
+    - name: Wait for the restored Ollama listener
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ ollama_helper }}"
+          - validate-runtime
+          - --expected
+          - "{{ ollama_expected_file }}"
+      changed_when: false
       when: "'runtime restored' in ollama_rollback.stdout"
 
     - name: Release the mutation lock

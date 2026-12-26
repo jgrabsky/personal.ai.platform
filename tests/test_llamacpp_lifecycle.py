@@ -776,7 +776,12 @@ class PlaybookContractTest(unittest.TestCase):
         self.assertIn("Require the ordinary Ollama ROCm profile before standalone runtime replacement", manage)
         rollback = (ROOT / "ansible" / "playbooks" / "rollback-ollama.yml").read_text(encoding="utf-8")
         self.assertIn("Start the restored Ollama service", rollback)
+        self.assertIn("Wait for the restored Ollama listener", rollback)
         self.assertIn("Require an Ollama inference profile before runtime rollback", rollback)
+        stop_block = rollback.split("Stop the inference service before runtime rollback", 1)[1].split(
+            "Restore the previous runtime", 1
+        )[0]
+        self.assertNotIn("failed_when: false", stop_block)
         self.assertLess(
             ollama.index("Release owned Ollama residency before restoring the default ROCm profile"),
             ollama.index("Restore the default ROCm profile"),
