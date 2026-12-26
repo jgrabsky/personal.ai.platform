@@ -7,5 +7,5 @@
       - --profile
       - "{{ llamacpp_record_profile }}"
   register: llamacpp_profile_record
-  changed_when: "'CHANGED' in llamacpp_profile_record.stdout"
+  changed_when: llamacpp_profile_record.stdout is match('^CHANGED ')
   when: not ansible_check_mode | default(false)

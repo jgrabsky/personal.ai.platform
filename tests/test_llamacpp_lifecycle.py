@@ -849,7 +849,8 @@ class PlaybookContractTest(unittest.TestCase):
         self.assertIn("Stop llama.cpp before starting Ollama", switch)
         record = (ROOT / "ansible" / "playbooks" / "record-inference-profile.yml").read_text(encoding="utf-8")
         self.assertIn("record-profile", record)
-        self.assertIn("'CHANGED' in llamacpp_profile_record.stdout", record)
+        self.assertIn("llamacpp_profile_record.stdout is match('^CHANGED ')", record)
+        self.assertNotIn("'CHANGED' in llamacpp_profile_record.stdout", record)
         self.assertNotIn("changed_when: false", record)
 
     def test_refused_activity_recheck_does_not_mark_transition_started(self) -> None:
@@ -918,7 +919,9 @@ class PlaybookContractTest(unittest.TestCase):
         record = (ROOT / "ansible" / "playbooks" / "record-inference-profile.yml").read_text(encoding="utf-8")
         self.assertIn("record-inference-profile.yml", manage)
         self.assertIn("record-inference-profile.yml", role)
-        self.assertIn("'CHANGED' in llamacpp_profile_record.stdout", record)
+        self.assertIn("llamacpp_profile_record.stdout is match('^CHANGED ')", record)
+        self.assertFalse("UNCHANGED ollama-rocm".startswith("CHANGED "))
+        self.assertTrue("CHANGED ollama-rocm".startswith("CHANGED "))
         validate = (ROOT / "ansible" / "playbooks" / "validate-ollama.yml").read_text(encoding="utf-8")
         self.assertIn("changed_when: false", validate.split("Query the local API version", 1)[1].split("Require the pinned API version", 1)[0])
 
@@ -934,6 +937,8 @@ class ProfileMarkerIdempotenceTest(unittest.TestCase):
             inode = path.stat().st_ino
             second = platform_llamacpp.record_active_profile("ollama-rocm", path)
             self.assertEqual(second, "UNCHANGED ollama-rocm")
+            self.assertFalse(second.startswith("CHANGED "))
+            self.assertTrue(first.startswith("CHANGED "))
             self.assertEqual(path.read_bytes(), before)
             self.assertEqual(path.stat().st_mtime_ns, mtime)
             self.assertEqual(path.stat().st_ino, inode)
