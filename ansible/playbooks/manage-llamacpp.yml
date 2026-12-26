@@ -27,6 +27,23 @@
     - name: Acquire the mutation lock
       ansible.builtin.include_tasks: acquire-mutation-lock.yml
 
+    - name: Read the current inference profile before replacing the standalone runtime
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ playbook_dir }}/../../ops/platform_llamacpp.py"
+          - active-profile
+      register: llamacpp_manage_profile
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: Require the ordinary Ollama ROCm profile before standalone runtime replacement
+      ansible.builtin.assert:
+        that:
+          - llamacpp_manage_profile.stdout | trim == "ollama-rocm"
+        fail_msg: Standalone runtime replacement must start from the Ollama ROCm profile.
+      when: not ansible_check_mode
+
     - name: Assess runtime activity before replacing the standalone runtime
       ansible.builtin.command:
         argv:

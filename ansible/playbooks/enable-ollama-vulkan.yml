@@ -16,6 +16,7 @@
     llamacpp_helper: "{{ playbook_dir }}/../../ops/platform_llamacpp.py"
     platform_mutation_lock_token: enable-ollama-vulkan
     platform_transition_started: false
+    platform_owned_model_loaded: false
   tasks:
     - name: Confirm privilege escalation
       ansible.builtin.command:
@@ -120,6 +121,10 @@
         - name: Show Vulkan prerequisite validation
           ansible.builtin.debug:
             var: ollama_vulkan_env.stdout_lines
+
+        - name: Record that this enablement is about to load the approved model
+          ansible.builtin.set_fact:
+            platform_owned_model_loaded: true
 
         - name: Qualify the current ROCm profile
           ansible.builtin.command:
@@ -241,7 +246,9 @@
               - "{{ llamacpp_helper }}"
               - release-owned-residency
           changed_when: false
-          when: platform_transition_started | bool
+          when:
+            - platform_transition_started | bool
+            - platform_owned_model_loaded | bool
 
         - name: Wait until runtime activity is idle before restoring ROCm after failure
           ansible.builtin.command:
@@ -296,7 +303,9 @@
               - "{{ llamacpp_helper }}"
               - release-owned-residency
           changed_when: false
-          when: platform_transition_started | bool
+          when:
+            - platform_transition_started | bool
+            - platform_owned_model_loaded | bool
 
         - name: Wait until runtime activity is idle before restoring the default ROCm profile
           ansible.builtin.command:

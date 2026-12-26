@@ -1022,6 +1022,21 @@ def ollama_activity() -> dict[str, Any]:
     }
 
 
+def llamacpp_health_ready(pins: dict[str, Any]) -> bool:
+    try:
+        status, raw = api_request(pins, "/health", timeout=5)
+        validate_health_response(status, raw)
+        return True
+    except LlamaCppError:
+        return False
+
+
+def llamacpp_unknown_allows_restore(pins: dict[str, Any]) -> bool:
+    if not service_active("llamacpp"):
+        return True
+    return not llamacpp_health_ready(pins)
+
+
 def llamacpp_activity(pins: dict[str, Any]) -> dict[str, Any]:
     if not service_active("llamacpp"):
         return {
@@ -1030,13 +1045,21 @@ def llamacpp_activity(pins: dict[str, Any]) -> dict[str, Any]:
             "detail": "Standalone llama.cpp service is inactive",
             "limitation": "",
         }
-    try:
-        payload = api_json(pins, "/slots", timeout=5)
-    except LlamaCppError as exc:
+    last_error = "llama.cpp /slots probe failed"
+    payload: Any = None
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        try:
+            payload = api_json(pins, "/slots", timeout=5)
+            break
+        except LlamaCppError as exc:
+            last_error = f"llama.cpp /slots probe failed: {exc}"
+            time.sleep(0.5)
+    else:
         return {
             "runtime": "llamacpp",
             "state": ACTIVITY_UNKNOWN,
-            "detail": f"llama.cpp /slots probe failed: {exc}",
+            "detail": last_error,
             "limitation": "llama.cpp activity is unknown",
         }
     if not isinstance(payload, list):
@@ -1837,12 +1860,10 @@ def wait_until_idle(pins: dict[str, Any], timeout_s: float = 30) -> list[str]:
     while time.monotonic() < deadline:
         ollama = ollama_activity()
         llamacpp = llamacpp_activity(pins)
-        llamacpp_ready_for_restore = llamacpp["state"] in {
-            ACTIVITY_INACTIVE,
-            ACTIVITY_IDLE,
-            ACTIVITY_UNKNOWN,
-            ACTIVITY_UNAVAILABLE,
-        }
+        llamacpp_ready_for_restore = llamacpp["state"] in {ACTIVITY_INACTIVE, ACTIVITY_IDLE} or (
+            llamacpp["state"] in {ACTIVITY_UNKNOWN, ACTIVITY_UNAVAILABLE}
+            and llamacpp_unknown_allows_restore(pins)
+        )
         ollama_ready_for_restore = ollama["state"] in {
             ACTIVITY_INACTIVE,
             ACTIVITY_IDLE,
@@ -1870,6 +1891,11 @@ def validate_restore(pins: dict[str, Any]) -> list[str]:
     if llamacpp["state"] in {ACTIVITY_ACTIVE, ACTIVITY_QUEUED}:
         refuse_if_disruptive(llamacpp, "restore the previous runtime")
     if llamacpp["state"] in {ACTIVITY_UNKNOWN, ACTIVITY_UNAVAILABLE}:
+        if not llamacpp_unknown_allows_restore(pins):
+            raise LlamaCppError(
+                "Refusing to restore while llama.cpp is healthy and activity is unknown: "
+                + str(llamacpp["detail"])
+            )
         messages.append("Standalone runtime is unhealthy or unready; restoration may stop the failed startup")
     if ollama["state"] in {ACTIVITY_ACTIVE, ACTIVITY_QUEUED, ACTIVITY_RESIDENT}:
         refuse_if_disruptive(ollama, "restore Ollama")
@@ -1883,7 +1909,13 @@ def release_owned_residency(pins: dict[str, Any]) -> list[str]:
     messages = ["Releasing owned Ollama residency before restoration"]
     deadline = time.monotonic() + 180
     llamacpp = llamacpp_activity(pins)
-    while llamacpp["state"] in {ACTIVITY_ACTIVE, ACTIVITY_QUEUED} and time.monotonic() < deadline:
+    while time.monotonic() < deadline:
+        busy = llamacpp["state"] in {ACTIVITY_ACTIVE, ACTIVITY_QUEUED}
+        unknown_busy = llamacpp["state"] in {ACTIVITY_UNKNOWN, ACTIVITY_UNAVAILABLE} and not llamacpp_unknown_allows_restore(
+            pins
+        )
+        if not busy and not unknown_busy:
+            break
         time.sleep(0.5)
         llamacpp = llamacpp_activity(pins)
     ollama = ollama_activity()
@@ -1891,6 +1923,11 @@ def release_owned_residency(pins: dict[str, Any]) -> list[str]:
     messages.append(f"llama.cpp activity: {llamacpp['state']}")
     if llamacpp["state"] in {ACTIVITY_ACTIVE, ACTIVITY_QUEUED}:
         refuse_if_disruptive(llamacpp, "release owned Ollama residency")
+    if llamacpp["state"] in {ACTIVITY_UNKNOWN, ACTIVITY_UNAVAILABLE} and not llamacpp_unknown_allows_restore(pins):
+        raise LlamaCppError(
+            "Refusing to release owned residency while llama.cpp is healthy and activity is unknown: "
+            + str(llamacpp["detail"])
+        )
     if ollama["state"] in {ACTIVITY_UNKNOWN, ACTIVITY_UNAVAILABLE}:
         messages.append("Ollama activity is unknown; owned residency was not released and restoration may recover the failed startup")
         return messages

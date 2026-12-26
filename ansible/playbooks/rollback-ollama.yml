@@ -71,5 +71,13 @@
       ansible.builtin.debug:
         var: ollama_rollback.stdout
 
+    - name: Start the restored Ollama service
+      ansible.builtin.systemd:
+        name: ollama
+        enabled: true
+        state: started
+        daemon_reload: true
+      when: "'runtime restored' in ollama_rollback.stdout"
+
     - name: Release the mutation lock
       ansible.builtin.include_tasks: release-mutation-lock.yml

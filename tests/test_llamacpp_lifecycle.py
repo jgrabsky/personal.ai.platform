@@ -583,8 +583,30 @@ class JournalBindingTest(unittest.TestCase):
                     "limitation": "llama.cpp activity is unknown",
                 },
             ):
-                messages = platform_llamacpp.validate_restore(pins)
+                with mock.patch.object(platform_llamacpp, "llamacpp_unknown_allows_restore", return_value=True):
+                    messages = platform_llamacpp.validate_restore(pins)
         self.assertTrue(any("failed startup" in item for item in messages))
+
+    def test_restore_refuses_unknown_activity_while_llamacpp_is_healthy(self) -> None:
+        pins = platform_llamacpp.load_pins()
+        with mock.patch.object(
+            platform_llamacpp,
+            "ollama_activity",
+            return_value={"runtime": "ollama", "state": "inactive", "detail": "Ollama service is inactive", "limitation": ""},
+        ):
+            with mock.patch.object(
+                platform_llamacpp,
+                "llamacpp_activity",
+                return_value={
+                    "runtime": "llamacpp",
+                    "state": "unknown",
+                    "detail": "llama.cpp /slots probe failed",
+                    "limitation": "llama.cpp activity is unknown",
+                },
+            ):
+                with mock.patch.object(platform_llamacpp, "llamacpp_unknown_allows_restore", return_value=False):
+                    with self.assertRaises(platform_llamacpp.LlamaCppError):
+                        platform_llamacpp.validate_restore(pins)
 
     def test_wait_idle_allows_unready_standalone_startup(self) -> None:
         pins = platform_llamacpp.load_pins()
@@ -603,7 +625,8 @@ class JournalBindingTest(unittest.TestCase):
                     "limitation": "",
                 },
             ):
-                messages = platform_llamacpp.wait_until_idle(pins, timeout_s=1)
+                with mock.patch.object(platform_llamacpp, "llamacpp_unknown_allows_restore", return_value=True):
+                    messages = platform_llamacpp.wait_until_idle(pins, timeout_s=1)
         self.assertTrue(any("idle enough" in item for item in messages))
 
     def test_restore_refuses_resident_ollama(self) -> None:
@@ -738,7 +761,13 @@ class PlaybookContractTest(unittest.TestCase):
             ollama.index("Run Vulkan enablement and restore the ROCm profile"),
         )
         self.assertIn("release-owned-residency", enable)
+        self.assertIn("platform_owned_model_loaded", enable)
         self.assertIn("release-owned-residency", ollama)
+        self.assertIn("platform_owned_model_loaded", ollama)
+        manage = (ROOT / "ansible" / "playbooks" / "manage-llamacpp.yml").read_text(encoding="utf-8")
+        self.assertIn("Require the ordinary Ollama ROCm profile before standalone runtime replacement", manage)
+        rollback = (ROOT / "ansible" / "playbooks" / "rollback-ollama.yml").read_text(encoding="utf-8")
+        self.assertIn("Start the restored Ollama service", rollback)
         self.assertLess(
             ollama.index("Release owned Ollama residency before restoring the default ROCm profile"),
             ollama.index("Restore the default ROCm profile"),
