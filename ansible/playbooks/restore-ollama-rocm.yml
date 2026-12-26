@@ -1,4 +1,15 @@
-- name: Assess standalone activity before restoration
+- name: Wait for runtime activity to become idle before restoration
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ llamacpp_helper }}"
+      - wait-idle
+      - --timeout
+      - "30"
+  changed_when: false
+  when: not ansible_check_mode | default(false)
+
+- name: Assess runtime activity before restoration
   ansible.builtin.command:
     argv:
       - "{{ ansible_playbook_python }}"

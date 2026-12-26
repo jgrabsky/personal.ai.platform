@@ -1822,6 +1822,27 @@ def prepare_owned_switch(pins: dict[str, Any], target: str) -> list[str]:
     return messages
 
 
+def wait_until_idle(pins: dict[str, Any], timeout_s: float = 30) -> list[str]:
+    deadline = time.monotonic() + timeout_s
+    last = "runtime activity did not become idle"
+    while time.monotonic() < deadline:
+        ollama = ollama_activity()
+        llamacpp = llamacpp_activity(pins)
+        if llamacpp["state"] in {ACTIVITY_INACTIVE, ACTIVITY_IDLE} and ollama["state"] in {
+            ACTIVITY_INACTIVE,
+            ACTIVITY_IDLE,
+            ACTIVITY_RESIDENT,
+        }:
+            return [
+                f"Ollama activity: {ollama['state']}",
+                f"llama.cpp activity: {llamacpp['state']}",
+                "Runtime activity is idle enough for restoration",
+            ]
+        last = f"Ollama {ollama['state']}; llama.cpp {llamacpp['state']}"
+        time.sleep(0.5)
+    raise LlamaCppError("Runtime did not become idle before restoration: " + last)
+
+
 def validate_restore(pins: dict[str, Any]) -> list[str]:
     ollama = ollama_activity()
     llamacpp = llamacpp_activity(pins)
@@ -1969,6 +1990,8 @@ def main(argv: list[str] | None = None) -> int:
     owned = sub.add_parser("prepare-owned-switch")
     owned.add_argument("--profile", required=True, choices=ALLOWED_PROFILES)
     sub.add_parser("validate-restore")
+    idle_wait = sub.add_parser("wait-idle")
+    idle_wait.add_argument("--timeout", type=float, default=30)
     sub.add_parser("verify-consistency")
     sub.add_parser("disk-usage")
     args = parser.parse_args(argv)
@@ -2052,6 +2075,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "validate-restore":
             for message in validate_restore(pins):
+                print(message)
+            return 0
+        if args.command == "wait-idle":
+            for message in wait_until_idle(pins, args.timeout):
                 print(message)
             return 0
         if args.command == "verify-consistency":

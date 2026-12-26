@@ -100,12 +100,23 @@ def acquire_lock(
         existing = read_lock(path)
         if existing:
             if existing.get("incomplete"):
-                last_holder = "incomplete lock publication"
-                if time.monotonic() >= deadline:
-                    raise LockError(
-                        "Platform mutation lock is held by another operation: " + last_holder
-                    )
-                time.sleep(0.1)
+                age_s = time.time() - path.stat().st_mtime if path.exists() else 0
+                if age_s < 5:
+                    last_holder = "incomplete lock publication"
+                    if time.monotonic() >= deadline:
+                        raise LockError(
+                            "Platform mutation lock is held by another operation: " + last_holder
+                        )
+                    time.sleep(0.1)
+                    continue
+                stale = directory / f"mutation.stale.{os.getpid()}.{time.monotonic_ns()}"
+                try:
+                    path.rename(stale)
+                    stale.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    pass
                 continue
             holder_pid = int(existing.get("holder_pid") or 0)
             existing_owner = int(existing.get("owner_pid") or 0)
@@ -126,9 +137,13 @@ def acquire_lock(
                 continue
             confirmed = read_lock(path)
             if confirmed == existing:
+                stale = directory / f"mutation.stale.{os.getpid()}.{time.monotonic_ns()}"
                 try:
-                    path.unlink()
+                    path.rename(stale)
+                    stale.unlink()
                 except FileNotFoundError:
+                    pass
+                except OSError:
                     pass
             continue
         payload = {
