@@ -125,13 +125,28 @@
           ansible.builtin.set_fact:
             platform_transition_started: true
 
+        - name: Check whether the standalone unit is loaded before stopping it
+          ansible.builtin.command:
+            argv:
+              - systemctl
+              - show
+              - -p
+              - LoadState
+              - --value
+              - llamacpp
+          register: llamacpp_switch_unit_load_state
+          changed_when: false
+          failed_when: false
+          when: not ansible_check_mode
+
         - name: Stop llama.cpp before starting Ollama
           ansible.builtin.systemd:
             name: llamacpp
             enabled: false
             state: stopped
-          failed_when: false
-          when: not ansible_check_mode
+          when:
+            - not ansible_check_mode
+            - llamacpp_switch_unit_load_state.stdout | trim == "loaded"
 
         - name: Apply the requested backend profile
           ansible.builtin.include_role:

@@ -110,10 +110,6 @@
           changed_when: false
           when: not ansible_check_mode
 
-        - name: Mark that the profile transition has started
-          ansible.builtin.set_fact:
-            platform_transition_started: true
-
         - name: Recheck runtime activity before switching standalone backends
           ansible.builtin.command:
             argv:
@@ -127,6 +123,10 @@
             - llamacpp_target_profile in ['llamacpp-hip', 'llamacpp-vulkan']
             - not ansible_check_mode
 
+        - name: Mark that the profile transition has started
+          ansible.builtin.set_fact:
+            platform_transition_started: true
+
         - name: Stop Ollama before starting standalone llama.cpp
           ansible.builtin.systemd:
             name: ollama
@@ -135,15 +135,31 @@
             - llamacpp_target_profile in ['llamacpp-hip', 'llamacpp-vulkan']
             - not ansible_check_mode
 
+        - name: Check whether the standalone unit is loaded before stopping it
+          ansible.builtin.command:
+            argv:
+              - systemctl
+              - show
+              - -p
+              - LoadState
+              - --value
+              - llamacpp
+          register: llamacpp_switch_unit_load_state
+          changed_when: false
+          failed_when: false
+          when:
+            - llamacpp_target_profile in ['ollama-rocm', 'ollama-vulkan']
+            - not ansible_check_mode
+
         - name: Stop llama.cpp before starting Ollama
           ansible.builtin.systemd:
             name: llamacpp
             enabled: false
             state: stopped
-          failed_when: false
           when:
             - llamacpp_target_profile in ['ollama-rocm', 'ollama-vulkan']
             - not ansible_check_mode
+            - llamacpp_switch_unit_load_state.stdout | trim == "loaded"
 
         - name: Apply an Ollama backend profile
           ansible.builtin.include_role:

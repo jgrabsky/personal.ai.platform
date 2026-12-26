@@ -810,6 +810,11 @@ class PlaybookContractTest(unittest.TestCase):
                 block.index("Recheck runtime activity after acquiring the mutation lock"),
                 block.index("Mark that the profile transition has started"),
             )
+            if relative.endswith("switch-inference-profile.yml"):
+                self.assertLess(
+                    block.index("Recheck runtime activity before switching standalone backends"),
+                    block.index("Mark that the profile transition has started"),
+                )
             flush_name = (
                 "Apply pending inference service changes"
                 if relative.endswith("switch-inference-profile.yml")

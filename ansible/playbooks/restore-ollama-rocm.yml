@@ -26,12 +26,25 @@
   ansible.builtin.meta: flush_handlers
   when: not ansible_check_mode | default(false)
 
+- name: Check whether the standalone unit is loaded before restoration stop
+  ansible.builtin.command:
+    argv:
+      - systemctl
+      - show
+      - -p
+      - LoadState
+      - --value
+      - llamacpp
+  register: llamacpp_restore_unit_load_state
+  changed_when: false
+  failed_when: false
+
 - name: Stop the standalone runtime
   ansible.builtin.systemd:
     name: llamacpp
     enabled: false
     state: stopped
-  failed_when: false
+  when: llamacpp_restore_unit_load_state.stdout | trim == "loaded"
 
 - name: Restore the Ollama ROCm profile
   ansible.builtin.include_role:
