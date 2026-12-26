@@ -952,16 +952,25 @@ def ollama_activity() -> dict[str, Any]:
             "detail": "Ollama service is inactive",
             "limitation": "",
         }
-    try:
-        request = urllib.request.Request("http://127.0.0.1:11434/api/ps")
-        with urllib.request.urlopen(request, timeout=5) as response:
-            status = getattr(response, "status", 200)
-            raw = response.read().decode("utf-8")
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    last_error = "Ollama activity probe failed"
+    status = 0
+    raw = ""
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        try:
+            request = urllib.request.Request("http://127.0.0.1:11434/api/ps")
+            with urllib.request.urlopen(request, timeout=5) as response:
+                status = getattr(response, "status", 200)
+                raw = response.read().decode("utf-8")
+            break
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last_error = f"Ollama activity probe failed: {exc}"
+            time.sleep(0.5)
+    else:
         return {
             "runtime": "ollama",
             "state": ACTIVITY_UNKNOWN,
-            "detail": f"Ollama activity probe failed: {exc}",
+            "detail": last_error,
             "limitation": "Ollama activity is unknown",
         }
     if status != 200:
