@@ -719,6 +719,51 @@ def llamacpp_can_read(user: str, path: pathlib.Path) -> bool:
     return access.returncode == 0
 
 
+def mode_bits(path: pathlib.Path) -> int:
+    return path.stat().st_mode & 0o777
+
+
+def default_acl_closed(path: pathlib.Path) -> bool:
+    result = run(["getfacl", "-d", "-p", str(path)])
+    return result.returncode == 0 and "other::---" in result.stdout
+
+
+def exposure_matches(
+    pins: dict[str, Any],
+    weight: pathlib.Path,
+    model_dir: pathlib.Path,
+    link: pathlib.Path,
+    store: pathlib.Path,
+) -> bool:
+    user = str(pins["llamacpp_user"])
+    if not model_dir.is_dir() or model_dir.stat().st_uid != 0:
+        return False
+    if model_dir.stat().st_gid != llamacpp_group_id(pins) or mode_bits(model_dir) != 0o750:
+        return False
+    if not link.is_symlink() or pathlib.Path(os.readlink(link)) != weight:
+        return False
+    manifests = store / "manifests"
+    blobs = weight.parent
+    if mode_bits(store) != 0o750 or mode_bits(manifests) != 0o750 or mode_bits(blobs) != 0o750:
+        return False
+    if not default_acl_closed(blobs):
+        return False
+    for entry in blobs.iterdir():
+        if entry.is_file() and not entry.is_symlink() and mode_bits(entry) != 0o640:
+            return False
+    if not llamacpp_can_read(user, link):
+        return False
+    if any(llamacpp_can_list(user, path) for path in (store, manifests, blobs)):
+        return False
+    projector = ollama_blob_path(str(pins["llamacpp_model"]["projector_sha256"]))
+    if projector.is_file() and llamacpp_can_read(user, projector):
+        return False
+    for entry in blobs.iterdir():
+        if entry.is_file() and not entry.is_symlink() and entry != weight and llamacpp_can_read(user, entry):
+            return False
+    return True
+
+
 def expose_model(pins: dict[str, Any]) -> str:
     verify_model(pins)
     model = pins["llamacpp_model"]
@@ -727,6 +772,7 @@ def expose_model(pins: dict[str, Any]) -> str:
     link = pathlib.Path(str(pins["llamacpp_model_link"]))
     store = pathlib.Path(str(load_ollama_pins()["ollama_models_dir"]))
     model_dir.mkdir(parents=True, exist_ok=True)
+    already = exposure_matches(pins, weight, model_dir, link, store)
     os.chown(model_dir, 0, llamacpp_group_id(pins))
     os.chmod(model_dir, 0o750)
     for parent in (
@@ -739,9 +785,10 @@ def expose_model(pins: dict[str, Any]) -> str:
     require_acl(weight, f"u:{pins['llamacpp_user']}:r")
     restrict_ollama_store(store, weight)
     require_acl(weight, f"u:{pins['llamacpp_user']}:r")
-    if link.exists() or link.is_symlink():
-        link.unlink()
-    link.symlink_to(weight)
+    if not (link.is_symlink() and pathlib.Path(os.readlink(link)) == weight):
+        if link.exists() or link.is_symlink():
+            link.unlink()
+        link.symlink_to(weight)
     os.lchown(link, 0, 0)
     access = run(["runuser", "-u", str(pins["llamacpp_user"]), "--", "test", "-r", str(link)])
     if access.returncode != 0:
@@ -758,6 +805,8 @@ def expose_model(pins: dict[str, Any]) -> str:
     for entry in weight.parent.iterdir():
         if entry.is_file() and not entry.is_symlink() and entry != weight and llamacpp_can_read(user, entry):
             raise LlamaCppError("llama.cpp identity can read an unapproved Ollama blob")
+    if already:
+        return "OK approved GGUF already exposed read-only"
     return "CHANGED approved GGUF exposed read-only"
 
 

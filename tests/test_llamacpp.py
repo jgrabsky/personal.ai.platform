@@ -187,6 +187,8 @@ class ClassificationTest(unittest.TestCase):
         self.assertIn('require_default_acl(blobs, "u::rw,g::r,o::---")', helper)
         self.assertIn("llama.cpp identity can read the projector blob", helper)
         self.assertIn("llama.cpp identity can read an unapproved Ollama blob", helper)
+        self.assertIn("OK approved GGUF already exposed read-only", helper)
+        self.assertIn("def exposure_matches", helper)
         self.assertIn('store / "manifests"', helper)
         self.assertIn("weight.parent", helper)
 
