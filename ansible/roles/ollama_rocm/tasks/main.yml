@@ -140,14 +140,6 @@
 - name: Apply the default ROCm backend profile
   ansible.builtin.include_tasks: profile.yml
 
-- name: Enable and start the Ollama service
-  ansible.builtin.systemd:
-    name: ollama
-    enabled: true
-    state: started
-    daemon_reload: true
-  when: not ansible_check_mode
-
 - name: Recheck runtime activity before restarting Ollama
   ansible.builtin.command:
     argv:
@@ -157,6 +149,14 @@
       - --profile
       - "{{ ollama_active_profile | default('ollama-rocm') }}"
   changed_when: false
+  when: not ansible_check_mode
+
+- name: Enable and start the Ollama service
+  ansible.builtin.systemd:
+    name: ollama
+    enabled: true
+    state: started
+    daemon_reload: true
   when: not ansible_check_mode
 
 - name: Apply pending service changes before validation
