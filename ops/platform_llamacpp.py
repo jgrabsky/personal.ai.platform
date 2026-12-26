@@ -1837,7 +1837,6 @@ def wait_until_idle(pins: dict[str, Any], timeout_s: float = 30) -> list[str]:
         ollama_ready_for_restore = ollama["state"] in {
             ACTIVITY_INACTIVE,
             ACTIVITY_IDLE,
-            ACTIVITY_RESIDENT,
             ACTIVITY_UNKNOWN,
             ACTIVITY_UNAVAILABLE,
         }
