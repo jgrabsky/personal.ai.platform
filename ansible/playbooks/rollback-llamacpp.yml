@@ -60,7 +60,13 @@
           - llamacpp
       register: llamacpp_unit_load_state
       changed_when: false
-      failed_when: false
+
+    - name: Require a definite standalone unit load state before rollback
+      ansible.builtin.assert:
+        that:
+          - llamacpp_unit_load_state.rc == 0
+          - llamacpp_unit_load_state.stdout | trim in ['loaded', 'not-found']
+        fail_msg: Unable to determine whether the standalone unit is loaded.
 
     - name: Stop the standalone runtime before rollback
       ansible.builtin.systemd:

@@ -146,7 +146,16 @@
               - llamacpp
           register: llamacpp_switch_unit_load_state
           changed_when: false
-          failed_when: false
+          when:
+            - llamacpp_target_profile in ['ollama-rocm', 'ollama-vulkan']
+            - not ansible_check_mode
+
+        - name: Require a definite standalone unit load state before the Ollama switch
+          ansible.builtin.assert:
+            that:
+              - llamacpp_switch_unit_load_state.rc == 0
+              - llamacpp_switch_unit_load_state.stdout | trim in ['loaded', 'not-found']
+            fail_msg: Unable to determine whether the standalone unit is loaded.
           when:
             - llamacpp_target_profile in ['ollama-rocm', 'ollama-vulkan']
             - not ansible_check_mode

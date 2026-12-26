@@ -473,7 +473,10 @@ def install_runtime(pins: dict[str, Any], expected: pathlib.Path, check: bool) -
 
         validate_profile_switch(load_llamacpp_pins(), "ollama-rocm")
         loaded = run(["systemctl", "show", "-p", "LoadState", "--value", "ollama"])
-        if (loaded.stdout or "").strip() == "loaded":
+        load_state = (loaded.stdout or "").strip()
+        if loaded.returncode != 0 or load_state not in {"loaded", "not-found"}:
+            raise OllamaError(loaded.stderr.strip() or "Unable to determine whether the Ollama unit is loaded")
+        if load_state == "loaded":
             stop = run(["systemctl", "stop", "ollama"])
             if stop.returncode != 0:
                 raise OllamaError(stop.stderr.strip() or "Unable to stop Ollama before runtime replacement")

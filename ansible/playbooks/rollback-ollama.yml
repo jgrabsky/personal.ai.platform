@@ -76,7 +76,13 @@
           - ollama
       register: ollama_unit_load_state
       changed_when: false
-      failed_when: false
+
+    - name: Require a definite Ollama unit load state before rollback
+      ansible.builtin.assert:
+        that:
+          - ollama_unit_load_state.rc == 0
+          - ollama_unit_load_state.stdout | trim in ['loaded', 'not-found']
+        fail_msg: Unable to determine whether the Ollama unit is loaded.
 
     - name: Stop the inference service before runtime rollback
       ansible.builtin.systemd:
