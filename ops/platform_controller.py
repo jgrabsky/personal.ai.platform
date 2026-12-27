@@ -1,0 +1,863 @@
+#!/usr/bin/env python3
+"""Verification-only host controller for one bounded release cycle.
+
+This module discovers, verifies and stages a published release. It does not
+deploy, execute candidate code, acquire the mutation lock or advance
+authoritative production replay state.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import pathlib
+import sys
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Mapping
+
+OPS_DIR = pathlib.Path(__file__).resolve().parent
+if str(OPS_DIR) not in sys.path:
+    sys.path.insert(0, str(OPS_DIR))
+
+import platform_authorization
+import platform_candidate
+import platform_consumer
+import platform_promotion
+import platform_provenance
+import platform_release
+
+
+CONTROLLER_SCHEMA_VERSION = 1
+CACHE_SCHEMA_VERSION = 1
+STAGING_SCHEMA_VERSION = 1
+MAX_CACHE_BYTES = 1024 * 1024
+MAX_STAGING_RECORD_BYTES = 64 * 1024
+MAX_CACHE_RELEASES = platform_consumer.MAX_PAGES * platform_consumer.PER_PAGE
+MAX_BACKOFF_S = 3600
+MIN_BACKOFF_S = 60
+CLOCK_SKEW = platform_authorization.MAX_CLOCK_SKEW
+CACHE_FILENAME = "discovery-cache.json"
+STAGING_RECORD_FILENAME = "staging-record.json"
+STAGING_DIRNAME = "staging"
+SUCCESS_MARKER_NAME = "verified.ok"
+
+OUTCOME_NONE = "no-eligible-release"
+OUTCOME_VERIFIED = "verification-completed"
+OUTCOME_REVALIDATED = "previously-verified"
+OUTCOME_DEFERRED = "deferred"
+OUTCOME_REJECTED = "rejected"
+OUTCOME_INVALID_STATE = "invalid-local-state"
+OUTCOME_FAILURE = "controller-failure"
+
+EXIT_OK = 0
+EXIT_FAILED = 1
+EXIT_DEFERRED = 2
+
+CLOCK_RELIABLE = "reliable"
+CLOCK_UNRELIABLE = "unreliable"
+CLOCK_UNKNOWN = "unknown"
+CLOCK_STATUSES = (CLOCK_RELIABLE, CLOCK_UNRELIABLE, CLOCK_UNKNOWN)
+
+CACHE_FIELDS = {
+    "schema_version",
+    "repository",
+    "repository_id",
+    "repository_verified",
+    "url",
+    "etag",
+    "releases",
+    "complete",
+    "pages",
+    "cached_at",
+    "rate_limit_remaining",
+    "rate_limit_reset",
+    "retry_after",
+    "consecutive_failures",
+    "next_eligible_at",
+    "last_clock_at",
+}
+STAGING_FIELDS = {
+    "schema_version",
+    "approval_id",
+    "sequence",
+    "release_tag",
+    "source_commit",
+    "staged_digests",
+}
+
+
+class ControllerError(Exception):
+    """Raised when the verification controller fails closed."""
+
+
+@dataclass(frozen=True)
+class ClockHealth:
+    """Independently supplied clock health. Availability of a timestamp is not enough."""
+
+    status: str
+    now: datetime | None = None
+
+
+def utc_timestamp(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def expected_releases_url() -> str:
+    return (
+        f"{platform_consumer.API_ROOT}/repos/"
+        f"{platform_authorization.EXPECTED_REPOSITORY}/releases"
+        f"?per_page={platform_consumer.PER_PAGE}&page=1"
+    )
+
+
+def outcome_exit_code(outcome: str) -> int:
+    if outcome in {OUTCOME_NONE, OUTCOME_VERIFIED, OUTCOME_REVALIDATED}:
+        return EXIT_OK
+    if outcome == OUTCOME_DEFERRED:
+        return EXIT_DEFERRED
+    return EXIT_FAILED
+
+
+def sanitize_reason(value: object) -> str:
+    return platform_release.sanitize_display(value)
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    payload: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in payload:
+            raise ControllerError("Persisted controller metadata is corrupted")
+        payload[key] = value
+    return payload
+
+
+def _require_directory(path: pathlib.Path, label: str) -> None:
+    if path.is_symlink() or not path.is_dir():
+        raise ControllerError(f"{label} is missing or unsafe")
+
+
+def _require_regular_file(path: pathlib.Path, label: str) -> None:
+    if not path.is_file() or path.is_symlink():
+        raise ControllerError(f"{label} is missing or unsafe")
+
+
+def write_bytes_atomic(path: pathlib.Path, payload: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    try:
+        temporary.write_bytes(payload)
+        temporary.replace(path)
+    except OSError:
+        if temporary.exists() and not temporary.is_symlink():
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def evaluate_clock_health(
+    health: ClockHealth,
+    *,
+    last_clock_at: datetime | None = None,
+) -> platform_authorization.TrustedClock:
+    if health.status not in CLOCK_STATUSES:
+        raise ControllerError("Clock health status is invalid")
+    if health.status != CLOCK_RELIABLE or health.now is None or health.now.tzinfo is None:
+        now = health.now if health.now is not None and health.now.tzinfo is not None else datetime.now(timezone.utc)
+        return platform_authorization.TrustedClock(now=now, reliable=False)
+    now = health.now.astimezone(timezone.utc)
+    if last_clock_at is not None:
+        previous = last_clock_at.astimezone(timezone.utc)
+        if now + CLOCK_SKEW < previous:
+            return platform_authorization.TrustedClock(now=now, reliable=False)
+    return platform_authorization.TrustedClock(now=now, reliable=True)
+
+
+def _parse_optional_timestamp(value: object, label: str) -> datetime | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ControllerError(f"{label} is invalid")
+    return platform_authorization.parse_utc_timestamp(value, label)
+
+
+def empty_cache() -> dict[str, Any]:
+    return {
+        "schema_version": CACHE_SCHEMA_VERSION,
+        "repository": platform_authorization.EXPECTED_REPOSITORY,
+        "repository_id": platform_authorization.EXPECTED_REPOSITORY_ID,
+        "repository_verified": False,
+        "url": expected_releases_url(),
+        "etag": None,
+        "releases": [],
+        "complete": False,
+        "pages": 0,
+        "cached_at": None,
+        "rate_limit_remaining": None,
+        "rate_limit_reset": None,
+        "retry_after": None,
+        "consecutive_failures": 0,
+        "next_eligible_at": None,
+        "last_clock_at": None,
+    }
+
+
+def validate_cache(payload: Mapping[str, Any]) -> dict[str, Any]:
+    if set(payload) != CACHE_FIELDS:
+        raise ControllerError("Discovery cache schema is incompatible")
+    if payload.get("schema_version") != CACHE_SCHEMA_VERSION:
+        raise ControllerError("Discovery cache schema is incompatible")
+    if payload.get("repository") != platform_authorization.EXPECTED_REPOSITORY:
+        raise ControllerError("Discovery cache repository identity is invalid")
+    if payload.get("repository_id") != platform_authorization.EXPECTED_REPOSITORY_ID:
+        raise ControllerError("Discovery cache repository identity is invalid")
+    if not isinstance(payload.get("repository_verified"), bool):
+        raise ControllerError("Discovery cache is corrupted")
+    if payload.get("url") != expected_releases_url():
+        raise ControllerError("Discovery cache destination is invalid")
+    etag = payload.get("etag")
+    if etag is not None and (not isinstance(etag, str) or len(etag) > 256):
+        raise ControllerError("Discovery cache is corrupted")
+    releases = payload.get("releases")
+    if not isinstance(releases, list) or len(releases) > MAX_CACHE_RELEASES:
+        raise ControllerError("Discovery cache is corrupted")
+    if any(not isinstance(item, dict) for item in releases):
+        raise ControllerError("Discovery cache is corrupted")
+    if not isinstance(payload.get("complete"), bool):
+        raise ControllerError("Discovery cache is corrupted")
+    pages = payload.get("pages")
+    if isinstance(pages, bool) or not isinstance(pages, int) or pages < 0 or pages > platform_consumer.MAX_PAGES:
+        raise ControllerError("Discovery cache is corrupted")
+    remaining = payload.get("rate_limit_remaining")
+    if remaining is not None and (isinstance(remaining, bool) or not isinstance(remaining, int) or remaining < 0 or remaining > 10000):
+        raise ControllerError("Discovery cache rate-limit metadata is invalid")
+    failures = payload.get("consecutive_failures")
+    if isinstance(failures, bool) or not isinstance(failures, int) or failures < 0 or failures > 32:
+        raise ControllerError("Discovery cache is corrupted")
+    cache = dict(payload)
+    cache["cached_at"] = None if payload.get("cached_at") is None else utc_timestamp(
+        platform_authorization.parse_utc_timestamp(str(payload["cached_at"]), "cached_at")
+    )
+    for field in ("rate_limit_reset", "retry_after", "next_eligible_at", "last_clock_at"):
+        value = payload.get(field)
+        if value is None:
+            cache[field] = None
+        elif isinstance(value, str) and field in {"rate_limit_reset", "retry_after"} and value.isdigit():
+            cache[field] = value
+        else:
+            cache[field] = utc_timestamp(platform_authorization.parse_utc_timestamp(str(value), field))
+    return cache
+
+
+def load_discovery_cache(path: pathlib.Path) -> dict[str, Any]:
+    if not path.exists():
+        return empty_cache()
+    if not path.is_file() or path.is_symlink():
+        return empty_cache()
+    try:
+        raw = path.read_bytes()
+        if len(raw) == 0 or len(raw) > MAX_CACHE_BYTES:
+            return empty_cache()
+        loaded = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
+        if not isinstance(loaded, dict):
+            return empty_cache()
+        return validate_cache(loaded)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ControllerError, platform_authorization.AuthorizationError):
+        return empty_cache()
+
+
+def persist_discovery_cache(path: pathlib.Path, cache: Mapping[str, Any]) -> None:
+    validated = validate_cache(cache)
+    write_bytes_atomic(path, platform_authorization.canonical_json_bytes(validated))
+
+
+def cache_for_consumer(cache: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "repository_verified": cache.get("repository_verified") is True,
+        "url": expected_releases_url(),
+        "etag": cache.get("etag"),
+        "releases": list(cache.get("releases") or []),
+        "complete": cache.get("complete") is True,
+        "pages": cache.get("pages") or 0,
+        "consecutive_failures": cache.get("consecutive_failures") or 0,
+    }
+
+
+def _optional_nonnegative_int(value: object) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int) and value >= 0:
+        return value
+    if isinstance(value, str) and value.isdigit():
+        return int(value)
+    return None
+
+
+def _optional_digit_or_timestamp(value: object) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return str(value)
+    if isinstance(value, str) and value:
+        return value
+    return None
+
+
+def bounded_delay_seconds(
+    *,
+    retry_after: str | None,
+    reset_at: str | None,
+    clock: platform_authorization.TrustedClock,
+    failures: int,
+) -> int:
+    delay = min(MIN_BACKOFF_S * (2 ** max(failures - 1, 0)), MAX_BACKOFF_S)
+    if retry_after and retry_after.isdigit():
+        delay = min(max(int(retry_after), MIN_BACKOFF_S), MAX_BACKOFF_S)
+    elif reset_at and reset_at.isdigit() and clock.reliable:
+        delay = min(max(int(reset_at) - int(clock.now.timestamp()), MIN_BACKOFF_S), MAX_BACKOFF_S)
+    return delay
+
+
+def load_authoritative_state(path: pathlib.Path) -> platform_promotion.TrustedAuthorizationState:
+    if not path.exists():
+        raise ControllerError("Trusted authorization state is missing")
+    try:
+        return platform_promotion.load_state_file(path, bootstrap=False)
+    except platform_promotion.PromotionError as exc:
+        raise ControllerError(str(exc)) from exc
+
+
+def snapshot_authoritative_state(path: pathlib.Path) -> bytes:
+    _require_regular_file(path, "Trusted authorization state")
+    return path.read_bytes()
+
+
+def evaluate_trust_roots(
+    trust_dir: pathlib.Path,
+    policy: platform_provenance.LiveProvenancePolicy,
+    *,
+    refresh: bool,
+) -> dict[str, Any]:
+    try:
+        return platform_provenance.evaluate_trusted_root_cache(trust_dir, policy, refresh=refresh)
+    except (platform_provenance.ProvenanceError, platform_authorization.AuthorizationError) as exc:
+        raise ControllerError(str(exc)) from exc
+
+
+def expected_staging_names(commit: str) -> tuple[str, ...]:
+    return platform_promotion.expected_production_assets(commit)
+
+
+def inspect_staging_directory(staging_dir: pathlib.Path, expected: tuple[str, ...]) -> None:
+    _require_directory(staging_dir, "Staging directory")
+    names = []
+    for child in staging_dir.iterdir():
+        if child.is_symlink() or not child.is_file():
+            raise ControllerError("Staging contains an unexpected filesystem object")
+        names.append(child.name)
+    if set(names) != set(expected):
+        raise ControllerError("Staging asset inventory is invalid")
+
+
+def write_staging_record(path: pathlib.Path, approval: Mapping[str, Any], digests: Mapping[str, str]) -> None:
+    payload = {
+        "schema_version": STAGING_SCHEMA_VERSION,
+        "approval_id": approval["approval_id"],
+        "sequence": approval["sequence"],
+        "release_tag": approval["release_tag"],
+        "source_commit": approval["source_commit"],
+        "staged_digests": dict(digests),
+    }
+    write_bytes_atomic(path, platform_authorization.canonical_json_bytes(payload))
+
+
+def load_staging_record(path: pathlib.Path) -> dict[str, Any] | None:
+    if not path.exists():
+        return None
+    _require_regular_file(path, "Staging record")
+    raw = path.read_bytes()
+    if len(raw) == 0 or len(raw) > MAX_STAGING_RECORD_BYTES:
+        raise ControllerError("Staging record is corrupted")
+    try:
+        loaded = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
+    except (UnicodeDecodeError, json.JSONDecodeError, ControllerError) as exc:
+        raise ControllerError("Staging record is corrupted") from exc
+    if not isinstance(loaded, dict) or set(loaded) != STAGING_FIELDS:
+        raise ControllerError("Staging record is corrupted")
+    if loaded.get("schema_version") != STAGING_SCHEMA_VERSION:
+        raise ControllerError("Staging record schema is incompatible")
+    if platform_authorization.canonical_json_bytes(loaded) != raw:
+        raise ControllerError("Staging record is corrupted")
+    return loaded
+
+
+def revalidate_staged_material(
+    *,
+    staging_dir: pathlib.Path,
+    trust_policy: platform_authorization.TrustPolicy,
+    provenance_policy: platform_provenance.LiveProvenancePolicy,
+    clock: platform_authorization.TrustedClock,
+    state: platform_promotion.TrustedAuthorizationState,
+    provenance_verifier: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    approval_path = staging_dir / platform_authorization.APPROVAL_FILENAME
+    signature_path = staging_dir / platform_authorization.APPROVAL_SIGNATURE_FILENAME
+    _require_regular_file(approval_path, "Staged approval")
+    _require_regular_file(signature_path, "Staged signature")
+    approval = platform_authorization.verify_signed_approval(approval_path, signature_path, trust_policy)
+    platform_authorization.evaluate_authorization_time(approval, clock)
+    expected = expected_staging_names(str(approval["source_commit"]))
+    inspect_staging_directory(staging_dir, expected)
+    bundle = staging_dir / str(approval["bundle_filename"])
+    manifest = staging_dir / str(approval["manifest_filename"])
+    attestation = staging_dir / str(approval["attestation_filename"])
+    bound_policy = platform_provenance.LiveProvenancePolicy(
+        gh_executable=provenance_policy.gh_executable,
+        source_commit=str(approval["source_commit"]),
+        source_tree=str(approval["source_tree"]),
+        clock=clock,
+        repository=provenance_policy.repository,
+        repository_id=provenance_policy.repository_id,
+        signer_workflow=provenance_policy.signer_workflow,
+        workflow_path=provenance_policy.workflow_path,
+        source_ref=provenance_policy.source_ref,
+        event_name=provenance_policy.event_name,
+        workflow_run_id=str(approval["workflow_run_id"]),
+        workflow_run_attempt=str(approval["workflow_run_attempt"]),
+        require_github_hosted_runner=provenance_policy.require_github_hosted_runner,
+        portable_bundle_path=attestation,
+        trusted_root_path=provenance_policy.trusted_root_path,
+        trusted_root_retrieved_at=provenance_policy.trusted_root_retrieved_at,
+        max_trusted_root_age=provenance_policy.max_trusted_root_age,
+        credential_free=True,
+        isolated_gh_config_dir=provenance_policy.isolated_gh_config_dir,
+        timeout_s=provenance_policy.timeout_s,
+        runner=provenance_policy.runner,
+    )
+    verifier = provenance_verifier or platform_authorization.verify_live_github_provenance
+    provenance = verifier(bundle, manifest, attestation, bound_policy)
+    platform_authorization.reconcile_candidate_authorization(
+        approval=approval,
+        bundle_path=bundle,
+        manifest_path=manifest,
+        attestation_path=attestation,
+        provenance=provenance,
+        policy=trust_policy,
+    )
+    policy = platform_promotion.evaluate_authorization_policy(approval, state, clock, bootstrap=False)
+    if not policy["accepted"] and policy["outcome"] != platform_promotion.OUTCOME_ALREADY_COMPLETED:
+        raise ControllerError(str(policy.get("reason") or policy["outcome"]))
+    digests = {name: platform_authorization.sha256_file(staging_dir / name) for name in expected}
+    return {
+        "approval": approval,
+        "policy": policy,
+        "digests": digests,
+        "deployment_authorized": False,
+        "requires_revalidation_before_apply": True,
+    }
+
+
+def _result(
+    *,
+    outcome: str,
+    reason: str,
+    clock: platform_authorization.TrustedClock | None,
+    request_count: int = 0,
+    next_eligible_at: str | None = None,
+    accepted: bool = False,
+    extra: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    payload = {
+        "schema_version": CONTROLLER_SCHEMA_VERSION,
+        "outcome": outcome,
+        "accepted": accepted,
+        "reason": sanitize_reason(reason),
+        "deployment_authorized": False,
+        "deployment_preserved": True,
+        "apply_authorized": False,
+        "state_advanced": False,
+        "candidate_executed": False,
+        "request_count": request_count,
+        "next_eligible_at": next_eligible_at,
+        "clock_reliable": bool(clock.reliable) if clock is not None else False,
+    }
+    if extra:
+        payload.update(extra)
+    return payload
+
+
+def run_verification_cycle(
+    *,
+    transport: platform_consumer.ReleaseTransport,
+    clock_health: ClockHealth,
+    work_dir: pathlib.Path,
+    state_file: pathlib.Path,
+    trust_policy: platform_authorization.TrustPolicy,
+    provenance_policy: platform_provenance.LiveProvenancePolicy,
+    trust_dir: pathlib.Path,
+    refresh_roots: bool = False,
+    provenance_verifier: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    work_dir.mkdir(parents=True, exist_ok=True)
+    cache_path = work_dir / CACHE_FILENAME
+    staging_root = work_dir / STAGING_DIRNAME
+    staging_dir = staging_root / "verified"
+    record_path = work_dir / STAGING_RECORD_FILENAME
+    cache = load_discovery_cache(cache_path)
+    last_clock = _parse_optional_timestamp(cache.get("last_clock_at"), "last_clock_at")
+    clock = evaluate_clock_health(clock_health, last_clock_at=last_clock)
+    request_count_before = getattr(transport, "request_count", None)
+    calls_before = len(getattr(transport, "calls", []) or [])
+
+    def counted() -> int:
+        current = getattr(transport, "request_count", None)
+        if isinstance(current, int) and isinstance(request_count_before, int):
+            return max(current - request_count_before, 0)
+        calls = getattr(transport, "calls", None)
+        if isinstance(calls, list):
+            return max(len(calls) - calls_before, 0)
+        return 0
+
+    def persist(updated: dict[str, Any]) -> None:
+        persist_discovery_cache(cache_path, updated)
+
+    try:
+        if not clock.reliable:
+            cache["last_clock_at"] = utc_timestamp(clock.now) if clock.now.tzinfo else cache.get("last_clock_at")
+            persist(cache)
+            return _result(
+                outcome=OUTCOME_DEFERRED,
+                reason="Trusted clock is unreliable or unknown",
+                clock=clock,
+                request_count=0,
+            )
+
+        cache["last_clock_at"] = utc_timestamp(clock.now)
+        next_eligible = _parse_optional_timestamp(cache.get("next_eligible_at"), "next_eligible_at")
+        if next_eligible is not None:
+            remaining = (next_eligible - clock.now).total_seconds()
+            if remaining > MAX_BACKOFF_S:
+                cache["next_eligible_at"] = None
+            elif clock.now < next_eligible:
+                persist(cache)
+                return _result(
+                    outcome=OUTCOME_DEFERRED,
+                    reason="Retry backoff is still in effect",
+                    clock=clock,
+                    request_count=0,
+                    next_eligible_at=utc_timestamp(next_eligible),
+                )
+
+        try:
+            state_before = snapshot_authoritative_state(state_file)
+            state = load_authoritative_state(state_file)
+        except ControllerError as exc:
+            persist(cache)
+            return _result(
+                outcome=OUTCOME_INVALID_STATE,
+                reason=str(exc),
+                clock=clock,
+            )
+
+        bound_provenance = platform_provenance.LiveProvenancePolicy(
+            gh_executable=provenance_policy.gh_executable,
+            source_commit=provenance_policy.source_commit,
+            source_tree=provenance_policy.source_tree,
+            clock=clock,
+            repository=provenance_policy.repository,
+            repository_id=provenance_policy.repository_id,
+            signer_workflow=provenance_policy.signer_workflow,
+            workflow_path=provenance_policy.workflow_path,
+            source_ref=provenance_policy.source_ref,
+            event_name=provenance_policy.event_name,
+            workflow_run_id=provenance_policy.workflow_run_id,
+            workflow_run_attempt=provenance_policy.workflow_run_attempt,
+            require_github_hosted_runner=provenance_policy.require_github_hosted_runner,
+            portable_bundle_path=provenance_policy.portable_bundle_path,
+            trusted_root_path=trust_dir / "trusted_root.jsonl",
+            trusted_root_retrieved_at=provenance_policy.trusted_root_retrieved_at,
+            max_trusted_root_age=provenance_policy.max_trusted_root_age,
+            credential_free=True,
+            isolated_gh_config_dir=provenance_policy.isolated_gh_config_dir or (work_dir / "gh-config"),
+            timeout_s=provenance_policy.timeout_s,
+            runner=provenance_policy.runner,
+        )
+        pathlib.Path(bound_provenance.isolated_gh_config_dir).mkdir(parents=True, exist_ok=True)
+        try:
+            roots = evaluate_trust_roots(trust_dir, bound_provenance, refresh=refresh_roots)
+        except ControllerError as exc:
+            persist(cache)
+            return _result(
+                outcome=OUTCOME_DEFERRED,
+                reason=str(exc),
+                clock=clock,
+                request_count=counted(),
+            )
+        bound_provenance = platform_provenance.LiveProvenancePolicy(
+            gh_executable=bound_provenance.gh_executable,
+            source_commit=bound_provenance.source_commit,
+            source_tree=bound_provenance.source_tree,
+            clock=clock,
+            repository=bound_provenance.repository,
+            repository_id=bound_provenance.repository_id,
+            signer_workflow=bound_provenance.signer_workflow,
+            workflow_path=bound_provenance.workflow_path,
+            source_ref=bound_provenance.source_ref,
+            event_name=bound_provenance.event_name,
+            require_github_hosted_runner=bound_provenance.require_github_hosted_runner,
+            trusted_root_path=pathlib.Path(roots["path"]),
+            trusted_root_retrieved_at=roots["retrieved_at"],
+            credential_free=True,
+            isolated_gh_config_dir=bound_provenance.isolated_gh_config_dir,
+            timeout_s=bound_provenance.timeout_s,
+            runner=bound_provenance.runner,
+        )
+
+        revalidated = None
+        if staging_dir.exists() or record_path.exists():
+            marker = staging_dir / SUCCESS_MARKER_NAME
+            if marker.exists():
+                persist(cache)
+                return _result(
+                    outcome=OUTCOME_REJECTED,
+                    reason="Staged success marker cannot bypass verification",
+                    clock=clock,
+                )
+            try:
+                revalidated = revalidate_staged_material(
+                    staging_dir=staging_dir,
+                    trust_policy=trust_policy,
+                    provenance_policy=bound_provenance,
+                    clock=clock,
+                    state=state,
+                    provenance_verifier=provenance_verifier,
+                )
+            except (
+                ControllerError,
+                platform_authorization.AuthorizationError,
+                platform_consumer.ConsumerError,
+                platform_candidate.CandidateError,
+                platform_promotion.PromotionError,
+            ) as exc:
+                persist(cache)
+                return _result(
+                    outcome=OUTCOME_REJECTED,
+                    reason=str(exc),
+                    clock=clock,
+                )
+
+        consumer_cache = cache_for_consumer(cache)
+        cycle = platform_consumer.run_discovery_cycle(
+            transport=transport,
+            trust_policy=trust_policy,
+            provenance_policy=bound_provenance,
+            staging_dir=staging_root,
+            clock=clock,
+            state=state,
+            bootstrap=False,
+            cache=consumer_cache,
+            provenance_verifier=provenance_verifier,
+        )
+        updated_cache = dict(cache)
+        cycle_cache = cycle.get("cache") if isinstance(cycle.get("cache"), dict) else {}
+        updated_cache.update(
+            {
+                "schema_version": CACHE_SCHEMA_VERSION,
+                "repository": platform_authorization.EXPECTED_REPOSITORY,
+                "repository_id": platform_authorization.EXPECTED_REPOSITORY_ID,
+                "repository_verified": cycle_cache.get("repository_verified") is True,
+                "url": expected_releases_url(),
+                "etag": cycle_cache.get("etag"),
+                "releases": list(cycle_cache.get("releases") or []),
+                "complete": cycle_cache.get("complete") is True,
+                "pages": int(cycle_cache.get("pages") or 0),
+                "cached_at": utc_timestamp(clock.now),
+                "rate_limit_remaining": _optional_nonnegative_int(
+                    getattr(transport, "rate_limit_remaining", cache.get("rate_limit_remaining"))
+                ),
+                "rate_limit_reset": _optional_digit_or_timestamp(
+                    getattr(transport, "rate_limit_reset", cache.get("rate_limit_reset"))
+                ),
+                "retry_after": _optional_digit_or_timestamp(getattr(transport, "retry_after", None)),
+                "consecutive_failures": int(cycle_cache.get("consecutive_failures") or 0),
+                "next_eligible_at": None,
+                "last_clock_at": utc_timestamp(clock.now),
+            }
+        )
+
+        if snapshot_authoritative_state(state_file) != state_before:
+            raise ControllerError("Authoritative authorization state changed during verification")
+
+        outcome = str(cycle.get("outcome") or "")
+        if cycle.get("accepted") and cycle.get("handoff") is not None:
+            handoff = platform_consumer.require_handoff(cycle["handoff"])
+            verified_dir = pathlib.Path(handoff.staging_dir)
+            newly_verified = revalidate_staged_material(
+                staging_dir=verified_dir,
+                trust_policy=trust_policy,
+                provenance_policy=bound_provenance,
+                clock=clock,
+                state=state,
+                provenance_verifier=provenance_verifier,
+            )
+            write_staging_record(record_path, newly_verified["approval"], newly_verified["digests"])
+            persist(updated_cache)
+            same_as_prior = (
+                revalidated is not None
+                and revalidated["approval"]["approval_id"] == newly_verified["approval"]["approval_id"]
+            )
+            return _result(
+                outcome=OUTCOME_REVALIDATED if same_as_prior else OUTCOME_VERIFIED,
+                reason=(
+                    "Previously staged material remains verified"
+                    if same_as_prior
+                    else "Verified release staged for later independent apply revalidation"
+                ),
+                clock=clock,
+                request_count=counted(),
+                accepted=True,
+                extra={
+                    "approval_id": newly_verified["approval"]["approval_id"],
+                    "sequence": newly_verified["approval"]["sequence"],
+                    "source_commit": newly_verified["approval"]["source_commit"],
+                    "requires_revalidation_before_apply": True,
+                },
+            )
+
+        if revalidated is not None and outcome in {
+            "no-published-release",
+            "already-verified",
+            "no-eligible-release",
+        }:
+            persist(updated_cache)
+            return _result(
+                outcome=OUTCOME_REVALIDATED,
+                reason="Previously staged material remains verified",
+                clock=clock,
+                request_count=counted(),
+                accepted=True,
+                extra={
+                    "approval_id": revalidated["approval"]["approval_id"],
+                    "sequence": revalidated["approval"]["sequence"],
+                    "requires_revalidation_before_apply": True,
+                },
+            )
+
+        if outcome == "no-published-release":
+            persist(updated_cache)
+            return _result(
+                outcome=OUTCOME_NONE,
+                reason="No published production release is available",
+                clock=clock,
+                request_count=counted(),
+            )
+
+        if outcome in {"rate-limited", "incomplete-discovery"}:
+            retry = cycle.get("retry") if isinstance(cycle.get("retry"), dict) else {}
+            failures = int(updated_cache.get("consecutive_failures") or 0) + 1
+            delay = bounded_delay_seconds(
+                retry_after=getattr(transport, "retry_after", None),
+                reset_at=getattr(transport, "rate_limit_reset", None),
+                clock=clock,
+                failures=failures,
+            )
+            if isinstance(retry.get("delay_s"), int):
+                delay = min(max(int(retry["delay_s"]), MIN_BACKOFF_S), MAX_BACKOFF_S)
+            eligible = clock.now + timedelta(seconds=delay)
+            updated_cache["consecutive_failures"] = min(failures, 32)
+            updated_cache["next_eligible_at"] = utc_timestamp(eligible)
+            persist(updated_cache)
+            return _result(
+                outcome=OUTCOME_DEFERRED,
+                reason=str(cycle.get("reason") or outcome),
+                clock=clock,
+                request_count=counted(),
+                next_eligible_at=utc_timestamp(eligible),
+            )
+
+        persist(updated_cache)
+        return _result(
+            outcome=OUTCOME_REJECTED,
+            reason=str(cycle.get("reason") or outcome or "Release verification failed"),
+            clock=clock,
+            request_count=counted(),
+        )
+    except OSError as exc:
+        return _result(
+            outcome=OUTCOME_FAILURE,
+            reason="Controller persistence failed",
+            clock=clock,
+            request_count=counted(),
+        )
+    except (
+        ControllerError,
+        platform_authorization.AuthorizationError,
+        platform_consumer.ConsumerError,
+        platform_promotion.PromotionError,
+        platform_provenance.ProvenanceError,
+        platform_candidate.CandidateError,
+    ) as exc:
+        return _result(
+            outcome=OUTCOME_FAILURE,
+            reason=str(exc),
+            clock=clock,
+            request_count=counted(),
+        )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="One bounded verification-only release cycle")
+    parser.add_argument("--work-dir", required=True)
+    parser.add_argument("--state-file", required=True)
+    parser.add_argument("--trust-dir", required=True)
+    parser.add_argument("--allowed-signers", required=True)
+    parser.add_argument("--signer-identity", required=True)
+    parser.add_argument("--revoked-signers")
+    parser.add_argument("--gh")
+    parser.add_argument("--clock-status", required=True, choices=CLOCK_STATUSES)
+    parser.add_argument("--refresh-roots", action="store_true")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    clock_health = ClockHealth(
+        status=args.clock_status,
+        now=datetime.now(timezone.utc) if args.clock_status == CLOCK_RELIABLE else None,
+    )
+    trust = platform_authorization.TrustPolicy(
+        signer_identity=args.signer_identity,
+        namespace=platform_authorization.PRODUCTION_NAMESPACE,
+        allowed_signers_path=pathlib.Path(args.allowed_signers),
+        revoked_signers_path=pathlib.Path(args.revoked_signers) if args.revoked_signers else None,
+        ssh_keygen=platform_authorization.resolve_ssh_keygen(),
+    )
+    provenance = platform_provenance.LiveProvenancePolicy(
+        gh_executable=platform_provenance.resolve_gh(args.gh),
+        source_commit="0" * 40,
+        source_tree="0" * 40,
+        clock=platform_authorization.TrustedClock(now=datetime.now(timezone.utc), reliable=False),
+        credential_free=True,
+        isolated_gh_config_dir=pathlib.Path(args.work_dir) / "gh-config",
+    )
+    result = run_verification_cycle(
+        transport=platform_consumer.AnonymousGitHubTransport(),
+        clock_health=clock_health,
+        work_dir=pathlib.Path(args.work_dir),
+        state_file=pathlib.Path(args.state_file),
+        trust_policy=trust,
+        provenance_policy=provenance,
+        trust_dir=pathlib.Path(args.trust_dir),
+        refresh_roots=args.refresh_roots,
+    )
+    print(json.dumps(result, sort_keys=True, separators=(",", ":")))
+    return outcome_exit_code(str(result["outcome"]))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
