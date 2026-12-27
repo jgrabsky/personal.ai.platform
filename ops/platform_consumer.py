@@ -995,6 +995,47 @@ def remaining_quota(transport: ReleaseTransport) -> int | None:
     return None
 
 
+MIN_RETRY_S = 60
+MAX_LOCAL_RETRY_S = 3600
+MAX_SERVER_RETRY_S = 86400
+
+
+def local_retry_delay_seconds(failures: int) -> int:
+    return min(MIN_RETRY_S * (2 ** max(failures - 1, 0)), MAX_LOCAL_RETRY_S)
+
+
+def server_retry_delay_seconds(
+    *,
+    retry_after: str | None,
+    reset_at: str | None,
+    clock: platform_authorization.TrustedClock | None,
+) -> int | None:
+    if retry_after and retry_after.isdigit():
+        value = int(retry_after)
+        if value > MAX_SERVER_RETRY_S:
+            return None
+        return max(value, MIN_RETRY_S)
+    if reset_at and reset_at.isdigit() and clock is not None and clock.reliable:
+        remaining = int(reset_at) - int(clock.now.timestamp())
+        if remaining > MAX_SERVER_RETRY_S:
+            return None
+        return max(remaining, MIN_RETRY_S)
+    return None
+
+
+def bounded_retry_delay_seconds(
+    *,
+    retry_after: str | None,
+    reset_at: str | None,
+    clock: platform_authorization.TrustedClock | None,
+    failures: int,
+) -> int:
+    server = server_retry_delay_seconds(retry_after=retry_after, reset_at=reset_at, clock=clock)
+    if server is not None:
+        return server
+    return local_retry_delay_seconds(failures)
+
+
 def recommended_retry(
     error: Exception,
     *,
@@ -1003,11 +1044,12 @@ def recommended_retry(
     clock: platform_authorization.TrustedClock | None = None,
     failures: int = 1,
 ) -> dict[str, Any]:
-    delay = min(60 * (2 ** max(failures - 1, 0)), 3600)
-    if retry_after and retry_after.isdigit():
-        delay = min(max(int(retry_after), 60), 3600)
-    elif reset_at and reset_at.isdigit() and clock is not None and clock.reliable:
-        delay = min(max(int(reset_at) - int(clock.now.timestamp()), 60), 3600)
+    delay = bounded_retry_delay_seconds(
+        retry_after=retry_after,
+        reset_at=reset_at,
+        clock=clock,
+        failures=failures,
+    )
     return {
         "retry": True,
         "delay_s": delay,

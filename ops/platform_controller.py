@@ -33,8 +33,9 @@ CACHE_SCHEMA_VERSION = 1
 STAGING_SCHEMA_VERSION = 1
 MAX_CACHE_BYTES = 1024 * 1024
 MAX_CACHE_RELEASES = platform_consumer.MAX_PAGES * platform_consumer.PER_PAGE
-MAX_BACKOFF_S = 3600
-MIN_BACKOFF_S = 60
+MAX_BACKOFF_S = platform_consumer.MAX_LOCAL_RETRY_S
+MAX_SERVER_BACKOFF_S = platform_consumer.MAX_SERVER_RETRY_S
+MIN_BACKOFF_S = platform_consumer.MIN_RETRY_S
 CLOCK_SKEW = platform_authorization.MAX_CLOCK_SKEW
 CACHE_FILENAME = "discovery-cache.json"
 STAGING_RECORD_FILENAME = "staging-record.json"
@@ -307,12 +308,12 @@ def bounded_delay_seconds(
     clock: platform_authorization.TrustedClock,
     failures: int,
 ) -> int:
-    delay = min(MIN_BACKOFF_S * (2 ** max(failures - 1, 0)), MAX_BACKOFF_S)
-    if retry_after and retry_after.isdigit():
-        delay = min(max(int(retry_after), MIN_BACKOFF_S), MAX_BACKOFF_S)
-    elif reset_at and reset_at.isdigit() and clock.reliable:
-        delay = min(max(int(reset_at) - int(clock.now.timestamp()), MIN_BACKOFF_S), MAX_BACKOFF_S)
-    return delay
+    return platform_consumer.bounded_retry_delay_seconds(
+        retry_after=retry_after,
+        reset_at=reset_at,
+        clock=clock,
+        failures=failures,
+    )
 
 
 def rate_limit_failure(reason: object, transport: object) -> bool:
@@ -583,7 +584,7 @@ def run_verification_cycle(
         next_eligible = _parse_optional_timestamp(cache.get("next_eligible_at"), "next_eligible_at")
         if next_eligible is not None:
             remaining = (next_eligible - clock.now).total_seconds()
-            if remaining > MAX_BACKOFF_S:
+            if remaining > MAX_SERVER_BACKOFF_S:
                 cache["next_eligible_at"] = None
             elif clock.now < next_eligible:
                 persist(cache)
@@ -935,12 +936,31 @@ def resolve_signer_identity(args: argparse.Namespace) -> str:
     raise ControllerError("Signer identity is required")
 
 
+def installed_selection_error() -> str | None:
+    source = pathlib.Path(__file__).resolve()
+    runtime = pathlib.Path(sys.prefix).resolve()
+    if "revisions" not in source.parts or "venvs" not in runtime.parts:
+        return None
+    try:
+        source_revision = source.parts[source.parts.index("revisions") + 1]
+        runtime_revision = runtime.parts[runtime.parts.index("venvs") + 1]
+    except (ValueError, IndexError):
+        return "Verifier selection is inconsistent"
+    if source_revision != runtime_revision:
+        return "Verifier source and runtime selections do not match"
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
         if args.operational and not args.gh:
             raise ControllerError("Operational invocation requires an explicit GitHub CLI path")
+        if args.operational:
+            mismatch = installed_selection_error()
+            if mismatch:
+                raise ControllerError(mismatch)
         clock_health = resolve_cli_clock_health(args)
         trust = platform_authorization.TrustPolicy(
             signer_identity=resolve_signer_identity(args),

@@ -9,9 +9,12 @@ installs units or authorizes apply.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import pathlib
+import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -45,6 +48,12 @@ FORBIDDEN_CONTROLLER_PREFIXES = (
     "/srv/platform/controller/managed",
 )
 RUNTIME_PROBE_TIMEOUT_S = 10
+REVISION_RE = re.compile(r"^[0-9a-f]{40}$")
+SELECTION_LINK_NAMES = ("current", "venv")
+
+
+class VerifierInstallError(Exception):
+    """Raised when a verifier revision cannot be installed or selected safely."""
 
 
 def sanitize_reason(value: object) -> str:
@@ -216,6 +225,11 @@ def evaluate_readiness(config: Mapping[str, Any]) -> dict[str, Any]:
     _require_directory(trust_dir, "Trust-root directory", installation_reasons)
     _require_directory(work_dir, "Verification work directory", installation_reasons)
 
+    if source_root.name == "current" and source_root.is_symlink():
+        selection = evaluate_selection(source_root.parent)
+        if not selection["ready"]:
+            installation_reasons.extend(selection["reasons"])
+
     installation_ready = not installation_reasons
     reasons.extend(installation_reasons)
 
@@ -280,10 +294,203 @@ def evaluate_readiness(config: Mapping[str, Any]) -> dict[str, Any]:
     )
 
 
+def _sha256_file(path: pathlib.Path) -> str:
+    digest = hashlib.sha256()
+    digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def _module_hashes(ops_dir: pathlib.Path) -> dict[str, str] | None:
+    hashes: dict[str, str] = {}
+    for name in VERIFIER_MODULES:
+        path = ops_dir / name
+        if path.is_symlink() or not path.is_file():
+            return None
+        hashes[name] = _sha256_file(path)
+    return hashes
+
+
+def _read_selection_target(link: pathlib.Path) -> pathlib.Path | None:
+    if not link.is_symlink():
+        return None
+    try:
+        return link.resolve()
+    except OSError:
+        return None
+
+
+def evaluate_selection(verifier_root: pathlib.Path) -> dict[str, Any]:
+    reasons: list[str] = []
+    current = verifier_root / "current"
+    venv = verifier_root / "venv"
+    source = _read_selection_target(current)
+    runtime = _read_selection_target(venv)
+    if source is None:
+        reasons.append("Verifier source selector is missing or unsafe")
+    if runtime is None:
+        reasons.append("Verifier runtime selector is missing or unsafe")
+    source_revision = None
+    runtime_revision = None
+    if source is not None:
+        try:
+            source.relative_to((verifier_root / "revisions").resolve())
+        except (OSError, ValueError):
+            reasons.append("Verifier source selector resolves outside the revision tree")
+        else:
+            source_revision = source.name
+            if not REVISION_RE.fullmatch(source_revision):
+                reasons.append("Verifier source selector revision is invalid")
+            if _module_hashes(source / "ops") is None:
+                reasons.append("Selected verifier source is incomplete")
+    if runtime is not None:
+        try:
+            runtime.relative_to((verifier_root / "venvs").resolve())
+        except (OSError, ValueError):
+            reasons.append("Verifier runtime selector resolves outside the runtime tree")
+        else:
+            runtime_revision = runtime.name
+            if not REVISION_RE.fullmatch(runtime_revision or ""):
+                reasons.append("Verifier runtime selector revision is invalid")
+            python = runtime / "bin" / "python"
+            if not runtime_starts(python):
+                reasons.append("Selected verifier runtime failed isolated startup")
+    if source_revision and runtime_revision and source_revision != runtime_revision:
+        reasons.append("Verifier source and runtime selections do not match")
+    ready = not reasons
+    return {
+        "schema_version": 1,
+        "ready": ready,
+        "source_revision": source_revision,
+        "runtime_revision": runtime_revision,
+        "reasons": [sanitize_reason(item) for item in reasons],
+    }
+
+
+def _replace_symlink(link: pathlib.Path, target: pathlib.Path) -> None:
+    temporary = link.with_name(f".{link.name}-next")
+    if temporary.exists() or temporary.is_symlink():
+        temporary.unlink()
+    temporary.symlink_to(target, target_is_directory=True)
+    os.replace(temporary, link)
+
+
+def _restore_symlink(link: pathlib.Path, previous: str | None) -> None:
+    if link.exists() or link.is_symlink():
+        link.unlink()
+    if previous is not None:
+        link.symlink_to(previous, target_is_directory=True)
+
+
+def select_revision(verifier_root: pathlib.Path, revision: str) -> dict[str, Any]:
+    if not REVISION_RE.fullmatch(revision):
+        raise VerifierInstallError("Revision must be an approved full 40-character Git commit SHA")
+    source = verifier_root / "revisions" / revision
+    runtime = verifier_root / "venvs" / revision
+    if _module_hashes(source / "ops") is None:
+        raise VerifierInstallError("Verifier source revision is incomplete")
+    if not runtime_starts(runtime / "bin" / "python"):
+        raise VerifierInstallError("Verifier runtime failed isolated startup")
+    current = verifier_root / "current"
+    venv = verifier_root / "venv"
+    previous_current = os.readlink(current) if current.is_symlink() else None
+    previous_venv = os.readlink(venv) if venv.is_symlink() else None
+    if (current.exists() and not current.is_symlink()) or (venv.exists() and not venv.is_symlink()):
+        raise VerifierInstallError("Verifier selectors must be symbolic links")
+    try:
+        _replace_symlink(current, source)
+        _replace_symlink(venv, runtime)
+        selected = evaluate_selection(verifier_root)
+        if not selected["ready"]:
+            raise VerifierInstallError("; ".join(selected["reasons"]) or "Verifier selection is inconsistent")
+        return selected
+    except Exception:
+        _restore_symlink(current, previous_current)
+        _restore_symlink(venv, previous_venv)
+        raise
+
+
+def _revision_is_live(verifier_root: pathlib.Path, revision: str) -> bool:
+    for name in SELECTION_LINK_NAMES:
+        target = _read_selection_target(verifier_root / name)
+        if target is not None and target.name == revision:
+            return True
+    return False
+
+
+def _ensure_runtime(runtime: pathlib.Path, python_executable: pathlib.Path) -> None:
+    python = runtime / "bin" / "python"
+    if runtime.exists() and runtime_starts(python):
+        return
+    if runtime.exists():
+        shutil.rmtree(runtime)
+    created = subprocess.run(
+        [str(python_executable), "-m", "venv", "--without-pip", str(runtime)],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if created.returncode != 0 or not runtime_starts(python):
+        raise VerifierInstallError(created.stderr.strip() or "Verifier runtime creation failed")
+
+
+def install_revision(
+    *,
+    verifier_root: pathlib.Path,
+    source_root: pathlib.Path,
+    revision: str,
+    python_executable: pathlib.Path,
+) -> dict[str, Any]:
+    source_check = evaluate_source_revision(source_root, revision)
+    if not source_check["ready"]:
+        raise VerifierInstallError("; ".join(source_check["reasons"]) or "Verifier source is not the approved clean revision")
+    source_modules = _module_hashes(source_root / "ops")
+    if source_modules is None:
+        raise VerifierInstallError("Approved verifier source is incomplete")
+    (verifier_root / "revisions").mkdir(parents=True, exist_ok=True)
+    (verifier_root / "venvs").mkdir(parents=True, exist_ok=True)
+    revision_root = verifier_root / "revisions" / revision
+    runtime_root = verifier_root / "venvs" / revision
+    installed_modules = _module_hashes(revision_root / "ops") if revision_root.exists() else None
+    live = _revision_is_live(verifier_root, revision)
+    runtime_ready = runtime_starts(runtime_root / "bin" / "python")
+    reused = False
+    if installed_modules == source_modules and runtime_ready:
+        reused = True
+    elif live:
+        raise VerifierInstallError(
+            "The selected verifier revision is incomplete or inconsistent and cannot be repaired in place"
+        )
+    else:
+        if revision_root.exists():
+            shutil.rmtree(revision_root)
+        ops_dir = revision_root / "ops"
+        ops_dir.mkdir(parents=True, exist_ok=True)
+        for name in VERIFIER_MODULES:
+            shutil.copy2(source_root / "ops" / name, ops_dir / name)
+        _ensure_runtime(runtime_root, python_executable)
+        if _module_hashes(ops_dir) != source_modules:
+            raise VerifierInstallError("Installed verifier modules do not match the approved source")
+    if not runtime_ready and not live:
+        _ensure_runtime(runtime_root, python_executable)
+    selection = select_revision(verifier_root, revision)
+    return {
+        "schema_version": 1,
+        "ready": True,
+        "reused": reused,
+        "revision": revision,
+        "selection": selection,
+        "timer_enabled": False,
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Verification service readiness")
     parser.add_argument("--check-source", action="store_true")
+    parser.add_argument("--check-selection", action="store_true")
+    parser.add_argument("--install-revision", action="store_true")
     parser.add_argument("--revision")
+    parser.add_argument("--verifier-root")
     parser.add_argument("--source-root", required=True)
     parser.add_argument("--python-executable")
     parser.add_argument("--gh")
@@ -307,6 +514,34 @@ def main(argv: list[str] | None = None) -> int:
         result = evaluate_source_revision(pathlib.Path(args.source_root), args.revision)
         print(json.dumps(result, sort_keys=True, separators=(",", ":")))
         return 0 if result["ready"] else 2
+    if args.check_selection:
+        if not args.verifier_root:
+            raise SystemExit("Verifier root is required")
+        result = evaluate_selection(pathlib.Path(args.verifier_root))
+        print(json.dumps(result, sort_keys=True, separators=(",", ":")))
+        return 0 if result["ready"] else 2
+    if args.install_revision:
+        if not args.revision or not args.verifier_root or not args.python_executable:
+            raise SystemExit("Verifier installation requires revision, root and Python runtime")
+        try:
+            result = install_revision(
+                verifier_root=pathlib.Path(args.verifier_root),
+                source_root=pathlib.Path(args.source_root),
+                revision=args.revision,
+                python_executable=pathlib.Path(args.python_executable),
+            )
+        except VerifierInstallError as exc:
+            result = {
+                "schema_version": 1,
+                "ready": False,
+                "reused": False,
+                "timer_enabled": False,
+                "reasons": [sanitize_reason(str(exc))],
+            }
+            print(json.dumps(result, sort_keys=True, separators=(",", ":")))
+            return 2
+        print(json.dumps(result, sort_keys=True, separators=(",", ":")))
+        return 0
     required = {
         "python executable": args.python_executable,
         "GitHub CLI": args.gh,

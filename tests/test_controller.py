@@ -379,7 +379,14 @@ class RateLimitTest(ControllerFixture):
             clock=platform_authorization.TrustedClock(now=NOW, reliable=True),
             failures=1,
         )
-        self.assertEqual(delay, platform_controller.MAX_BACKOFF_S)
+        self.assertEqual(delay, platform_controller.MIN_BACKOFF_S)
+        honored = platform_controller.bounded_delay_seconds(
+            retry_after="7200",
+            reset_at=None,
+            clock=platform_authorization.TrustedClock(now=NOW, reliable=True),
+            failures=1,
+        )
+        self.assertEqual(honored, 7200)
         invalid = platform_controller.bounded_delay_seconds(
             retry_after="soon",
             reset_at="later",

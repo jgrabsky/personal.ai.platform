@@ -398,6 +398,41 @@ class RepeatedBackoffTest(ControllerFixture):
         )
         self.assertEqual(capped, platform_controller.MAX_BACKOFF_S)
 
+    def test_long_server_restriction_is_honored_across_restart(self) -> None:
+        guided = self._empty_transport()
+        guided.rate_limit_remaining = 0
+        guided.retry_after = "7200"
+        first = self._run(guided)
+        self.assertEqual(first["outcome"], platform_controller.OUTCOME_DEFERRED)
+        self.assertEqual(self._delay_seconds(first), 7200)
+        held = self._empty_transport()
+        blocked = self._run(
+            held,
+            clock_health=platform_controller.ClockHealth(
+                status=platform_controller.CLOCK_RELIABLE,
+                now=NOW + timedelta(minutes=5),
+            ),
+        )
+        self.assertEqual(blocked["outcome"], platform_controller.OUTCOME_DEFERRED)
+        self.assertEqual(held.calls, [])
+        self.assertEqual(blocked["next_eligible_at"], first["next_eligible_at"])
+        recovered = self._run(
+            self._empty_transport(),
+            clock_health=platform_controller.ClockHealth(
+                status=platform_controller.CLOCK_RELIABLE,
+                now=NOW + timedelta(seconds=7200),
+            ),
+        )
+        self.assertEqual(recovered["outcome"], platform_controller.OUTCOME_NONE)
+        self.assertGreaterEqual(int(recovered.get("request_count") or 0), 1)
+
+        excessive = self._empty_transport()
+        excessive.rate_limit_remaining = 0
+        excessive.retry_after = "999999"
+        fallback = self._run(excessive, work_dir=self.directory / "excessive-retry")
+        eligible = platform_authorization.parse_utc_timestamp(str(fallback["next_eligible_at"]), "next_eligible_at")
+        self.assertEqual(int((eligible - NOW).total_seconds()), 60)
+
 
 class SystemdAndIacStaticTest(unittest.TestCase):
     def test_service_timer_and_defaults(self) -> None:
@@ -441,9 +476,10 @@ class SystemdAndIacStaticTest(unittest.TestCase):
         self.assertIn("platform_verify_activate: false", (ROOT / "ansible" / "playbooks" / "install-verification.yml").read_text(encoding="utf-8"))
         self.assertNotIn("enabled: true", install)
         self.assertIn("--check-source", install)
-        self.assertIn("Require a usable isolated verifier runtime", install)
-        self.assertLess(install.index("Require a usable isolated verifier runtime"), install.index("Select the installed verifier revision"))
-        self.assertLess(install.index("Select the installed verifier revision"), install.index("Select the installed verifier runtime"))
+        self.assertIn("--install-revision", install)
+        self.assertIn("--check-selection", install)
+        self.assertLess(install.index("--install-revision"), install.index("--check-selection"))
+        self.assertNotIn("Install verifier modules from the selected trusted revision", install)
         self.assertIn("Refuse operator-owned controller paths", install)
         self.assertIn("platform_verify.py", activate)
         self.assertIn("enabled: true", activate)
@@ -546,11 +582,24 @@ class SystemdAndIacStaticTest(unittest.TestCase):
             for name in platform_verify.VERIFIER_MODULES:
                 (revision / "ops" / name).write_text("print('x')\n", encoding="utf-8")
             current = root / "current"
+            runtime = root / "venvs" / ("a" * 40)
+            created = subprocess.run(
+                [sys.executable, "-m", "venv", "--without-pip", str(runtime)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(created.returncode, 0, created.stderr)
+            venv = root / "venv"
             try:
                 current.symlink_to(revision, target_is_directory=True)
+                venv.symlink_to(runtime, target_is_directory=True)
             except OSError:
                 self.skipTest("directory symlinks are required for installed current-selector readiness")
-            python = pathlib.Path(sys.executable)
+            python = venv / "bin" / "python"
+            if os.name == "nt":
+                python = venv / "Scripts" / "python.exe"
             gh = root / "gh"
             gh.write_bytes(b"gh-bytes")
             if os.name != "nt":
@@ -646,6 +695,111 @@ class SystemdAndIacStaticTest(unittest.TestCase):
             )
             self.assertEqual(verify.returncode, 0, verify.stderr)
             self.assertIn("--check-source", verify.stdout)
+
+    def _source_repo(self, raw: str) -> tuple[pathlib.Path, str]:
+        repo = pathlib.Path(raw) / "repo"
+        repo.mkdir()
+        init_repo(repo)
+        ops = repo / "ops"
+        ops.mkdir()
+        for name in platform_verify.VERIFIER_MODULES:
+            shutil.copy2(ROOT / "ops" / name, ops / name)
+        (repo / "ops" / "platform_deploy.py").write_text((ROOT / "ops" / "platform_deploy.py").read_text(encoding="utf-8"), encoding="utf-8")
+        git(repo, "add", "--", "ops")
+        git(repo, "commit", "-m", "verifier source")
+        return repo, git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    def test_install_reuses_valid_revision_and_rejects_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="platform-install-") as raw:
+            if os.name == "nt":
+                self.skipTest("POSIX verifier layout is required for selection installation tests")
+            repo, revision = self._source_repo(raw)
+            verifier = pathlib.Path(raw) / "verifier"
+            verifier.mkdir()
+            try:
+                probe = verifier / "probe"
+                probe.symlink_to(verifier, target_is_directory=True)
+                probe.unlink()
+            except OSError:
+                self.skipTest("directory symlinks are required for verifier selection tests")
+            first = platform_verify.install_revision(
+                verifier_root=verifier,
+                source_root=repo,
+                revision=revision,
+                python_executable=pathlib.Path(sys.executable),
+            )
+            self.assertTrue(first["ready"], first)
+            self.assertFalse(first["reused"])
+            self.assertFalse(first["timer_enabled"])
+            second = platform_verify.install_revision(
+                verifier_root=verifier,
+                source_root=repo,
+                revision=revision,
+                python_executable=pathlib.Path(sys.executable),
+            )
+            self.assertTrue(second["reused"], second)
+            original = (verifier / "revisions" / revision / "ops" / "platform_verify.py").read_bytes()
+            (verifier / "revisions" / revision / "ops" / "platform_verify.py").write_text("print('changed')\n", encoding="utf-8")
+            with self.assertRaises(platform_verify.VerifierInstallError):
+                platform_verify.install_revision(
+                    verifier_root=verifier,
+                    source_root=repo,
+                    revision=revision,
+                    python_executable=pathlib.Path(sys.executable),
+                )
+            self.assertEqual(
+                (verifier / "revisions" / revision / "ops" / "platform_verify.py").read_text(encoding="utf-8"),
+                "print('changed')\n",
+            )
+            self.assertNotEqual(original, b"print('changed')\n")
+
+            other = "b" * 40
+            other_source = verifier / "revisions" / other
+            (other_source / "ops").mkdir(parents=True)
+            for name in platform_verify.VERIFIER_MODULES:
+                shutil.copy2(ROOT / "ops" / name, other_source / "ops" / name)
+            other_runtime = verifier / "venvs" / other
+            created = subprocess.run(
+                [sys.executable, "-m", "venv", "--without-pip", str(other_runtime)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(created.returncode, 0, created.stderr)
+            (verifier / "venv").unlink()
+            (verifier / "venv").symlink_to(other_runtime, target_is_directory=True)
+            mismatched = platform_verify.evaluate_selection(verifier)
+            self.assertFalse(mismatched["ready"])
+            self.assertTrue(any("do not match" in item for item in mismatched["reasons"]))
+            restored = platform_verify.select_revision(verifier, revision)
+            self.assertTrue(restored["ready"], restored)
+
+            (verifier / "venv").unlink()
+            interrupted = platform_verify.evaluate_selection(verifier)
+            self.assertFalse(interrupted["ready"])
+            recovered = platform_verify.select_revision(verifier, revision)
+            self.assertTrue(recovered["ready"], recovered)
+
+            marker = (repo / "ops" / "platform_clock.py").read_text(encoding="utf-8")
+            (repo / "ops" / "platform_clock.py").write_text(marker + "\n", encoding="utf-8")
+            git(repo, "add", "--", "ops/platform_clock.py")
+            git(repo, "commit", "-m", "verifier upgrade")
+            upgraded_revision = git(repo, "rev-parse", "HEAD").stdout.strip()
+            upgraded = platform_verify.install_revision(
+                verifier_root=verifier,
+                source_root=repo,
+                revision=upgraded_revision,
+                python_executable=pathlib.Path(sys.executable),
+            )
+            self.assertTrue(upgraded["ready"], upgraded)
+            self.assertEqual((verifier / "current").resolve().name, upgraded_revision)
+            self.assertEqual((verifier / "venv").resolve().name, upgraded_revision)
+            self.assertTrue((verifier / "revisions" / revision).is_dir())
+            with self.assertRaises(platform_verify.VerifierInstallError):
+                platform_verify.select_revision(verifier, "c" * 40)
+            self.assertEqual((verifier / "current").resolve().name, upgraded_revision)
+            self.assertEqual((verifier / "venv").resolve().name, upgraded_revision)
 
 
 if __name__ == "__main__":
