@@ -13,8 +13,19 @@ This document describes the local authorization, verification and promotion-pref
 - AD-23: maximum authorization lifetime is seven days. Expiration prevents a new deployment. It does not invalidate an existing successful deployment or required recovery.
 - AD-24: promotion requires the candidate commit to be current `main`. A published valid authorization remains applicable after `main` advances.
 - AD-25: live provenance verification uses the official GitHub CLI. Trusted roots refresh every 24 hours and may be reused for at most seven days. Trust-root freshness is independent of the seven-day production approval lifetime.
+- AD-26: the host owns a systemd-triggered verification cycle every five minutes. The cycle is not installed yet.
+- AD-27: release discovery, verification and staging run unprivileged.
+- AD-28: privileged apply is a separately protected controller. It is not implemented yet.
+- AD-29: authoritative replay and deployment state remain independently protected.
+- AD-30: discovery cache and rate-limit state persist across invocations and are never authoritative.
+- AD-31: new verification requires an explicit trustworthy-clock check.
+- AD-32: verification-controller logic is qualified before systemd, IaC and host integration.
 
 Option B remains in force: a successful merge or push to `main` never authorizes production by itself.
+
+OPEN-01 is closed. Production approval remains independent OpenSSH Ed25519 SSHSIG in namespace `production-approval@personal.ai.platform`. The future operator workflow may select a qualified candidate, review a concise summary, deliberately approve and unlock the signing key, then automate later signing and publication. The dedicated key, encrypted offline recovery, host verification and existing signature contract stay unchanged. Production signing and publication remain disabled. No unsigned fallback is permitted.
+
+OPEN-02 remains open. Production sequence allocation and durable issuance history are unresolved. This increment does not add a workstation ledger, host reservation mechanism or sequence reset.
 
 ## Trust boundaries
 
@@ -138,15 +149,31 @@ A newer authenticated authorization that is expired, incomplete or conflicting b
 
 Verified handoff is a sealed in-process result bound to exact staged digests. It is not deployment authorization. Future apply must revalidate bytes, signature and freshness under the host mutation lock.
 
-Two operational questions remain open: whether independent production signing is ultimately required and how signing keys would be held, and whether workstation-maintained authorization history is required. This consumer continues to verify the existing signed contract and does not introduce an unsigned fallback or a workstation authorization database. Host replay state remains independent of the operator workstation.
+This consumer continues to verify the existing signed contract and does not introduce an unsigned fallback or a workstation authorization database. Host replay state remains independent of the operator workstation.
+
+## Verification-only controller
+
+`ops/platform_controller.py` performs one bounded verification cycle suitable for a later systemd oneshot service. It does not sleep, poll continuously, deploy, execute candidate code or authorize apply.
+
+```
+python ops/platform_controller.py --work-dir <dir> --state-file <state> --trust-dir <trust> --allowed-signers <allowed-signers> --signer-identity <identity> --clock-status reliable
+```
+
+`--clock-status` must be supplied as `reliable`, `unreliable` or `unknown`. A UTC timestamp alone is not treated as proof of synchronized time. Unreliable, unknown or backward-moving time defers new verification.
+
+The controller reads authoritative replay state and never writes it. It may persist an untrusted discovery cache, rate-limit backoff and a non-authoritative staging record. After restart it revalidates exact staged bytes with current policy, trust, clock and replay state. A staged success marker cannot bypass verification.
+
+Structured outcomes are `no-eligible-release`, `verification-completed`, `previously-verified`, `deferred`, `rejected`, `invalid-local-state` and `controller-failure`. Exit codes are `0` for a completed or empty cycle, `2` for deferral and `1` for rejection or controller failure. Output is sanitized JSON. `deployment_authorized` and `apply_authorized` remain false.
+
+Trusted inputs remain the allowed-signers file, signer identity, optional revocation file, trusted-root cache and authoritative replay state. Untrusted persisted values include repository identity hints, ETag, inventory, quota metadata and staging records. Cache manipulation cannot change the approved GitHub destination or establish production approval.
 
 ## Remaining boundaries
 
-Production key generation, production signing, GitHub publication, immutable-release enablement, official host `gh` installation, persistent host trust-root provisioning, systemd polling, notification and deployment apply remain later increments. Host apply is deferred to 03C-05E. Manual SSH recovery remains available.
+Production key generation, production signing, GitHub publication, immutable-release enablement, official host `gh` installation, persistent host trust-root provisioning, systemd polling, notification and deployment apply remain later increments. Manual SSH recovery remains available.
 
 ## Future host polling contract
 
-03C-05E may schedule one consumer process every five minutes. That process must receive independently provisioned trust material and must not treat discovery cache as authorization.
+A later increment may schedule one controller process every five minutes. That process must receive independently provisioned trust material and must not treat discovery cache as authorization.
 
 Trusted persistent host state:
 
@@ -160,4 +187,4 @@ Untrusted persistent cache, optional and never authoritative:
 - Releases URL, ETag, completeness and inventory hint
 - Rate-limit remaining, reset and consecutive failure count
 
-Each new process without that cache performs repository identity discovery and one releases listing. Asset retrieval occurs only after an eligible immutable `prod-<sequence>` hint is present. Interrupted discovery must leave trusted replay state unchanged. No daemon or database is required.
+Each new process without that cache performs repository identity discovery and one releases listing. After cache initialization, an unchanged invocation targets one conditional releases request. Asset retrieval occurs only after an eligible immutable `prod-<sequence>` hint is present. Interrupted discovery must leave trusted replay state unchanged. No daemon or database is required.

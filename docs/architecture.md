@@ -26,8 +26,9 @@ Approved future direction, not yet implemented on the host:
 
 - Production authorization is an independent signed approval of exact tested bytes. See [authorization](authorization.md). Read-only release inspection and dry-run publication planning do not authorize publication.
 - Production releases will be immutable GitHub Releases.
-- The platform host will retrieve published releases anonymously and poll on a host-owned five-minute schedule. Discovery and verification are implemented locally; live polling is not installed.
-- Host apply, recovery automation and notification remain later increments.
+- The platform host will retrieve published releases anonymously and poll on a host-owned five-minute schedule. See AD-26 through AD-32 in [authorization](authorization.md).
+- Discovery, verification and staging are unprivileged. Privileged apply remains a separately protected later controller.
+- Host apply, recovery automation, systemd installation and notification remain later increments.
 - A successful merge, CI run, candidate artifact or attestation still does not authorize production.
 
 ## Scope

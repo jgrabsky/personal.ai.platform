@@ -17,7 +17,7 @@ On Linux, require the POSIX cases that Windows may skip:
 python tests/run_offline.py --require-posix
 ```
 
-The offline suite needs PyYAML, which is already pinned in `ansible/requirements.txt`. It must not need network access, GitHub credentials, SSH, GEEKOM, inference, a GPU, private inventory or model downloads.
+The offline suite needs PyYAML, which is already pinned in `ansible/requirements.txt`. It must not need network access, GitHub credentials, SSH, GEEKOM, inference, a GPU, private inventory or model downloads. Verification-controller tests use synthetic transports, ephemeral test keys and isolated temporary directories.
 
 Local candidate packaging, using a disposable output directory outside the working tree:
 
@@ -129,4 +129,4 @@ Existing manual recovery remains available: copy an approved checkout or Git bun
 
 Keep offline tests, bounded external checks, pinned actions, least-privilege workflow permissions and stable check names. Do not treat CI success, candidate retention or attestation as deployment approval. Trusted `main` candidate generation and attestation are implemented. Independent production authorization is described in [authorization](authorization.md).
 
-Actions artifacts require authentication and expire. Structural candidate validation alone does not prove trusted provenance. Operator inspection of a retained candidate and anonymous consumer verification of a published immutable release are described in [authorization](authorization.md). Host polling and deployment apply remain later increments.
+Actions artifacts require authentication and expire. Structural candidate validation alone does not prove trusted provenance. Operator inspection of a retained candidate, anonymous consumer verification and the verification-only controller are described in [authorization](authorization.md). Host polling, systemd installation and deployment apply remain later increments.
