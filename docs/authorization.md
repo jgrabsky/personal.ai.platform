@@ -1,0 +1,163 @@
+# Independent production authorization
+
+CI success, candidate retention and GitHub attestation do not authorize production deployment. Production apply requires a separately signed authorization of the exact tested bytes.
+
+This document describes the local authorization, verification and promotion-preflight foundation. It does not provision production keys, publish releases or deploy the host.
+
+## Approved decisions
+
+- AD-19: production authorization uses OpenSSH Ed25519 SSHSIG in namespace `production-approval@personal.ai.platform`.
+- AD-20: the future production signing key is dedicated, passphrase-protected, held primarily on DEV, backed up offline in encrypted form, excluded from ssh-agent, separate from SSH authentication keys, and absent from GitHub, Actions, repositories and deployment hosts.
+- AD-21: authorizations carry a monotonically increasing signed sequence. Highest accepted sequence, currently deployed release, last known-good release and pending verified authorization are distinct. Rollback requires a new higher sequence.
+- AD-22: production releases will be immutable. Local preflight requires that policy. Immutability is not enabled by this increment.
+- AD-23: maximum authorization lifetime is seven days. Expiration prevents a new deployment. It does not invalidate an existing successful deployment or required recovery.
+- AD-24: promotion requires the candidate commit to be current `main`. A published valid authorization remains applicable after `main` advances.
+- AD-25: live provenance verification uses the official GitHub CLI. Trusted roots refresh every 24 hours and may be reused for at most seven days. Trust-root freshness is independent of the seven-day production approval lifetime.
+
+Option B remains in force: a successful merge or push to `main` never authorizes production by itself.
+
+## Trust boundaries
+
+- Candidate bytes, manifests, attestations and release prose are untrusted until independently verified.
+- Trust policy, allowed signers, revocation data and verification tools are supplied from outside the candidate.
+- Structural candidate validity, cryptographic provenance, production authorization and promotion eligibility are separate verdicts.
+- `ops/platform_authorization.py` verifies canonical approval bytes and reconciles candidate identity.
+- `ops/platform_promotion.py` evaluates sequence policy and read-only promotion preflight.
+- Live GitHub CLI attestation verification is implemented by `ops/platform_provenance.py`. Synthetic sealed provenance fixtures live under `tests/` and are not a production construction path.
+- The trusted verifier process is the security boundary. Naming, private members and sealed objects do not isolate arbitrary code already executing inside that process. Candidate-controlled code is never executed.
+
+## Authorization contract
+
+Canonical JSON uses the existing sorted-key UTF-8 encoding with a trailing newline. Only schema version 1 is accepted. Duplicate keys, unexpected fields, non-canonical bytes, Boolean integers, invalid digests, ambiguous timestamps and inputs larger than 16 KiB are rejected.
+
+Directly signed fields:
+
+- `schema_version`, `kind`, `repository`, `repository_id`, `channel`
+- `release_tag`, `action`, `sequence`, `approval_id`
+- `source_commit`, `source_tree`, `source_ref`
+- `workflow_path`, `workflow_run_id`, `workflow_run_attempt`
+- `bundle_filename`, `bundle_byte_size`, `bundle_sha256`
+- `manifest_filename`, `manifest_sha256`
+- `attestation_filename`, `attestation_sha256`
+- `issued_at`, `expires_at`, `signer_key_id`
+- `previous_bundle_sha256`
+
+Transitively bound through independently verified immutable content:
+
+- Manifest workflow, event, run, attempt, tree and bundle identity, because the manifest digest is signed
+- Bundle commit and tree, because the bundle digest is signed
+- Portable attestation subjects, because the attestation digest is signed
+
+Independently trusted policy, never taken from the candidate:
+
+- Expected repository, repository ID, channel, namespace and signer identity
+- Allowed-signers and revocation files
+- Trusted workflow, source ref and push event
+- GitHub-hosted runner requirement
+- Seven-day lifetime and five-minute clock skew
+- Current `main` identity at promotion time
+- Immutable-release requirement and production asset allowlist
+
+Numeric GitHub release IDs, asset IDs and publication timestamps are excluded because they do not exist at signing time. Release tag `prod-<sequence>` is signed.
+
+## Verification
+
+Detached SSHSIG verification uses `ssh-keygen -Y verify` with an explicit identity, namespace, allowed-signers file and optional OpenSSH KRL revocation file. Verification does not read private keys or use ssh-agent. Missing tools, invalid trust files, timeouts and non-zero results fail closed.
+
+Live provenance verification uses an explicitly selected official GitHub CLI executable. The adapter verifies the exact bundle and manifest, requires one shared SLSA provenance v1 statement covering both subjects, and reconciles authenticated certificate claims for repository, repository ID, signer workflow, source commit, source ref, event, runner, workflow run and attempt. Predicate contents are not treated as authenticated policy. Structural candidate validity, verified provenance, production authorization, publication eligibility and deployment eligibility remain separate. Successful provenance verification does not authorize production.
+
+Trust roots are supplied independently of candidate assets. `gh attestation trusted-root` retrieves public Sigstore and GitHub trust material through TUF. An exported `trusted_root.jsonl` file has no built-in freshness expiration, so local policy records retrieval time separately from cryptographic verification. A validated cache may be reused for 24 hours. After 24 hours a refresh is due. A successful authenticated refresh replaces the cache. A failed refresh preserves previously validated roots and may continue to use them until the seven-day maximum age. Missing, malformed, untrusted or expired roots block new trusted verification. File copies, modification timestamps and failed refresh attempts do not reset freshness. An unreliable clock fails closed. Candidate-supplied trust roots are rejected. Existing successful deployments remain operational if a later refresh fails.
+
+Credential-free portable verification is supported when a portable attestation, explicit trusted root and isolated GitHub CLI configuration are supplied. Hosted verification may use existing read authentication to fetch attestations. Network-assisted trust retrieval is distinct from verification with an already prepared trusted root.
+
+Reconciliation reuses `ops/platform_candidate.py` for structural bundle and manifest checks, then requires sealed verified provenance for repository ID, workflow, source, run, attempt, runner and jointly attested subjects. An altered positive run ID in a structurally valid manifest is rejected once authorization and provenance are compared. Manifest provenance prose is not an authorization control.
+
+Verification never executes candidate-supplied Python, shell or Git hooks.
+
+## Sequence, rollback and expiration
+
+Policy evaluation uses an injectable trusted UTC clock and explicit trusted state. Missing state is not treated as first-time initialization unless bootstrap is explicit.
+
+Authorization ordering is independent of consecutive delivery. A valid authenticated sequence only needs to be greater than the trusted high-water mark. Intermediate sequence numbers do not need to have been received, accepted or deployed. Deployment compatibility, rollback preconditions and expiration remain enforceable across a gap.
+
+Untrusted sequence claims in an unverified document are not authorization state. Policy evaluation consumes an approval that has already passed signature verification. An invalid, expired or unauthenticated higher sequence cannot advance trusted state and cannot prevent later consideration of an independently valid release. A newer ineligible authorization does not fall back to an older release.
+
+Accepted outcomes include a new authorization, exact pending retry, already completed authorization, replay, conflicting sequence reuse, unauthorized downgrade and newly authorized rollback. A failed deployment does not lower the high-water mark. An invalid higher sequence cannot poison trusted state.
+
+Future host persistence must update this state atomically under the existing host-local mutation lock. This increment implements pure evaluation and local test serialization only.
+
+## Promotion preflight
+
+Unsigned candidate eligibility and signed publication eligibility are separate, so publication does not depend on circular prerequisites.
+
+Expected production assets:
+
+- `personal.ai.platform-<commit>.bundle`
+- `personal.ai.platform-<commit>.manifest.json`
+- `attestation.sigstore.json`
+- `approval.json`
+- `approval.json.sig`
+
+Signed preflight verifies the detached SSHSIG with independently supplied trust policy. A Boolean success flag is not accepted as signature or provenance evidence. Preflight can report verification success. It never authorizes a GitHub write. A future publisher must recheck live `main` and draft bytes immediately before publication and verify published state afterward. Independent GitHub operations are not atomic. Host-side authorization verification does not require the candidate commit to remain current `main`.
+
+## Operator release preparation
+
+Read-only inspection:
+
+```
+python ops/platform_release.py inspect
+python ops/platform_release.py inspect --historical
+```
+
+The command discovers the current `main` candidate, or the accepted historical candidate when `--historical` is used, retrieves that retained candidate, validates structure, verifies provenance and reports publication blockers. Source-tree identity is taken from the selected commit, including when `main` has advanced past a historical candidate. When several successful runs match the selected commit, the highest successful run ID is used. Multiple matching artifacts are rejected. It does not create a production approval, sign bytes or publish a release. Full digests remain available in the summary. Untrusted display text is sanitized.
+
+Approval preparation, sequence allocation, ephemeral signing and dry-run publication planning are implemented for synthetic qualification. Production signing remains disabled. The ordinary coding-agent environment must not hold the production signing key. Future interactive signing belongs in a separate trusted operator environment and must revalidate the exact reviewed bytes immediately before signing. An interactive prompt alone does not protect a signing key from a compromised process.
+
+Sequence allocation uses trusted operator history. Missing history does not reset the sequence to one unless first production initialization is explicit. GitHub tags, editable release metadata and unverified sequence claims are not trusted history. Sequence gaps remain permitted.
+
+The dry-run publication plan lists future steps without performing GitHub writes. `github_write_authorized` and `publication_authorized` remain false. Disabled or unknown release immutability is a publication blocker.
+
+## Anonymous consumer discovery
+
+The host-facing consumer is `ops/platform_consumer.py`. One bounded cycle discovers public releases anonymously, retrieves lightweight approval metadata first, independently verifies the signed authorization contract, then retrieves and verifies the exact candidate bytes.
+
+```
+python ops/platform_consumer.py --discover-only
+python ops/platform_consumer.py --allowed-signers <allowed-signers> --signer-identity <identity> --trusted-root <trusted-root.jsonl> --trusted-root-retrieved-at <utc> --staging-dir <disposable-dir>
+```
+
+Discovery does not use GitHub tokens, GitHub CLI authentication or workstation credentials. TLS verification and hostname checks remain required. On Windows, the consumer loads currently valid server-authentication roots from the local store because expired intermediate certificates in that store can otherwise cause OpenSSL to reject a valid GitHub chain. That Windows path uses the public `ssl.enum_certificates` API and the private `ssl._ssl._test_decode_cert` helper solely to skip expired roots. Linux continues to use the default certificate verification path. GitHub `latest`, titles, notes, publication order and unverified sequence claims are not authorization. Drafts, prereleases and non-`prod-<sequence>` tags are ignored. Incomplete pagination fails closed.
+
+The publisher verifies repository release immutability before publication. The anonymous consumer verifies the `immutable` property of each published release being evaluated. The administrative immutability endpoint is not used during ordinary discovery. Missing, malformed or false release immutability is rejected. The actual tagged commit is resolved from the Git tag reference, including bounded annotated-tag dereferencing. `target_commitish` alone is not proof of the tagged commit.
+
+The approved polling interval remains five minutes. Unauthenticated REST requests are limited to 60 per hour per IP. Conditional ETag requests still count against that unauthenticated quota. After repository identity is cached, an unchanged in-process cycle uses one conditional releases request. Twelve unchanged in-process cycles therefore use about twelve requests per hour, plus the initial identity check. A future host timer that starts a new process every five minutes uses two requests per unchanged cycle unless repository identity, ETag and inventory cache are persisted: one identity request and one releases request. Twelve such process starts therefore use about twenty-four requests per hour. Worst case remains bounded by five release pages and twenty requests per cycle. HTTP 304 reuses cached discovery metadata only as a hint and cannot authorize a changed or expired release. The consumer keeps a small remaining-quota reserve before asset retrieval. Rate limits honor `Retry-After`, reset time and bounded backoff. Empty inventory is not a deployment failure. Concurrent discovery in one staging directory is excluded by a PID lock. A leftover lock whose recorded process is no longer running is recovered; an unreadable lock fails closed.
+
+Expected assets remain the five production files. Approval and signature are retrieved before the bundle. Redirects must stay on documented GitHub HTTPS hosts. Credentials are never forwarded.
+
+A newer authenticated authorization that is expired, incomplete or conflicting blocks selection. The consumer does not fall back to an older release in that case. An unauthenticated higher sequence claim cannot poison host state. Sequence gaps remain permitted. Discovery does not advance trusted deployment state.
+
+Verified handoff is a sealed in-process result bound to exact staged digests. It is not deployment authorization. Future apply must revalidate bytes, signature and freshness under the host mutation lock.
+
+Two operational questions remain open: whether independent production signing is ultimately required and how signing keys would be held, and whether workstation-maintained authorization history is required. This consumer continues to verify the existing signed contract and does not introduce an unsigned fallback or a workstation authorization database. Host replay state remains independent of the operator workstation.
+
+## Remaining boundaries
+
+Production key generation, production signing, GitHub publication, immutable-release enablement, official host `gh` installation, persistent host trust-root provisioning, systemd polling, notification and deployment apply remain later increments. Host apply is deferred to 03C-05E. Manual SSH recovery remains available.
+
+## Future host polling contract
+
+03C-05E may schedule one consumer process every five minutes. That process must receive independently provisioned trust material and must not treat discovery cache as authorization.
+
+Trusted persistent host state:
+
+- Allowed-signers file, signer identity and optional revocation file
+- Trusted-root file and separately recorded retrieval time
+- Host authorization replay state: initialized flag, highest accepted sequence, pending, deployed, last known-good and completed approval identities
+
+Untrusted persistent cache, optional and never authoritative:
+
+- Repository identity already verified
+- Releases URL, ETag, completeness and inventory hint
+- Rate-limit remaining, reset and consecutive failure count
+
+Each new process without that cache performs repository identity discovery and one releases listing. Asset retrieval occurs only after an eligible immutable `prod-<sequence>` hint is present. Interrupted discovery must leave trusted replay state unchanged. No daemon or database is required.

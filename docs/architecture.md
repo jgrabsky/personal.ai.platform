@@ -12,12 +12,23 @@ These decisions govern infrastructure work in this repository. They supersede ea
 
 ## Execution model
 
+Current operational capability remains operator-initiated:
+
 - Ansible runs locally on the platform host.
 - Deployment is operator-initiated through SSH.
 - No continuously running deployment agent is required.
 - Clients do not need Ansible, WSL, or BIOS changes.
 - Privileged tasks use interactive sudo. Permanent passwordless sudo is not required.
 - Deployment uses an explicitly approved full Git commit SHA and a clean isolated checkout of that revision.
+- Manual recovery remains available from an approved checkout or Git bundle.
+
+Approved future direction, not yet implemented on the host:
+
+- Production authorization is an independent signed approval of exact tested bytes. See [authorization](authorization.md). Read-only release inspection and dry-run publication planning do not authorize publication.
+- Production releases will be immutable GitHub Releases.
+- The platform host will retrieve published releases anonymously and poll on a host-owned five-minute schedule. Discovery and verification are implemented locally; live polling is not installed.
+- Host apply, recovery automation and notification remain later increments.
+- A successful merge, CI run, candidate artifact or attestation still does not authorize production.
 
 ## Scope
 
@@ -103,6 +114,7 @@ The controller needs read access to the approved commit. It does not need Git wr
 - If the repository is private, copy a Git bundle or an existing checkout from an authorized client, or use a server-local read-only deploy key.
 - Offline bundle deployment is explicit. Fetch failures are not ignored.
 - After successful trusted `main` CI, the repository may stage a self-contained Git bundle and manifest as a release candidate. Staging, digest verification and GitHub-native attestation do not authorize production execution.
+- Production execution requires independently verified provenance and a separately signed authorization of those exact bytes.
 - Do not embed credentials in this repository.
 
 ## Controller packages

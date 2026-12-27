@@ -89,7 +89,7 @@ gh attestation verify personal.ai.platform-<commit>.bundle --repo jgrabsky/perso
 gh attestation verify personal.ai.platform-<commit>.manifest.json --repo jgrabsky/personal.ai.platform --bundle attestation.sigstore.json --signer-workflow jgrabsky/personal.ai.platform/.github/workflows/ci.yml --source-digest <commit> --source-ref refs/heads/main
 ```
 
-Both subjects must verify against the same trusted workflow, source digest and source ref. An attestation from an unrelated workflow in the same repository is not sufficient. An unattested checksum file is not proof of authenticity. Manifest self-consistency is not trusted authenticity.
+Both subjects must verify against the same trusted workflow, source digest and source ref. The implemented adapter also requires one shared provenance statement, authenticated certificate claims and independently supplied trust policy. An attestation from an unrelated workflow in the same repository is not sufficient. An unattested checksum file is not proof of authenticity. Manifest self-consistency is not trusted authenticity. Successful provenance verification is not production authorization.
 
 The candidate job permissions are `contents: read`, `id-token: write`, `attestations: write` and `actions: read`. `actions: read` is used only to detect an existing artifact for the same workflow run. Pull-request jobs remain read-only. The workflow does not grant `contents: write`.
 
@@ -127,6 +127,6 @@ Existing manual recovery remains available: copy an approved checkout or Git bun
 
 ## Reuse
 
-Keep offline tests, bounded external checks, pinned actions, least-privilege workflow permissions and stable check names. Do not treat CI success, candidate retention or attestation as deployment approval. Live main-push candidate generation, attestation issuance and independent download verification remain pending until a trusted `main` CI run after merge.
+Keep offline tests, bounded external checks, pinned actions, least-privilege workflow permissions and stable check names. Do not treat CI success, candidate retention or attestation as deployment approval. Trusted `main` candidate generation and attestation are implemented. Independent production authorization is described in [authorization](authorization.md).
 
-Anonymous public retrieval of a candidate for an offline host is a later increment. Actions artifacts require authentication and expire.
+Actions artifacts require authentication and expire. Structural candidate validation alone does not prove trusted provenance. Operator inspection of a retained candidate and anonymous consumer verification of a published immutable release are described in [authorization](authorization.md). Host polling and deployment apply remain later increments.
