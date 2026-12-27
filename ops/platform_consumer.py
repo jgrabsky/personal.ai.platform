@@ -772,6 +772,7 @@ def _run_discovery_cycle_locked(
     cache = dict(cache or {})
     remaining = remaining_quota(transport)
     if remaining is not None and remaining <= 0:
+        failures = int(cache.get("consecutive_failures") or 0) + 1
         return {
             "outcome": "rate-limited",
             "accepted": False,
@@ -785,6 +786,7 @@ def _run_discovery_cycle_locked(
                 retry_after=getattr(transport, "retry_after", None),
                 reset_at=getattr(transport, "rate_limit_reset", None),
                 clock=clock,
+                failures=failures,
             ),
         }
     if cache.get("repository_verified") is not True:
@@ -881,6 +883,7 @@ def _run_discovery_cycle_locked(
             pass
     remaining = remaining_quota(transport)
     if remaining is not None and remaining < RATE_LIMIT_RESERVE:
+        failures = int(cache.get("consecutive_failures") or 0) + 1
         return {
             "outcome": "rate-limited",
             "accepted": False,
@@ -889,6 +892,13 @@ def _run_discovery_cycle_locked(
             "state_advanced": False,
             "deployment_preserved": True,
             "cache": cache,
+            "retry": recommended_retry(
+                ConsumerError("Anonymous GitHub quota reserve is too low for asset retrieval"),
+                retry_after=getattr(transport, "retry_after", None),
+                reset_at=getattr(transport, "rate_limit_reset", None),
+                clock=clock,
+                failures=failures,
+            ),
         }
     if trust_policy is None or provenance_policy is None:
         raise ConsumerError("Independent trust material is missing")

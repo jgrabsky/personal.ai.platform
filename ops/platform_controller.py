@@ -32,7 +32,6 @@ CONTROLLER_SCHEMA_VERSION = 1
 CACHE_SCHEMA_VERSION = 1
 STAGING_SCHEMA_VERSION = 1
 MAX_CACHE_BYTES = 1024 * 1024
-MAX_STAGING_RECORD_BYTES = 64 * 1024
 MAX_CACHE_RELEASES = platform_consumer.MAX_PAGES * platform_consumer.PER_PAGE
 MAX_BACKOFF_S = 3600
 MIN_BACKOFF_S = 60
@@ -77,16 +76,6 @@ CACHE_FIELDS = {
     "next_eligible_at",
     "last_clock_at",
 }
-STAGING_FIELDS = {
-    "schema_version",
-    "approval_id",
-    "sequence",
-    "release_tag",
-    "source_commit",
-    "staged_digests",
-}
-
-
 class ControllerError(Exception):
     """Raised when the verification controller fails closed."""
 
@@ -334,6 +323,35 @@ def rate_limit_failure(reason: object, transport: object) -> bool:
     return "rate limit" in text or "access restriction" in text
 
 
+def server_retry_guided(transport: object, clock: platform_authorization.TrustedClock) -> bool:
+    retry_after = getattr(transport, "retry_after", None)
+    reset_at = getattr(transport, "rate_limit_reset", None)
+    if isinstance(retry_after, str) and retry_after.isdigit():
+        return True
+    return bool(isinstance(reset_at, str) and reset_at.isdigit() and clock.reliable)
+
+
+def cycle_backoff_delay(
+    *,
+    transport: platform_consumer.ReleaseTransport,
+    clock: platform_authorization.TrustedClock,
+    failures: int,
+    retry: Mapping[str, Any] | None = None,
+) -> int:
+    delay = bounded_delay_seconds(
+        retry_after=getattr(transport, "retry_after", None),
+        reset_at=getattr(transport, "rate_limit_reset", None),
+        clock=clock,
+        failures=max(failures, 1),
+    )
+    retry_payload = retry if isinstance(retry, Mapping) else {}
+    if server_retry_guided(transport, clock):
+        return delay
+    if isinstance(retry_payload.get("delay_s"), int) and not isinstance(retry_payload.get("delay_s"), bool):
+        delay = max(delay, min(max(int(retry_payload["delay_s"]), MIN_BACKOFF_S), MAX_BACKOFF_S))
+    return delay
+
+
 def persist_rate_limit_backoff(
     cache_path: pathlib.Path,
     cache: Mapping[str, Any],
@@ -344,15 +362,7 @@ def persist_rate_limit_backoff(
 ) -> str:
     updated = dict(cache)
     failures = int(updated.get("consecutive_failures") or 0) + 1
-    delay = bounded_delay_seconds(
-        retry_after=getattr(transport, "retry_after", None),
-        reset_at=getattr(transport, "rate_limit_reset", None),
-        clock=clock,
-        failures=failures,
-    )
-    retry_payload = retry if isinstance(retry, Mapping) else {}
-    if isinstance(retry_payload.get("delay_s"), int):
-        delay = min(max(int(retry_payload["delay_s"]), MIN_BACKOFF_S), MAX_BACKOFF_S)
+    delay = cycle_backoff_delay(transport=transport, clock=clock, failures=failures, retry=retry)
     eligible = utc_timestamp(clock.now + timedelta(seconds=delay))
     updated.update(
         {
@@ -427,26 +437,6 @@ def write_staging_record(path: pathlib.Path, approval: Mapping[str, Any], digest
         "staged_digests": dict(digests),
     }
     write_bytes_atomic(path, platform_authorization.canonical_json_bytes(payload))
-
-
-def load_staging_record(path: pathlib.Path) -> dict[str, Any] | None:
-    if not path.exists():
-        return None
-    _require_regular_file(path, "Staging record")
-    raw = path.read_bytes()
-    if len(raw) == 0 or len(raw) > MAX_STAGING_RECORD_BYTES:
-        raise ControllerError("Staging record is corrupted")
-    try:
-        loaded = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
-    except (UnicodeDecodeError, json.JSONDecodeError, ControllerError) as exc:
-        raise ControllerError("Staging record is corrupted") from exc
-    if not isinstance(loaded, dict) or set(loaded) != STAGING_FIELDS:
-        raise ControllerError("Staging record is corrupted")
-    if loaded.get("schema_version") != STAGING_SCHEMA_VERSION:
-        raise ControllerError("Staging record schema is incompatible")
-    if platform_authorization.canonical_json_bytes(loaded) != raw:
-        raise ControllerError("Staging record is corrupted")
-    return loaded
 
 
 def revalidate_staged_material(
@@ -816,14 +806,12 @@ def run_verification_cycle(
             failures = int(updated_cache.get("consecutive_failures") or 0)
             if outcome != "verification-failed":
                 failures += 1
-            delay = bounded_delay_seconds(
-                retry_after=getattr(transport, "retry_after", None),
-                reset_at=getattr(transport, "rate_limit_reset", None),
+            delay = cycle_backoff_delay(
+                transport=transport,
                 clock=clock,
                 failures=max(failures, 1),
+                retry=retry,
             )
-            if isinstance(retry.get("delay_s"), int):
-                delay = min(max(int(retry["delay_s"]), MIN_BACKOFF_S), MAX_BACKOFF_S)
             eligible = clock.now + timedelta(seconds=delay)
             updated_cache["consecutive_failures"] = min(max(failures, 1), 32)
             updated_cache["next_eligible_at"] = utc_timestamp(eligible)
@@ -892,28 +880,74 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--state-file", required=True)
     parser.add_argument("--trust-dir", required=True)
     parser.add_argument("--allowed-signers", required=True)
-    parser.add_argument("--signer-identity", required=True)
+    parser.add_argument("--signer-identity")
+    parser.add_argument("--signer-identity-file")
     parser.add_argument("--revoked-signers")
     parser.add_argument("--gh")
-    parser.add_argument("--clock-status", required=True, choices=CLOCK_STATUSES)
+    parser.add_argument("--ssh-keygen")
+    parser.add_argument("--clock-status", choices=CLOCK_STATUSES)
+    parser.add_argument("--observe-clock", action="store_true")
+    parser.add_argument("--operational", action="store_true")
     parser.add_argument("--refresh-roots", action="store_true")
+    parser.add_argument("--clock-observation")
+    parser.add_argument("--timedatectl", default="/usr/bin/timedatectl")
     return parser
+
+
+def resolve_cli_clock_health(args: argparse.Namespace) -> ClockHealth:
+    observe = bool(args.observe_clock or args.operational)
+    if args.operational and args.clock_status:
+        raise ControllerError("Operational invocation cannot supply clock status")
+    if observe:
+        import platform_clock
+
+        observation = pathlib.Path(args.clock_observation) if args.clock_observation else (
+            pathlib.Path(args.work_dir) / platform_clock.OBSERVATION_FILENAME
+        )
+        return platform_clock.observe_clock_health(
+            observation_path=observation,
+            timedatectl=args.timedatectl,
+        )
+    if args.clock_status not in CLOCK_STATUSES:
+        raise ControllerError("Clock health status is required")
+    return ClockHealth(
+        status=args.clock_status,
+        now=datetime.now(timezone.utc) if args.clock_status == CLOCK_RELIABLE else None,
+    )
+
+
+def operational_refresh_roots(args: argparse.Namespace) -> bool:
+    return True if args.operational else bool(args.refresh_roots)
+
+
+def resolve_signer_identity(args: argparse.Namespace) -> str:
+    if args.signer_identity and args.signer_identity_file:
+        raise ControllerError("Signer identity must come from one independent source")
+    if args.signer_identity_file:
+        path = pathlib.Path(args.signer_identity_file)
+        _require_regular_file(path, "Signer identity")
+        identity = path.read_text(encoding="utf-8").strip()
+        if not identity or any(ch.isspace() for ch in identity):
+            raise ControllerError("Signer identity is invalid")
+        return identity
+    if args.signer_identity:
+        return str(args.signer_identity)
+    raise ControllerError("Signer identity is required")
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    clock_health = ClockHealth(
-        status=args.clock_status,
-        now=datetime.now(timezone.utc) if args.clock_status == CLOCK_RELIABLE else None,
-    )
     try:
+        if args.operational and not args.gh:
+            raise ControllerError("Operational invocation requires an explicit GitHub CLI path")
+        clock_health = resolve_cli_clock_health(args)
         trust = platform_authorization.TrustPolicy(
-            signer_identity=args.signer_identity,
+            signer_identity=resolve_signer_identity(args),
             namespace=platform_authorization.PRODUCTION_NAMESPACE,
             allowed_signers_path=pathlib.Path(args.allowed_signers),
             revoked_signers_path=pathlib.Path(args.revoked_signers) if args.revoked_signers else None,
-            ssh_keygen=platform_authorization.resolve_ssh_keygen(),
+            ssh_keygen=platform_authorization.resolve_ssh_keygen(args.ssh_keygen),
         )
         provenance = platform_provenance.LiveProvenancePolicy(
             gh_executable=platform_provenance.resolve_gh(args.gh),
@@ -931,7 +965,7 @@ def main(argv: list[str] | None = None) -> int:
             trust_policy=trust,
             provenance_policy=provenance,
             trust_dir=pathlib.Path(args.trust_dir),
-            refresh_roots=args.refresh_roots,
+            refresh_roots=operational_refresh_roots(args),
         )
     except (
         ControllerError,
