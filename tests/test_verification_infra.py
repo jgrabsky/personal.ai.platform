@@ -575,6 +575,8 @@ class SystemdAndIacStaticTest(unittest.TestCase):
             self.assertFalse(operator["ready"])
 
     def test_readiness_accepts_installed_current_symlink(self) -> None:
+        if os.name == "nt":
+            self.skipTest("POSIX verifier layout is required for installed current-selector readiness")
         with tempfile.TemporaryDirectory(prefix="platform-ready-link-") as raw:
             root = pathlib.Path(raw)
             revision = root / "revisions" / ("a" * 40)
