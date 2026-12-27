@@ -129,4 +129,4 @@ Existing manual recovery remains available: copy an approved checkout or Git bun
 
 Keep offline tests, bounded external checks, pinned actions, least-privilege workflow permissions and stable check names. Do not treat CI success, candidate retention or attestation as deployment approval. Trusted `main` candidate generation and attestation are implemented. Independent production authorization is described in [authorization](authorization.md).
 
-Anonymous public retrieval of a candidate for an offline host is a later increment. Actions artifacts require authentication and expire. Structural candidate validation alone does not prove trusted provenance. Operator inspection of a retained candidate and anonymous consumer verification are described in [authorization](authorization.md).
+Actions artifacts require authentication and expire. Structural candidate validation alone does not prove trusted provenance. Operator inspection of a retained candidate and anonymous consumer verification of a published immutable release are described in [authorization](authorization.md). Host polling and deployment apply remain later increments.

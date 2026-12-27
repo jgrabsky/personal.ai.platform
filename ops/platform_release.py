@@ -139,6 +139,17 @@ def discover_candidate(
         raise ReleaseError("Current main identity is unavailable")
     current_main = str(main["sha"])
     target = HISTORICAL_COMMIT if historical else current_main
+    if target == current_main:
+        selected_commit = main
+    else:
+        selected_commit = reader.get_json(
+            f"repos/{platform_authorization.EXPECTED_REPOSITORY}/commits/{target}"
+        )
+        if not isinstance(selected_commit, dict) or str(selected_commit.get("sha") or "") != target:
+            raise ReleaseError("Selected commit identity is unavailable")
+    source_tree = str((selected_commit.get("commit") or {}).get("tree", {}).get("sha") or "")
+    if not platform_candidate.SHA_RE.fullmatch(source_tree):
+        raise ReleaseError("Selected source tree is unavailable")
     runs_payload = reader.get_json(
         f"repos/{platform_authorization.EXPECTED_REPOSITORY}/actions/workflows/{WORKFLOW_FILE}/runs"
         f"?branch=main&event=push&per_page=20"
@@ -223,7 +234,7 @@ def discover_candidate(
         "repository_id": platform_authorization.EXPECTED_REPOSITORY_ID,
         "current_main": current_main,
         "source_commit": target,
-        "source_tree": str((main.get("commit") or {}).get("tree", {}).get("sha") or ""),
+        "source_tree": source_tree,
         "workflow_run_id": run_id,
         "workflow_run_attempt": attempt,
         "workflow_path": platform_authorization.EXPECTED_WORKFLOW_REF,
@@ -238,7 +249,7 @@ def discover_candidate(
         "candidate_generation": conclusions.get("release-candidate", ""),
         "historical": historical or target == HISTORICAL_COMMIT,
         "current_main_match": current_main == target,
-        "download_authorized": target == HISTORICAL_COMMIT,
+        "download_authorized": True,
     }
 
 
@@ -603,6 +614,7 @@ def inspect_live_candidate(
 ) -> dict[str, Any]:
     clock = clock or platform_authorization.TrustedClock(now=datetime.now(timezone.utc), reliable=True)
     reader = reader or GhApiClient(platform_provenance.resolve_gh())
+    work_dir.mkdir(parents=True, exist_ok=True)
     discovery = discover_candidate(reader, historical=historical, clock=clock)
     immutability = reader.get_json(f"repos/{platform_authorization.EXPECTED_REPOSITORY}/immutable-releases")
     enabled = immutability.get("enabled") if isinstance(immutability, dict) else None

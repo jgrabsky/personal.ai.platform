@@ -58,9 +58,15 @@ class FakeReader:
         return self.archives[path]
 
 
-def discovery_payloads(commit: str, *, extra_runs: list[dict[str, object]] | None = None, **overrides: object) -> dict[str, object]:
+def discovery_payloads(
+    commit: str,
+    *,
+    extra_runs: list[dict[str, object]] | None = None,
+    run_id: int = 44,
+    **overrides: object,
+) -> dict[str, object]:
     run = {
-        "id": 44,
+        "id": run_id,
         "run_attempt": 1,
         "head_sha": commit,
         "event": "push",
@@ -92,8 +98,8 @@ def discovery_payloads(commit: str, *, extra_runs: list[dict[str, object]] | Non
         f"repos/{platform_authorization.EXPECTED_REPOSITORY}/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=20": {
             "workflow_runs": runs
         },
-        f"repos/{platform_authorization.EXPECTED_REPOSITORY}/actions/runs/44": run,
-        f"repos/{platform_authorization.EXPECTED_REPOSITORY}/actions/runs/44/attempts/1/jobs": {
+        f"repos/{platform_authorization.EXPECTED_REPOSITORY}/actions/runs/{run_id}": run,
+        f"repos/{platform_authorization.EXPECTED_REPOSITORY}/actions/runs/{run_id}/attempts/1/jobs": {
             "jobs": [
                 {"name": "windows-offline", "conclusion": "success"},
                 {"name": "linux-offline", "conclusion": "success"},
@@ -101,7 +107,7 @@ def discovery_payloads(commit: str, *, extra_runs: list[dict[str, object]] | Non
                 {"name": "release-candidate", "conclusion": "success"},
             ]
         },
-        f"repos/{platform_authorization.EXPECTED_REPOSITORY}/actions/runs/44/artifacts?per_page=100": {
+        f"repos/{platform_authorization.EXPECTED_REPOSITORY}/actions/runs/{run_id}/artifacts?per_page=100": {
             "artifacts": [artifact]
         },
         f"repos/{platform_authorization.EXPECTED_REPOSITORY}/immutable-releases": {"enabled": False},
@@ -197,6 +203,26 @@ class CandidateDiscoveryTest(unittest.TestCase):
         }
         with self.assertRaises(platform_release.ReleaseError):
             platform_release.discover_candidate(FakeReader(drifted), clock=CLOCK)
+
+        historical_tree = "f" * 40
+        historical = discovery_payloads(platform_release.HISTORICAL_COMMIT)
+        historical[f"repos/{platform_authorization.EXPECTED_REPOSITORY}/commits/main"] = {
+            "sha": "e" * 40,
+            "commit": {"tree": {"sha": "b" * 40}},
+        }
+        historical[f"repos/{platform_authorization.EXPECTED_REPOSITORY}/commits/{platform_release.HISTORICAL_COMMIT}"] = {
+            "sha": platform_release.HISTORICAL_COMMIT,
+            "commit": {"tree": {"sha": historical_tree}},
+        }
+        discovered_historical = platform_release.discover_candidate(
+            FakeReader(historical),
+            historical=True,
+            clock=CLOCK,
+        )
+        self.assertEqual(discovered_historical["source_commit"], platform_release.HISTORICAL_COMMIT)
+        self.assertEqual(discovered_historical["source_tree"], historical_tree)
+        self.assertFalse(discovered_historical["current_main_match"])
+        self.assertTrue(discovered_historical["download_authorized"])
 
         with self.assertRaises(platform_release.ReleaseError):
             platform_release.discover_candidate(
@@ -510,20 +536,46 @@ class OperatorPreparationTest(unittest.TestCase):
         self.assertNotIn("gh release create", source)
         self.assertIn("Production signing is disabled", source)
 
-    def test_inspect_refuses_unauthorized_download_and_staging_rejects_extra_assets(self) -> None:
-        payloads = discovery_payloads(self.commit)
+    def test_inspect_retrieves_current_candidate_and_staging_rejects_extra_assets(self) -> None:
+        archive = self.directory / "candidate.zip"
+        with zipfile.ZipFile(archive, "w") as handle:
+            handle.write(self.bundle, self.bundle.name)
+            handle.write(self.manifest, self.manifest.name)
+            handle.write(self.attestation, self.attestation.name)
+        archive_bytes = archive.read_bytes()
+        payloads = discovery_payloads(self.commit, run_id=12)
         payloads[f"repos/{platform_authorization.EXPECTED_REPOSITORY}/commits/main"] = {
             "sha": self.commit,
             "commit": {"tree": {"sha": self.tree}},
         }
+        payloads[f"repos/{platform_authorization.EXPECTED_REPOSITORY}/actions/runs/12/artifacts?per_page=100"] = {
+            "artifacts": [
+                {
+                    "id": 55,
+                    "name": platform_candidate.artifact_name(self.commit),
+                    "expired": False,
+                    "expires_at": "2027-03-26T22:05:57Z",
+                    "size_in_bytes": len(archive_bytes),
+                    "digest": "sha256:" + hashlib.sha256(archive_bytes).hexdigest(),
+                }
+            ]
+        }
         summary = platform_release.inspect_live_candidate(
             historical=False,
             work_dir=self.directory / "inspect",
-            reader=FakeReader(payloads),
+            reader=FakeReader(
+                payloads,
+                archives={
+                    f"repos/{platform_authorization.EXPECTED_REPOSITORY}/actions/artifacts/55/zip": archive_bytes
+                },
+            ),
             clock=CLOCK,
             provenance_verifier=lambda *args, **kwargs: self._provenance(),
         )
-        self.assertIn("Candidate download is not authorized for this commit", summary["blockers"])
+        self.assertEqual(summary["candidate_status"], "verified")
+        self.assertEqual(summary["provenance_status"], "verified")
+        self.assertNotIn("Candidate download is not authorized for this commit", summary["blockers"])
+        self.assertIn("Publication is not authorized", summary["blockers"])
         self.assertFalse(summary["publication_authorized"])
         self.assertEqual(summary["authorization_status"], "absent")
         approval = platform_release.prepare_unsigned_approval(

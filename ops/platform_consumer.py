@@ -30,6 +30,7 @@ if str(OPS_DIR) not in sys.path:
 
 import platform_authorization
 import platform_candidate
+import platform_lock
 import platform_promotion
 import platform_provenance
 
@@ -471,6 +472,24 @@ def _asset_url(asset: Mapping[str, Any]) -> str:
     return chosen
 
 
+def _copy_staged_approval_assets(source_dir: pathlib.Path, staging_dir: pathlib.Path) -> None:
+    limits = {
+        platform_authorization.APPROVAL_FILENAME: MAX_APPROVAL_BYTES,
+        platform_authorization.APPROVAL_SIGNATURE_FILENAME: MAX_SIGNATURE_BYTES,
+    }
+    for name, limit in limits.items():
+        source = source_dir / name
+        if not source.is_file() or source.is_symlink():
+            raise ConsumerError("Staged release asset is unsafe")
+        payload = source.read_bytes()
+        if len(payload) == 0 or len(payload) > limit:
+            raise ConsumerError("Release asset download is excessive")
+        destination = staging_dir / name
+        destination.write_bytes(payload)
+        if destination.is_symlink() or not destination.is_file():
+            raise ConsumerError("Staged release asset is unsafe")
+
+
 def retrieve_named_asset(
     transport: ReleaseTransport,
     asset: Mapping[str, Any],
@@ -544,6 +563,7 @@ def verify_published_release(
     bootstrap: bool = False,
     provenance_verifier: Callable[..., Any] | None = None,
     tag_commit: str | None = None,
+    approval_source_dir: pathlib.Path | None = None,
 ) -> dict[str, Any]:
     if provenance_policy.trusted_root_path is None:
         raise ConsumerError("Trusted root material is missing or invalid")
@@ -558,8 +578,11 @@ def verify_published_release(
     staging_dir.mkdir(parents=True, exist_ok=True)
     approval_name = platform_authorization.APPROVAL_FILENAME
     signature_name = platform_authorization.APPROVAL_SIGNATURE_FILENAME
-    retrieve_named_asset(transport, assets[approval_name], staging_dir / approval_name, max_bytes=MAX_APPROVAL_BYTES)
-    retrieve_named_asset(transport, assets[signature_name], staging_dir / signature_name, max_bytes=MAX_SIGNATURE_BYTES)
+    if approval_source_dir is None:
+        retrieve_named_asset(transport, assets[approval_name], staging_dir / approval_name, max_bytes=MAX_APPROVAL_BYTES)
+        retrieve_named_asset(transport, assets[signature_name], staging_dir / signature_name, max_bytes=MAX_SIGNATURE_BYTES)
+    else:
+        _copy_staged_approval_assets(approval_source_dir, staging_dir)
     approval = platform_authorization.verify_signed_approval(
         staging_dir / approval_name,
         staging_dir / signature_name,
@@ -669,6 +692,39 @@ def verify_published_release(
     }
 
 
+def _stale_discovery_lock(lock_path: pathlib.Path) -> bool:
+    try:
+        loaded = json.loads(lock_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(loaded, dict):
+        return False
+    pid = loaded.get("pid")
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    return not platform_lock.pid_alive(pid)
+
+
+def _acquire_discovery_lock(lock_path: pathlib.Path) -> None:
+    payload = json.dumps({"pid": os.getpid()}, separators=(",", ":")) + "\n"
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    try:
+        fd = os.open(str(lock_path), flags, 0o600)
+    except FileExistsError:
+        if not _stale_discovery_lock(lock_path):
+            raise ConsumerError("Concurrent discovery is already running")
+        try:
+            lock_path.unlink()
+        except FileNotFoundError:
+            pass
+        try:
+            fd = os.open(str(lock_path), flags, 0o600)
+        except FileExistsError as exc:
+            raise ConsumerError("Concurrent discovery is already running") from exc
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(payload)
+
+
 def run_discovery_cycle(
     *,
     transport: ReleaseTransport,
@@ -680,13 +736,10 @@ def run_discovery_cycle(
     bootstrap: bool = False,
     cache: dict[str, Any] | None = None,
     provenance_verifier: Callable[..., Any] | None = None,
-    immutability_enabled: bool | None = None,
 ) -> dict[str, Any]:
     lock_path = staging_dir / "discovery.lock"
     staging_dir.mkdir(parents=True, exist_ok=True)
-    if lock_path.exists():
-        raise ConsumerError("Concurrent discovery is already running")
-    lock_path.write_text("locked\n", encoding="utf-8")
+    _acquire_discovery_lock(lock_path)
     try:
         return _run_discovery_cycle_locked(
             transport=transport,
@@ -698,7 +751,6 @@ def run_discovery_cycle(
             bootstrap=bootstrap,
             cache=cache,
             provenance_verifier=provenance_verifier,
-            immutability_enabled=immutability_enabled,
         )
     finally:
         if lock_path.exists():
@@ -716,7 +768,6 @@ def _run_discovery_cycle_locked(
     bootstrap: bool = False,
     cache: dict[str, Any] | None = None,
     provenance_verifier: Callable[..., Any] | None = None,
-    immutability_enabled: bool | None = None,
 ) -> dict[str, Any]:
     cache = dict(cache or {})
     remaining = remaining_quota(transport)
@@ -893,6 +944,7 @@ def _run_discovery_cycle_locked(
             bootstrap=bootstrap,
             provenance_verifier=provenance_verifier,
             tag_commit=tag_commit,
+            approval_source_dir=pathlib.Path(str(selected["staging_dir"])),
         )
         cache["verified_release_id"] = selected["release"].get("id")
         cache["verified_handoff"] = result.get("handoff")

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import sys
 import tempfile
@@ -17,6 +18,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 import platform_authorization
 import platform_candidate
 import platform_consumer
+import platform_lock
 import platform_promotion
 import platform_provenance
 import platform_release
@@ -353,6 +355,8 @@ class ProducerConsumerTest(unittest.TestCase):
         self.assertFalse(result["deployment_authorized"])
         self.assertFalse(any("immutable-releases" in url for url in transport.calls))
         self.assertTrue(any("/git/ref/tags/prod-1" in url for url in transport.calls))
+        self.assertEqual(transport.calls.count(f"{platform_consumer.API_ROOT}/assets/approval.json"), 1)
+        self.assertEqual(transport.calls.count(f"{platform_consumer.API_ROOT}/assets/approval.json.sig"), 1)
         handoff = platform_consumer.require_handoff(result["handoff"])
         self.assertEqual(handoff.source_commit, self.commit)
         self.assertEqual(handoff.source_tree, self.tree)
@@ -502,6 +506,34 @@ class ProducerConsumerTest(unittest.TestCase):
                 clock=CLOCK,
                 state=None,
             )
+        live_dir = self.directory / "live-lock"
+        live_dir.mkdir()
+        (live_dir / "discovery.lock").write_text(json.dumps({"pid": os.getpid()}) + "\n", encoding="utf-8")
+        with self.assertRaises(platform_consumer.ConsumerError):
+            platform_consumer.run_discovery_cycle(
+                transport=empty,
+                trust_policy=self.policy,
+                provenance_policy=self.provenance_policy,
+                staging_dir=live_dir,
+                clock=CLOCK,
+                state=None,
+            )
+        stale_dir = self.directory / "stale-lock"
+        stale_dir.mkdir()
+        dead_pid = 999_999
+        if platform_lock.pid_alive(dead_pid):
+            self.skipTest("unexpected live pid")
+        (stale_dir / "discovery.lock").write_text(json.dumps({"pid": dead_pid}) + "\n", encoding="utf-8")
+        recovered = platform_consumer.run_discovery_cycle(
+            transport=empty,
+            trust_policy=self.policy,
+            provenance_policy=self.provenance_policy,
+            staging_dir=stale_dir,
+            clock=CLOCK,
+            state=None,
+        )
+        self.assertEqual(recovered["outcome"], "no-published-release")
+        self.assertFalse((stale_dir / "discovery.lock").exists())
         source = (ROOT / "ops" / "platform_consumer.py").read_text(encoding="utf-8")
         self.assertNotIn("synthetic_verified_provenance_for_tests", source)
         self.assertNotIn("52015574799", source)

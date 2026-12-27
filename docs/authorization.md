@@ -109,7 +109,7 @@ python ops/platform_release.py inspect
 python ops/platform_release.py inspect --historical
 ```
 
-The command discovers the current `main` candidate, or the accepted historical candidate when `--historical` is used, validates structure, verifies provenance and reports publication blockers. When several successful runs match the selected commit, the highest successful run ID is used. Multiple matching artifacts are rejected. It does not create a production approval, sign bytes or publish a release. Full digests remain available in the summary. Untrusted display text is sanitized.
+The command discovers the current `main` candidate, or the accepted historical candidate when `--historical` is used, retrieves that retained candidate, validates structure, verifies provenance and reports publication blockers. Source-tree identity is taken from the selected commit, including when `main` has advanced past a historical candidate. When several successful runs match the selected commit, the highest successful run ID is used. Multiple matching artifacts are rejected. It does not create a production approval, sign bytes or publish a release. Full digests remain available in the summary. Untrusted display text is sanitized.
 
 Approval preparation, sequence allocation, ephemeral signing and dry-run publication planning are implemented for synthetic qualification. Production signing remains disabled. The ordinary coding-agent environment must not hold the production signing key. Future interactive signing belongs in a separate trusted operator environment and must revalidate the exact reviewed bytes immediately before signing. An interactive prompt alone does not protect a signing key from a compromised process.
 
@@ -126,11 +126,11 @@ python ops/platform_consumer.py --discover-only
 python ops/platform_consumer.py --allowed-signers <allowed-signers> --signer-identity <identity> --trusted-root <trusted-root.jsonl> --trusted-root-retrieved-at <utc> --staging-dir <disposable-dir>
 ```
 
-Discovery does not use GitHub tokens, GitHub CLI authentication or workstation credentials. TLS verification and hostname checks remain required. On Windows, the consumer loads currently valid server-authentication roots from the local store because expired intermediate certificates in that store can otherwise cause OpenSSL to reject a valid GitHub chain. Linux continues to use the default certificate verification path. GitHub `latest`, titles, notes, publication order and unverified sequence claims are not authorization. Drafts, prereleases and non-`prod-<sequence>` tags are ignored. Incomplete pagination fails closed.
+Discovery does not use GitHub tokens, GitHub CLI authentication or workstation credentials. TLS verification and hostname checks remain required. On Windows, the consumer loads currently valid server-authentication roots from the local store because expired intermediate certificates in that store can otherwise cause OpenSSL to reject a valid GitHub chain. That Windows path uses the public `ssl.enum_certificates` API and the private `ssl._ssl._test_decode_cert` helper solely to skip expired roots. Linux continues to use the default certificate verification path. GitHub `latest`, titles, notes, publication order and unverified sequence claims are not authorization. Drafts, prereleases and non-`prod-<sequence>` tags are ignored. Incomplete pagination fails closed.
 
 The publisher verifies repository release immutability before publication. The anonymous consumer verifies the `immutable` property of each published release being evaluated. The administrative immutability endpoint is not used during ordinary discovery. Missing, malformed or false release immutability is rejected. The actual tagged commit is resolved from the Git tag reference, including bounded annotated-tag dereferencing. `target_commitish` alone is not proof of the tagged commit.
 
-The approved polling interval remains five minutes. Unauthenticated REST requests are limited to 60 per hour per IP. Conditional ETag requests still count against that unauthenticated quota. After repository identity is cached, an unchanged cycle uses one conditional releases request. Twelve unchanged cycles therefore use about twelve requests per hour, plus the initial identity check. Worst case remains bounded by five release pages and twenty requests per cycle. HTTP 304 reuses cached discovery metadata only as a hint and cannot authorize a changed or expired release. The consumer keeps a small remaining-quota reserve before asset retrieval. Rate limits honor `Retry-After`, reset time and bounded backoff. Empty inventory is not a deployment failure.
+The approved polling interval remains five minutes. Unauthenticated REST requests are limited to 60 per hour per IP. Conditional ETag requests still count against that unauthenticated quota. After repository identity is cached, an unchanged in-process cycle uses one conditional releases request. Twelve unchanged in-process cycles therefore use about twelve requests per hour, plus the initial identity check. A future host timer that starts a new process every five minutes uses two requests per unchanged cycle unless repository identity, ETag and inventory cache are persisted: one identity request and one releases request. Twelve such process starts therefore use about twenty-four requests per hour. Worst case remains bounded by five release pages and twenty requests per cycle. HTTP 304 reuses cached discovery metadata only as a hint and cannot authorize a changed or expired release. The consumer keeps a small remaining-quota reserve before asset retrieval. Rate limits honor `Retry-After`, reset time and bounded backoff. Empty inventory is not a deployment failure. Concurrent discovery in one staging directory is excluded by a PID lock. A leftover lock whose recorded process is no longer running is recovered; an unreadable lock fails closed.
 
 Expected assets remain the five production files. Approval and signature are retrieved before the bundle. Redirects must stay on documented GitHub HTTPS hosts. Credentials are never forwarded.
 
@@ -142,4 +142,22 @@ Two operational questions remain open: whether independent production signing is
 
 ## Remaining boundaries
 
-Production key generation, production signing, GitHub publication, immutable-release enablement, official host `gh` installation, persistent host trust-root provisioning, systemd polling, notification and deployment apply remain later increments. Host apply is deferred to 03C-05E. Integrated source qualification is deferred to 03C-05D4. Manual SSH recovery remains available.
+Production key generation, production signing, GitHub publication, immutable-release enablement, official host `gh` installation, persistent host trust-root provisioning, systemd polling, notification and deployment apply remain later increments. Host apply is deferred to 03C-05E. Manual SSH recovery remains available.
+
+## Future host polling contract
+
+03C-05E may schedule one consumer process every five minutes. That process must receive independently provisioned trust material and must not treat discovery cache as authorization.
+
+Trusted persistent host state:
+
+- Allowed-signers file, signer identity and optional revocation file
+- Trusted-root file and separately recorded retrieval time
+- Host authorization replay state: initialized flag, highest accepted sequence, pending, deployed, last known-good and completed approval identities
+
+Untrusted persistent cache, optional and never authoritative:
+
+- Repository identity already verified
+- Releases URL, ETag, completeness and inventory hint
+- Rate-limit remaining, reset and consecutive failure count
+
+Each new process without that cache performs repository identity discovery and one releases listing. Asset retrieval occurs only after an eligible immutable `prod-<sequence>` hint is present. Interrupted discovery must leave trusted replay state unchanged. No daemon or database is required.
