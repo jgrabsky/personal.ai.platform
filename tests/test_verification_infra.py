@@ -358,14 +358,16 @@ class RepeatedBackoffTest(ControllerFixture):
         payload = json.loads(excessive.read_text(encoding="utf-8"))
         payload["next_eligible_at"] = platform_controller.utc_timestamp(NOW + timedelta(days=3))
         excessive.write_bytes(platform_authorization.canonical_json_bytes(payload))
+        held_transport = self._empty_transport()
         unbounded = self._run(
-            self._empty_transport(),
+            held_transport,
             clock_health=platform_controller.ClockHealth(
                 status=platform_controller.CLOCK_RELIABLE,
                 now=NOW + timedelta(seconds=200),
             ),
         )
-        self.assertEqual(unbounded["outcome"], platform_controller.OUTCOME_NONE)
+        self.assertEqual(unbounded["outcome"], platform_controller.OUTCOME_DEFERRED)
+        self.assertEqual(held_transport.calls, [])
 
     def test_four_failures_grow_until_the_hourly_cap(self) -> None:
         delays = []
@@ -426,12 +428,91 @@ class RepeatedBackoffTest(ControllerFixture):
         self.assertEqual(recovered["outcome"], platform_controller.OUTCOME_NONE)
         self.assertGreaterEqual(int(recovered.get("request_count") or 0), 1)
 
+        day = self._empty_transport()
+        day.rate_limit_remaining = 0
+        day.retry_after = "86400"
+        day_result = self._run(day, work_dir=self.directory / "day-retry")
+        day_eligible = platform_authorization.parse_utc_timestamp(str(day_result["next_eligible_at"]), "next_eligible_at")
+        self.assertEqual(int((day_eligible - NOW).total_seconds()), 86400)
+
+        longer = self._empty_transport()
+        longer.rate_limit_remaining = 0
+        longer.retry_after = "90000"
+        longer_result = self._run(longer, work_dir=self.directory / "longer-retry")
+        longer_eligible = platform_authorization.parse_utc_timestamp(str(longer_result["next_eligible_at"]), "next_eligible_at")
+        self.assertEqual(int((longer_eligible - NOW).total_seconds()), 90000)
+
         excessive = self._empty_transport()
         excessive.rate_limit_remaining = 0
         excessive.retry_after = "999999"
-        fallback = self._run(excessive, work_dir=self.directory / "excessive-retry")
-        eligible = platform_authorization.parse_utc_timestamp(str(fallback["next_eligible_at"]), "next_eligible_at")
-        self.assertEqual(int((eligible - NOW).total_seconds()), 60)
+        honored = self._run(excessive, work_dir=self.directory / "excessive-retry")
+        eligible = platform_authorization.parse_utc_timestamp(str(honored["next_eligible_at"]), "next_eligible_at")
+        self.assertEqual(int((eligible - NOW).total_seconds()), 999999)
+        held = self._empty_transport()
+        blocked = self._run(
+            held,
+            work_dir=self.directory / "excessive-retry",
+            clock_health=platform_controller.ClockHealth(
+                status=platform_controller.CLOCK_RELIABLE,
+                now=NOW + timedelta(hours=2),
+            ),
+        )
+        self.assertEqual(blocked["outcome"], platform_controller.OUTCOME_DEFERRED)
+        self.assertEqual(held.calls, [])
+        recovered_at = NOW + timedelta(seconds=999999)
+        self._seed_roots(recovered_at - timedelta(hours=1))
+        recovered_long = self._run(
+            self._empty_transport(),
+            work_dir=self.directory / "excessive-retry",
+            clock_health=platform_controller.ClockHealth(
+                status=platform_controller.CLOCK_RELIABLE,
+                now=recovered_at,
+            ),
+        )
+        self.assertEqual(recovered_long["outcome"], platform_controller.OUTCOME_NONE)
+        self.assertGreaterEqual(int(recovered_long.get("request_count") or 0), 1)
+        self._seed_roots(NOW - timedelta(hours=1))
+
+        reset_dir = self.directory / "future-reset"
+        reset_dir.mkdir()
+        reset = self._empty_transport()
+        reset.rate_limit_remaining = 0
+        reset.rate_limit_reset = str(int((NOW + timedelta(seconds=90000)).timestamp()))
+        reset_result = self._run(reset, work_dir=reset_dir)
+        reset_eligible = platform_authorization.parse_utc_timestamp(str(reset_result["next_eligible_at"]), "next_eligible_at")
+        self.assertEqual(int((reset_eligible - NOW).total_seconds()), 90000)
+
+        negative = platform_controller.bounded_delay_seconds(
+            retry_after="-5",
+            reset_at=None,
+            clock=platform_authorization.TrustedClock(now=NOW, reliable=True),
+            failures=1,
+        )
+        self.assertEqual(negative, platform_controller.MIN_BACKOFF_S)
+
+        unsafe = self._empty_transport()
+        unsafe.rate_limit_remaining = 0
+        unsafe.retry_after = "9" * 40
+        unsafe_result = self._run(unsafe, work_dir=self.directory / "unsafe-retry")
+        self.assertEqual(unsafe_result["outcome"], platform_controller.OUTCOME_DEFERRED)
+        self.assertIn("cannot be represented safely", str(unsafe_result["reason"]))
+        held_unsafe = self._empty_transport()
+        still_unsafe = self._run(held_unsafe, work_dir=self.directory / "unsafe-retry")
+        self.assertEqual(still_unsafe["outcome"], platform_controller.OUTCOME_DEFERRED)
+        self.assertEqual(held_unsafe.calls, [])
+
+        corrupt_dir = self.directory / "corrupt-eligibility"
+        corrupt_dir.mkdir()
+        self._run(self._empty_transport(), work_dir=corrupt_dir)
+        corrupt_path = corrupt_dir / platform_controller.CACHE_FILENAME
+        corrupt = json.loads(corrupt_path.read_text(encoding="utf-8"))
+        corrupt["next_eligible_at"] = "not-a-timestamp"
+        corrupt_path.write_text(json.dumps(corrupt), encoding="utf-8")
+        corrupt_transport = self._empty_transport()
+        corrupt_result = self._run(corrupt_transport, work_dir=corrupt_dir)
+        self.assertEqual(corrupt_result["outcome"], platform_controller.OUTCOME_DEFERRED)
+        self.assertEqual(corrupt_transport.calls, [])
+        self.assertIn("eligibility is corrupted", str(corrupt_result["reason"]))
 
 
 class SystemdAndIacStaticTest(unittest.TestCase):

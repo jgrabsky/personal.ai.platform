@@ -34,7 +34,6 @@ STAGING_SCHEMA_VERSION = 1
 MAX_CACHE_BYTES = 1024 * 1024
 MAX_CACHE_RELEASES = platform_consumer.MAX_PAGES * platform_consumer.PER_PAGE
 MAX_BACKOFF_S = platform_consumer.MAX_LOCAL_RETRY_S
-MAX_SERVER_BACKOFF_S = platform_consumer.MAX_SERVER_RETRY_S
 MIN_BACKOFF_S = platform_consumer.MIN_RETRY_S
 CLOCK_SKEW = platform_authorization.MAX_CLOCK_SKEW
 CACHE_FILENAME = "discovery-cache.json"
@@ -316,6 +315,39 @@ def bounded_delay_seconds(
     )
 
 
+def server_retry_unsafe(
+    *,
+    retry_after: str | None,
+    reset_at: str | None,
+    clock: platform_authorization.TrustedClock,
+) -> bool:
+    status, _delay = platform_consumer.classify_server_retry(
+        retry_after=retry_after,
+        reset_at=reset_at,
+        clock=clock,
+    )
+    return status == platform_consumer.SERVER_RETRY_UNSAFE
+
+
+def persisted_eligibility_error(path: pathlib.Path) -> str | None:
+    if not path.exists() or not path.is_file() or path.is_symlink():
+        return None
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(loaded, dict) or "next_eligible_at" not in loaded:
+        return None
+    value = loaded.get("next_eligible_at")
+    if value is None:
+        return None
+    try:
+        platform_authorization.parse_utc_timestamp(str(value), "next_eligible_at")
+    except platform_authorization.AuthorizationError:
+        return "Persisted retry eligibility is corrupted"
+    return None
+
+
 def rate_limit_failure(reason: object, transport: object) -> bool:
     remaining = platform_consumer.remaining_quota(transport)
     if remaining is not None and remaining <= 0:
@@ -339,9 +371,13 @@ def cycle_backoff_delay(
     failures: int,
     retry: Mapping[str, Any] | None = None,
 ) -> int:
+    retry_after = getattr(transport, "retry_after", None)
+    reset_at = getattr(transport, "rate_limit_reset", None)
+    if server_retry_unsafe(retry_after=retry_after, reset_at=reset_at, clock=clock):
+        raise ControllerError("Server retry restriction cannot be represented safely")
     delay = bounded_delay_seconds(
-        retry_after=getattr(transport, "retry_after", None),
-        reset_at=getattr(transport, "rate_limit_reset", None),
+        retry_after=retry_after,
+        reset_at=reset_at,
         clock=clock,
         failures=max(failures, 1),
     )
@@ -569,7 +605,24 @@ def run_verification_cycle(
 
     try:
         work_dir.mkdir(parents=True, exist_ok=True)
+        eligibility_error = persisted_eligibility_error(cache_path)
+        if eligibility_error:
+            return _result(
+                outcome=OUTCOME_DEFERRED,
+                reason=eligibility_error,
+                clock=clock,
+                request_count=0,
+            )
         cache = load_discovery_cache(cache_path)
+        cached_retry = cache.get("retry_after") if isinstance(cache.get("retry_after"), str) else None
+        cached_reset = cache.get("rate_limit_reset") if isinstance(cache.get("rate_limit_reset"), str) else None
+        if clock.reliable and server_retry_unsafe(retry_after=cached_retry, reset_at=cached_reset, clock=clock):
+            return _result(
+                outcome=OUTCOME_DEFERRED,
+                reason="Server retry restriction cannot be represented safely",
+                clock=clock,
+                request_count=0,
+            )
         if not clock.reliable:
             cache["last_clock_at"] = utc_timestamp(clock.now) if clock.now.tzinfo else cache.get("last_clock_at")
             persist(cache)
@@ -582,19 +635,15 @@ def run_verification_cycle(
 
         cache["last_clock_at"] = utc_timestamp(clock.now)
         next_eligible = _parse_optional_timestamp(cache.get("next_eligible_at"), "next_eligible_at")
-        if next_eligible is not None:
-            remaining = (next_eligible - clock.now).total_seconds()
-            if remaining > MAX_SERVER_BACKOFF_S:
-                cache["next_eligible_at"] = None
-            elif clock.now < next_eligible:
-                persist(cache)
-                return _result(
-                    outcome=OUTCOME_DEFERRED,
-                    reason="Retry backoff is still in effect",
-                    clock=clock,
-                    request_count=0,
-                    next_eligible_at=utc_timestamp(next_eligible),
-                )
+        if next_eligible is not None and clock.now < next_eligible:
+            persist(cache)
+            return _result(
+                outcome=OUTCOME_DEFERRED,
+                reason="Retry backoff is still in effect",
+                clock=clock,
+                request_count=0,
+                next_eligible_at=utc_timestamp(next_eligible),
+            )
 
         try:
             state_before = snapshot_authoritative_state(state_file)
@@ -807,12 +856,26 @@ def run_verification_cycle(
             failures = int(updated_cache.get("consecutive_failures") or 0)
             if outcome != "verification-failed":
                 failures += 1
-            delay = cycle_backoff_delay(
-                transport=transport,
-                clock=clock,
-                failures=max(failures, 1),
-                retry=retry,
-            )
+            try:
+                delay = cycle_backoff_delay(
+                    transport=transport,
+                    clock=clock,
+                    failures=max(failures, 1),
+                    retry=retry,
+                )
+            except ControllerError as exc:
+                updated_cache["consecutive_failures"] = min(max(failures, 1), 32)
+                updated_cache["retry_after"] = _optional_digit_or_timestamp(getattr(transport, "retry_after", None))
+                updated_cache["rate_limit_reset"] = _optional_digit_or_timestamp(
+                    getattr(transport, "rate_limit_reset", updated_cache.get("rate_limit_reset"))
+                )
+                persist(updated_cache)
+                return _result(
+                    outcome=OUTCOME_DEFERRED,
+                    reason=str(exc),
+                    clock=clock,
+                    request_count=counted(),
+                )
             eligible = clock.now + timedelta(seconds=delay)
             updated_cache["consecutive_failures"] = min(max(failures, 1), 32)
             updated_cache["next_eligible_at"] = utc_timestamp(eligible)
@@ -841,12 +904,26 @@ def run_verification_cycle(
         )
     except platform_consumer.ConsumerError as exc:
         if clock.reliable and rate_limit_failure(exc, transport):
-            eligible = persist_rate_limit_backoff(
-                cache_path,
-                load_discovery_cache(cache_path),
-                transport=transport,
-                clock=clock,
-            )
+            try:
+                eligible = persist_rate_limit_backoff(
+                    cache_path,
+                    load_discovery_cache(cache_path),
+                    transport=transport,
+                    clock=clock,
+                )
+            except ControllerError as unsafe:
+                cache = load_discovery_cache(cache_path)
+                cache["retry_after"] = _optional_digit_or_timestamp(getattr(transport, "retry_after", None))
+                cache["rate_limit_reset"] = _optional_digit_or_timestamp(
+                    getattr(transport, "rate_limit_reset", cache.get("rate_limit_reset"))
+                )
+                persist_discovery_cache(cache_path, cache)
+                return _result(
+                    outcome=OUTCOME_DEFERRED,
+                    reason=str(unsafe),
+                    clock=clock,
+                    request_count=counted(),
+                )
             return _result(
                 outcome=OUTCOME_DEFERRED,
                 reason=str(exc),

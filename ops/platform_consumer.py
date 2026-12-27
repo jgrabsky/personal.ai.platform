@@ -997,11 +997,51 @@ def remaining_quota(transport: ReleaseTransport) -> int | None:
 
 MIN_RETRY_S = 60
 MAX_LOCAL_RETRY_S = 3600
-MAX_SERVER_RETRY_S = 86400
+SERVER_RETRY_NONE = "none"
+SERVER_RETRY_VALID = "valid"
+SERVER_RETRY_UNSAFE = "unsafe"
 
 
 def local_retry_delay_seconds(failures: int) -> int:
     return min(MIN_RETRY_S * (2 ** max(failures - 1, 0)), MAX_LOCAL_RETRY_S)
+
+
+def representable_retry_delay_seconds(now: datetime, seconds: int) -> int | None:
+    if isinstance(seconds, bool) or not isinstance(seconds, int) or seconds < 0:
+        return None
+    try:
+        eligible = now + timedelta(seconds=seconds)
+    except (OverflowError, OSError, ValueError):
+        return None
+    if eligible.tzinfo is None:
+        eligible = eligible.replace(tzinfo=timezone.utc)
+    eligible = eligible.astimezone(timezone.utc)
+    if eligible.year < 1 or eligible.year > 9999:
+        return None
+    return max(seconds, MIN_RETRY_S)
+
+
+def classify_server_retry(
+    *,
+    retry_after: str | None,
+    reset_at: str | None,
+    clock: platform_authorization.TrustedClock | None,
+) -> tuple[str, int | None]:
+    now = clock.now if clock is not None else datetime.now(timezone.utc)
+    if retry_after and retry_after.isdigit():
+        delay = representable_retry_delay_seconds(now, int(retry_after))
+        if delay is None:
+            return SERVER_RETRY_UNSAFE, None
+        return SERVER_RETRY_VALID, delay
+    if reset_at and reset_at.isdigit() and clock is not None and clock.reliable:
+        remaining = int(reset_at) - int(clock.now.timestamp())
+        if remaining < 0:
+            return SERVER_RETRY_VALID, MIN_RETRY_S
+        delay = representable_retry_delay_seconds(clock.now, remaining)
+        if delay is None:
+            return SERVER_RETRY_UNSAFE, None
+        return SERVER_RETRY_VALID, delay
+    return SERVER_RETRY_NONE, None
 
 
 def server_retry_delay_seconds(
@@ -1010,16 +1050,9 @@ def server_retry_delay_seconds(
     reset_at: str | None,
     clock: platform_authorization.TrustedClock | None,
 ) -> int | None:
-    if retry_after and retry_after.isdigit():
-        value = int(retry_after)
-        if value > MAX_SERVER_RETRY_S:
-            return None
-        return max(value, MIN_RETRY_S)
-    if reset_at and reset_at.isdigit() and clock is not None and clock.reliable:
-        remaining = int(reset_at) - int(clock.now.timestamp())
-        if remaining > MAX_SERVER_RETRY_S:
-            return None
-        return max(remaining, MIN_RETRY_S)
+    status, delay = classify_server_retry(retry_after=retry_after, reset_at=reset_at, clock=clock)
+    if status == SERVER_RETRY_VALID:
+        return delay
     return None
 
 
@@ -1030,9 +1063,9 @@ def bounded_retry_delay_seconds(
     clock: platform_authorization.TrustedClock | None,
     failures: int,
 ) -> int:
-    server = server_retry_delay_seconds(retry_after=retry_after, reset_at=reset_at, clock=clock)
-    if server is not None:
-        return server
+    status, delay = classify_server_retry(retry_after=retry_after, reset_at=reset_at, clock=clock)
+    if status == SERVER_RETRY_VALID and delay is not None:
+        return delay
     return local_retry_delay_seconds(failures)
 
 
