@@ -1,4 +1,3 @@
----
 - name: Require an approved verifier revision
   ansible.builtin.assert:
     that:
@@ -11,6 +10,19 @@
       - not platform_verify_root.startswith('/srv/platform/controller')
       - not platform_verify_python.startswith('/srv/platform/controller')
     fail_msg: The verification runtime must remain independent of the operator-owned controller.
+
+- name: Require a clean approved verifier source revision
+  ansible.builtin.command:
+    argv:
+      - "{{ platform_verify_python }}"
+      - "{{ platform_verify_source_root }}/ops/platform_verify.py"
+      - --check-source
+      - --source-root
+      - "{{ platform_verify_source_root }}"
+      - --revision
+      - "{{ platform_verify_revision }}"
+  changed_when: false
+  check_mode: false
 
 - name: Create the verification system group
   ansible.builtin.group:
@@ -58,14 +70,36 @@
     mode: "0644"
   loop: "{{ platform_verify_modules }}"
 
-- name: Select the installed verifier revision
+- name: Inspect the revision-specific verifier runtime
+  ansible.builtin.stat:
+    path: "{{ platform_verify_root }}/venvs/{{ platform_verify_revision }}"
+  register: platform_verify_revision_venv
+
+- name: Inspect the revision-specific verifier interpreter
+  ansible.builtin.stat:
+    path: "{{ platform_verify_root }}/venvs/{{ platform_verify_revision }}/bin/python"
+  register: platform_verify_revision_python
+
+- name: Probe an existing revision-specific verifier runtime
+  ansible.builtin.command:
+    argv:
+      - "{{ platform_verify_root }}/venvs/{{ platform_verify_revision }}/bin/python"
+      - -I
+      - -c
+      - import sys
+  register: platform_verify_runtime_probe
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: platform_verify_revision_python.stat.exists | default(false)
+
+- name: Remove an incomplete revision-specific verifier runtime
   ansible.builtin.file:
-    src: "{{ platform_verify_root }}/revisions/{{ platform_verify_revision }}"
-    dest: "{{ platform_verify_root }}/current"
-    state: link
-    owner: root
-    group: root
-    force: true
+    path: "{{ platform_verify_root }}/venvs/{{ platform_verify_revision }}"
+    state: absent
+  when:
+    - platform_verify_revision_venv.stat.exists | default(false)
+    - (not (platform_verify_revision_python.stat.exists | default(false))) or (platform_verify_runtime_probe.rc | default(1) != 0)
 
 - name: Create the revision-specific verifier runtime
   ansible.builtin.command:
@@ -75,6 +109,7 @@
       - venv
       - --without-pip
       - "{{ platform_verify_root }}/venvs/{{ platform_verify_revision }}"
+  args:
     creates: "{{ platform_verify_root }}/venvs/{{ platform_verify_revision }}/bin/python"
 
 - name: Protect the revision-specific verifier runtime
@@ -84,6 +119,25 @@
     group: root
     mode: "0755"
     recurse: true
+
+- name: Require a usable isolated verifier runtime
+  ansible.builtin.command:
+    argv:
+      - "{{ platform_verify_root }}/venvs/{{ platform_verify_revision }}/bin/python"
+      - -I
+      - -c
+      - import sys
+  changed_when: false
+  check_mode: false
+
+- name: Select the installed verifier revision
+  ansible.builtin.file:
+    src: "{{ platform_verify_root }}/revisions/{{ platform_verify_revision }}"
+    dest: "{{ platform_verify_root }}/current"
+    state: link
+    owner: root
+    group: root
+    force: true
 
 - name: Select the installed verifier runtime
   ansible.builtin.file:

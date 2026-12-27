@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -24,6 +25,7 @@ import platform_controller
 import platform_promotion
 import platform_provenance
 import platform_verify
+from test_authorization import git, init_repo
 from test_controller import NOW, ControllerFixture
 
 
@@ -365,6 +367,37 @@ class RepeatedBackoffTest(ControllerFixture):
         )
         self.assertEqual(unbounded["outcome"], platform_controller.OUTCOME_NONE)
 
+    def test_four_failures_grow_until_the_hourly_cap(self) -> None:
+        delays = []
+        clock_now = NOW
+        for expected_failures, expected_delay in ((1, 60), (2, 120), (3, 240), (4, 480)):
+            limited = self._empty_transport()
+            limited.rate_limit_remaining = 0
+            result = self._run(
+                limited,
+                clock_health=platform_controller.ClockHealth(
+                    status=platform_controller.CLOCK_RELIABLE,
+                    now=clock_now,
+                ),
+            )
+            self.assertEqual(result["outcome"], platform_controller.OUTCOME_DEFERRED)
+            self.assertEqual(limited.calls, [])
+            eligible = platform_authorization.parse_utc_timestamp(str(result["next_eligible_at"]), "next_eligible_at")
+            delay = int((eligible - clock_now).total_seconds())
+            delays.append(delay)
+            self.assertEqual(delay, expected_delay)
+            cache = json.loads((self.work / platform_controller.CACHE_FILENAME).read_text(encoding="utf-8"))
+            self.assertEqual(cache["consecutive_failures"], expected_failures)
+            clock_now = eligible
+        self.assertEqual(delays, [60, 120, 240, 480])
+        capped = platform_controller.bounded_delay_seconds(
+            retry_after=None,
+            reset_at=None,
+            clock=platform_authorization.TrustedClock(now=NOW, reliable=True),
+            failures=8,
+        )
+        self.assertEqual(capped, platform_controller.MAX_BACKOFF_S)
+
 
 class SystemdAndIacStaticTest(unittest.TestCase):
     def test_service_timer_and_defaults(self) -> None:
@@ -407,8 +440,18 @@ class SystemdAndIacStaticTest(unittest.TestCase):
         manage = MANAGE_PLATFORM.read_text(encoding="utf-8")
         self.assertIn("platform_verify_activate: false", (ROOT / "ansible" / "playbooks" / "install-verification.yml").read_text(encoding="utf-8"))
         self.assertNotIn("enabled: true", install)
+        self.assertIn("--check-source", install)
+        self.assertIn("Require a usable isolated verifier runtime", install)
+        self.assertLess(install.index("Require a usable isolated verifier runtime"), install.index("Select the installed verifier revision"))
+        self.assertLess(install.index("Select the installed verifier revision"), install.index("Select the installed verifier runtime"))
+        self.assertIn("Refuse operator-owned controller paths", install)
         self.assertIn("platform_verify.py", activate)
         self.assertIn("enabled: true", activate)
+        self.assertIn("Disable the verification timer when prerequisites are missing", activate)
+        self.assertLess(
+            activate.index("Disable the verification timer when prerequisites are missing"),
+            activate.index("Enable and start the verification timer"),
+        )
         self.assertIn("enabled: false", disable)
         self.assertNotIn("platform_verify", manage)
         self.assertNotIn("install-verification.yml", manage)
@@ -432,8 +475,7 @@ class SystemdAndIacStaticTest(unittest.TestCase):
             (source / "ops").mkdir(parents=True)
             for name in platform_verify.VERIFIER_MODULES:
                 (source / "ops" / name).write_text("print('x')\n", encoding="utf-8")
-            python = root / "python"
-            python.write_text("python\n", encoding="utf-8")
+            python = pathlib.Path(sys.executable)
             gh = root / "gh"
             gh.write_bytes(b"gh-bytes")
             ssh_keygen = root / "ssh-keygen"
@@ -451,84 +493,88 @@ class SystemdAndIacStaticTest(unittest.TestCase):
             trust.mkdir()
             work.mkdir()
             digest = platform_authorization.sha256_file(gh)
-            ready = platform_verify.evaluate_readiness(
-                {
-                    "source_root": str(source),
-                    "python_executable": str(python),
-                    "gh_executable": str(gh),
-                    "gh_sha256": digest,
-                    "ssh_keygen": str(ssh_keygen),
-                    "timedatectl": str(timedatectl),
-                    "allowed_signers": str(allowed),
-                    "signer_identity_file": str(identity),
-                    "state_file": str(state),
-                    "trust_dir": str(trust),
-                    "work_dir": str(work),
-                }
-            )
+            config = {
+                "source_root": str(source),
+                "python_executable": str(python),
+                "gh_executable": str(gh),
+                "gh_sha256": digest,
+                "ssh_keygen": str(ssh_keygen),
+                "timedatectl": str(timedatectl),
+                "allowed_signers": str(allowed),
+                "signer_identity_file": str(identity),
+                "state_file": str(state),
+                "trust_dir": str(trust),
+                "work_dir": str(work),
+            }
+            ready = platform_verify.evaluate_readiness(config)
             if os.name != "nt":
                 gh.chmod(0o755)
-                ready = platform_verify.evaluate_readiness(
-                    {
-                        "source_root": str(source),
-                        "python_executable": str(python),
-                        "gh_executable": str(gh),
-                        "gh_sha256": digest,
-                        "ssh_keygen": str(ssh_keygen),
-                        "timedatectl": str(timedatectl),
-                        "allowed_signers": str(allowed),
-                        "signer_identity_file": str(identity),
-                        "state_file": str(state),
-                        "trust_dir": str(trust),
-                        "work_dir": str(work),
-                    }
-                )
+                ready = platform_verify.evaluate_readiness(config)
             self.assertTrue(ready["ready"], ready)
+            self.assertTrue(ready["installation_ready"], ready)
             self.assertFalse(ready["deployment_ready"])
             self.assertFalse(ready["apply_authorized"])
 
-            missing_pin = platform_verify.evaluate_readiness(
-                {
-                    "source_root": str(source),
-                    "python_executable": str(python),
-                    "gh_executable": str(gh),
-                    "gh_sha256": "",
-                    "ssh_keygen": str(ssh_keygen),
-                    "timedatectl": str(timedatectl),
-                    "allowed_signers": str(allowed),
-                    "signer_identity_file": str(identity),
-                    "state_file": str(state),
-                    "trust_dir": str(trust),
-                    "work_dir": str(work),
-                }
-            )
+            missing_pin = platform_verify.evaluate_readiness({**config, "gh_sha256": ""})
             self.assertFalse(missing_pin["ready"])
+            self.assertTrue(missing_pin["installation_ready"], missing_pin)
             self.assertTrue(any("integrity pin is missing" in item for item in missing_pin["reasons"]))
 
             missing_state = platform_verify.evaluate_readiness(
-                {
-                    "source_root": str(source),
-                    "python_executable": str(python),
-                    "gh_executable": str(gh),
-                    "gh_sha256": digest,
-                    "ssh_keygen": str(ssh_keygen),
-                    "timedatectl": str(timedatectl),
-                    "allowed_signers": str(allowed),
-                    "signer_identity_file": str(identity),
-                    "state_file": str(root / "missing-state.json"),
-                    "trust_dir": str(trust),
-                    "work_dir": str(work),
-                }
+                {**config, "state_file": str(root / "missing-state.json")}
             )
             self.assertFalse(missing_state["ready"])
+            self.assertTrue(missing_state["installation_ready"], missing_state)
             self.assertFalse((root / "missing-state.json").exists())
 
+            uninitialized = root / "uninitialized-state.json"
+            platform_promotion.write_state_atomic(uninitialized, platform_promotion.empty_uninitialized_state())
+            uninitialized_ready = platform_verify.evaluate_readiness({**config, "state_file": str(uninitialized)})
+            self.assertFalse(uninitialized_ready["ready"])
+            self.assertTrue(any("uninitialized" in item for item in uninitialized_ready["reasons"]))
+
             operator = platform_verify.evaluate_readiness(
+                {**config, "source_root": "/srv/platform/controller/revisions/" + ("a" * 40)}
+            )
+            self.assertFalse(operator["ready"])
+
+    def test_readiness_accepts_installed_current_symlink(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="platform-ready-link-") as raw:
+            root = pathlib.Path(raw)
+            revision = root / "revisions" / ("a" * 40)
+            (revision / "ops").mkdir(parents=True)
+            for name in platform_verify.VERIFIER_MODULES:
+                (revision / "ops" / name).write_text("print('x')\n", encoding="utf-8")
+            current = root / "current"
+            try:
+                current.symlink_to(revision, target_is_directory=True)
+            except OSError:
+                self.skipTest("directory symlinks are required for installed current-selector readiness")
+            python = pathlib.Path(sys.executable)
+            gh = root / "gh"
+            gh.write_bytes(b"gh-bytes")
+            if os.name != "nt":
+                gh.chmod(0o755)
+            ssh_keygen = root / "ssh-keygen"
+            ssh_keygen.write_text("ssh\n", encoding="utf-8")
+            timedatectl = root / "timedatectl"
+            timedatectl.write_text("time\n", encoding="utf-8")
+            allowed = root / "allowed_signers"
+            allowed.write_text("allowed\n", encoding="utf-8")
+            identity = root / "signer-identity"
+            identity.write_text("platform-test-signer\n", encoding="utf-8")
+            state = root / "authorization-state.json"
+            platform_promotion.write_state_atomic(state, platform_promotion.bootstrap_state())
+            trust = root / "trust"
+            work = root / "work"
+            trust.mkdir()
+            work.mkdir()
+            linked = platform_verify.evaluate_readiness(
                 {
-                    "source_root": "/srv/platform/controller/revisions/" + ("a" * 40),
+                    "source_root": str(current),
                     "python_executable": str(python),
                     "gh_executable": str(gh),
-                    "gh_sha256": digest,
+                    "gh_sha256": platform_authorization.sha256_file(gh),
                     "ssh_keygen": str(ssh_keygen),
                     "timedatectl": str(timedatectl),
                     "allowed_signers": str(allowed),
@@ -538,7 +584,8 @@ class SystemdAndIacStaticTest(unittest.TestCase):
                     "work_dir": str(work),
                 }
             )
-            self.assertFalse(operator["ready"])
+            self.assertTrue(linked["installation_ready"], linked)
+            self.assertTrue(linked["ready"], linked)
 
     def test_controller_source_keeps_apply_boundary(self) -> None:
         source = (ROOT / "ops" / "platform_controller.py").read_text(encoding="utf-8")
@@ -549,6 +596,56 @@ class SystemdAndIacStaticTest(unittest.TestCase):
         clock = (ROOT / "ops" / "platform_clock.py").read_text(encoding="utf-8")
         self.assertNotIn("discovery-cache.json", clock)
         self.assertIn("NTPSynchronized", clock)
+
+    def test_source_revision_must_be_clean_and_approved(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="platform-source-") as raw:
+            repo = pathlib.Path(raw) / "repo"
+            repo.mkdir()
+            init_repo(repo)
+            ops = repo / "ops"
+            ops.mkdir()
+            for name in platform_verify.VERIFIER_MODULES:
+                shutil.copy2(ROOT / "ops" / name, ops / name)
+            git(repo, "add", "--", "ops")
+            git(repo, "commit", "-m", "verifier source")
+            revision = git(repo, "rev-parse", "HEAD").stdout.strip()
+            accepted = platform_verify.evaluate_source_revision(repo, revision)
+            self.assertTrue(accepted["ready"], accepted)
+
+            wrong = platform_verify.evaluate_source_revision(repo, "b" * 40)
+            self.assertFalse(wrong["ready"])
+
+            (ops / "platform_verify.py").write_text("print('dirty')\n", encoding="utf-8")
+            dirty = platform_verify.evaluate_source_revision(repo, revision)
+            self.assertFalse(dirty["ready"])
+
+    def test_isolated_controller_help_resolves_sibling_modules(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="platform-isolated-") as raw:
+            env = os.environ.copy()
+            env.pop("PYTHONPATH", None)
+            env["PYTHONNOUSERSITE"] = "1"
+            result = subprocess.run(
+                [sys.executable, "-I", str(ROOT / "ops" / "platform_controller.py"), "--help"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                cwd=raw,
+                env=env,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("--operational", result.stdout)
+            verify = subprocess.run(
+                [sys.executable, "-I", str(ROOT / "ops" / "platform_verify.py"), "--help"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                cwd=raw,
+                env=env,
+            )
+            self.assertEqual(verify.returncode, 0, verify.stderr)
+            self.assertIn("--check-source", verify.stdout)
 
 
 if __name__ == "__main__":

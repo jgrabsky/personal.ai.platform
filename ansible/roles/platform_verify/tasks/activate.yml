@@ -36,6 +36,25 @@
   ansible.builtin.debug:
     var: platform_verify_readiness.stdout
 
+- name: Disable the verification timer when prerequisites are missing
+  ansible.builtin.systemd:
+    name: "{{ platform_verify_timer_name }}"
+    enabled: false
+    state: stopped
+  when:
+    - platform_verify_readiness.rc != 0
+    - not ansible_check_mode
+  failed_when: false
+
+- name: Stop the verification service when prerequisites are missing
+  ansible.builtin.systemd:
+    name: "{{ platform_verify_service_name }}"
+    state: stopped
+  when:
+    - platform_verify_readiness.rc != 0
+    - not ansible_check_mode
+  failed_when: false
+
 - name: Leave the verification timer inactive when prerequisites are missing
   ansible.builtin.assert:
     that:

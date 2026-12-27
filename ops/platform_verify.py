@@ -13,6 +13,7 @@ import json
 import os
 import pathlib
 import stat
+import subprocess
 import sys
 from typing import Any, Mapping
 
@@ -43,6 +44,7 @@ FORBIDDEN_CONTROLLER_PREFIXES = (
     "/srv/platform/controller/private",
     "/srv/platform/controller/managed",
 )
+RUNTIME_PROBE_TIMEOUT_S = 10
 
 
 def sanitize_reason(value: object) -> str:
@@ -85,6 +87,19 @@ def _require_regular_file(path: pathlib.Path, label: str, reasons: list[str]) ->
     return True
 
 
+def runtime_starts(python_executable: pathlib.Path) -> bool:
+    try:
+        result = subprocess.run(
+            [str(python_executable), "-I", "-c", "import sys"],
+            check=False,
+            capture_output=True,
+            timeout=RUNTIME_PROBE_TIMEOUT_S,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
+
+
 def _require_executable(path: pathlib.Path, label: str, reasons: list[str]) -> bool:
     candidate = path
     if path.is_symlink():
@@ -103,11 +118,30 @@ def _require_executable(path: pathlib.Path, label: str, reasons: list[str]) -> b
     return True
 
 
-def _require_directory(path: pathlib.Path, label: str, reasons: list[str]) -> bool:
-    if path.is_symlink() or not path.is_dir():
+def _require_directory(
+    path: pathlib.Path,
+    label: str,
+    reasons: list[str],
+    *,
+    allow_symlink: bool = False,
+) -> pathlib.Path | None:
+    if path.is_symlink():
+        if not allow_symlink:
+            reasons.append(f"{label} is missing or unsafe")
+            return None
+        try:
+            resolved = path.resolve()
+        except OSError:
+            reasons.append(f"{label} is missing or unsafe")
+            return None
+        if not resolved.is_dir() or resolved.is_symlink():
+            reasons.append(f"{label} is missing or unsafe")
+            return None
+        return resolved
+    if not path.is_dir():
         reasons.append(f"{label} is missing or unsafe")
-        return False
-    return True
+        return None
+    return path
 
 
 def _mode(path: pathlib.Path) -> int | None:
@@ -115,6 +149,32 @@ def _mode(path: pathlib.Path) -> int | None:
         return stat.S_IMODE(path.stat().st_mode)
     except OSError:
         return None
+
+
+def evaluate_source_revision(source_root: pathlib.Path, revision: str) -> dict[str, Any]:
+    reasons: list[str] = []
+    try:
+        import platform_deploy
+
+        platform_deploy.verify_checkout(source_root, revision)
+    except Exception as exc:
+        reasons.append(str(exc) or "Verifier source is not the approved clean revision")
+    source_dir = _require_directory(source_root, "Verifier source", reasons, allow_symlink=True)
+    if source_dir is not None:
+        for name in VERIFIER_MODULES:
+            _require_regular_file(source_dir / "ops" / name, f"Verifier module {name}", reasons)
+        for prefix in FORBIDDEN_CONTROLLER_PREFIXES:
+            if _is_within(source_dir, prefix):
+                reasons.append("Verifier runtime must not use the operator-owned controller environment")
+                break
+    ready = not reasons
+    return {
+        "schema_version": 1,
+        "ready": ready,
+        "source_identity_ready": ready,
+        "revision": revision,
+        "reasons": [sanitize_reason(item) for item in reasons],
+    }
 
 
 def evaluate_readiness(config: Mapping[str, Any]) -> dict[str, Any]:
@@ -131,29 +191,33 @@ def evaluate_readiness(config: Mapping[str, Any]) -> dict[str, Any]:
     work_dir = pathlib.Path(str(config["work_dir"]))
     expected_gh_sha256 = str(config.get("gh_sha256") or "").strip().lower()
 
-    installation_ready = True
-    if not _require_directory(source_root, "Verifier source", reasons):
-        installation_ready = False
-    else:
+    installation_reasons: list[str] = []
+    source_dir = _require_directory(
+        source_root,
+        "Verifier source",
+        installation_reasons,
+        allow_symlink=True,
+    )
+    if source_dir is not None:
         for name in VERIFIER_MODULES:
-            if not _require_regular_file(source_root / "ops" / name, f"Verifier module {name}", reasons):
-                installation_ready = False
+            _require_regular_file(source_dir / "ops" / name, f"Verifier module {name}", installation_reasons)
         for prefix in FORBIDDEN_CONTROLLER_PREFIXES:
-            if _is_within(source_root, prefix) or _is_within(python_executable, prefix):
-                reasons.append("Verifier runtime must not use the operator-owned controller environment")
-                installation_ready = False
+            if _is_within(source_dir, prefix) or _is_within(python_executable, prefix):
+                installation_reasons.append(
+                    "Verifier runtime must not use the operator-owned controller environment"
+                )
                 break
 
-    if not _require_executable(python_executable, "Verifier Python runtime", reasons):
-        installation_ready = False
-    if not _require_executable(ssh_keygen, "OpenSSH verifier", reasons):
-        installation_ready = False
-    if not _require_executable(timedatectl, "Clock-health adapter", reasons):
-        installation_ready = False
-    if not _require_directory(trust_dir, "Trust-root directory", reasons):
-        installation_ready = False
-    if not _require_directory(work_dir, "Verification work directory", reasons):
-        installation_ready = False
+    python_ready = _require_executable(python_executable, "Verifier Python runtime", installation_reasons)
+    if python_ready and not runtime_starts(python_executable):
+        installation_reasons.append("Verifier Python runtime failed isolated startup")
+    _require_executable(ssh_keygen, "OpenSSH verifier", installation_reasons)
+    _require_executable(timedatectl, "Clock-health adapter", installation_reasons)
+    _require_directory(trust_dir, "Trust-root directory", installation_reasons)
+    _require_directory(work_dir, "Verification work directory", installation_reasons)
+
+    installation_ready = not installation_reasons
+    reasons.extend(installation_reasons)
 
     gh_ready = _require_executable(gh_executable, "Official GitHub CLI", reasons)
     gh_target = gh_executable.resolve() if gh_ready and gh_executable.exists() else gh_executable
@@ -174,8 +238,6 @@ def evaluate_readiness(config: Mapping[str, Any]) -> dict[str, Any]:
             if digest != expected_gh_sha256:
                 reasons.append("Official GitHub CLI integrity does not match the approved pin")
                 gh_ready = False
-    if not gh_ready:
-        installation_ready = False
 
     policy_ready = True
     if not _require_regular_file(allowed_signers, "Allowed signers policy", reasons):
@@ -197,19 +259,22 @@ def evaluate_readiness(config: Mapping[str, Any]) -> dict[str, Any]:
         try:
             import platform_promotion
 
-            platform_promotion.load_state_file(state_file, bootstrap=False)
+            state = platform_promotion.load_state_file(state_file, bootstrap=False)
+            if not state.initialized:
+                reasons.append("Authoritative replay state is uninitialized")
+                state_ready = False
         except Exception:
             reasons.append("Authoritative replay state is missing or invalid")
             state_ready = False
 
-    ready = installation_ready and policy_ready and state_ready and not reasons
+    ready = installation_ready and gh_ready and policy_ready and state_ready and not reasons
     if not ready and not reasons:
         reasons.append("Verification prerequisites are incomplete")
     return _result(
         ready=ready,
         reasons=reasons,
         extra={
-            "installation_ready": installation_ready and policy_ready and state_ready,
+            "installation_ready": installation_ready,
             "gh_integrity_required": True,
         },
     )
@@ -217,23 +282,43 @@ def evaluate_readiness(config: Mapping[str, Any]) -> dict[str, Any]:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Verification service readiness")
+    parser.add_argument("--check-source", action="store_true")
+    parser.add_argument("--revision")
     parser.add_argument("--source-root", required=True)
-    parser.add_argument("--python-executable", required=True)
-    parser.add_argument("--gh", required=True)
+    parser.add_argument("--python-executable")
+    parser.add_argument("--gh")
     parser.add_argument("--gh-sha256", default="")
     parser.add_argument("--ssh-keygen", default="/usr/bin/ssh-keygen")
     parser.add_argument("--timedatectl", default="/usr/bin/timedatectl")
-    parser.add_argument("--allowed-signers", required=True)
-    parser.add_argument("--signer-identity-file", required=True)
+    parser.add_argument("--allowed-signers")
+    parser.add_argument("--signer-identity-file")
     parser.add_argument("--revoked-signers")
-    parser.add_argument("--state-file", required=True)
-    parser.add_argument("--trust-dir", required=True)
-    parser.add_argument("--work-dir", required=True)
+    parser.add_argument("--state-file")
+    parser.add_argument("--trust-dir")
+    parser.add_argument("--work-dir")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.check_source:
+        if not args.revision:
+            raise SystemExit("Approved revision is required")
+        result = evaluate_source_revision(pathlib.Path(args.source_root), args.revision)
+        print(json.dumps(result, sort_keys=True, separators=(",", ":")))
+        return 0 if result["ready"] else 2
+    required = {
+        "python executable": args.python_executable,
+        "GitHub CLI": args.gh,
+        "allowed signers": args.allowed_signers,
+        "signer identity": args.signer_identity_file,
+        "replay state": args.state_file,
+        "trust directory": args.trust_dir,
+        "work directory": args.work_dir,
+    }
+    missing = [label for label, value in required.items() if not value]
+    if missing:
+        raise SystemExit("Verification readiness is missing required inputs")
     result = evaluate_readiness(
         {
             "source_root": args.source_root,
