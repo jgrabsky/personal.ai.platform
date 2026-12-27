@@ -41,6 +41,9 @@ class SimulatedTransport:
         self.bytes: dict[str, bytes] = {}
         self.calls: list[str] = []
         self.headers_seen: list[dict[str, str]] = []
+        self.rate_limit_remaining: int | None = None
+        self.retry_after: str | None = None
+        self.rate_limit_reset: str | None = None
 
     def get_json(self, url: str, *, etag: str | None = None) -> dict[str, object]:
         self.calls.append(url)
@@ -315,10 +318,18 @@ class ProducerConsumerTest(unittest.TestCase):
                     "draft": False,
                     "prerelease": False,
                     "assets": assets,
-                    "target_commitish": self.commit,
+                    "target_commitish": "main",
+                    "immutable": True,
                 }
             ],
+            immutability="auth-required",
         )
+        transport.json[f"{platform_consumer.API_ROOT}/repos/{platform_authorization.EXPECTED_REPOSITORY}/git/ref/tags/prod-1"] = {
+            "status": 200,
+            "etag": '"tag"',
+            "payload": {"object": {"type": "commit", "sha": self.commit}},
+            "link": None,
+        }
         return transport
 
     def _verifier(self, bundle, manifest, attestation, policy):
@@ -340,6 +351,8 @@ class ProducerConsumerTest(unittest.TestCase):
         self.assertTrue(result["accepted"])
         self.assertFalse(result["state_advanced"])
         self.assertFalse(result["deployment_authorized"])
+        self.assertFalse(any("immutable-releases" in url for url in transport.calls))
+        self.assertTrue(any("/git/ref/tags/prod-1" in url for url in transport.calls))
         handoff = platform_consumer.require_handoff(result["handoff"])
         self.assertEqual(handoff.source_commit, self.commit)
         self.assertEqual(handoff.source_tree, self.tree)
@@ -441,7 +454,11 @@ class ProducerConsumerTest(unittest.TestCase):
         self.assertTrue(none["deployment_preserved"])
 
         blocked = SimulatedTransport()
-        repo_urls(blocked, [{"id": 1, "tag_name": "prod-1", "draft": False, "prerelease": False, "assets": []}], immutability=False)
+        repo_urls(
+            blocked,
+            [{"id": 1, "tag_name": "prod-1", "draft": False, "prerelease": False, "assets": [], "immutable": False}],
+            immutability="auth-required",
+        )
         blocked_result = platform_consumer.run_discovery_cycle(
             transport=blocked,
             trust_policy=self.policy,
@@ -451,6 +468,27 @@ class ProducerConsumerTest(unittest.TestCase):
             state=None,
         )
         self.assertEqual(blocked_result["outcome"], "immutability-blocked")
+        self.assertFalse(any("immutable-releases" in url for url in blocked.calls))
+
+        mismatched = self._transport()
+        mismatched.json[
+            f"{platform_consumer.API_ROOT}/repos/{platform_authorization.EXPECTED_REPOSITORY}/git/ref/tags/prod-1"
+        ]["payload"] = {"object": {"type": "commit", "sha": "b" * 40}}
+        mismatched.json[
+            f"{platform_consumer.API_ROOT}/repos/{platform_authorization.EXPECTED_REPOSITORY}/releases?per_page=30&page=1"
+        ]["payload"][0]["target_commitish"] = self.commit
+        mismatch_result = platform_consumer.run_discovery_cycle(
+            transport=mismatched,
+            trust_policy=self.policy,
+            provenance_policy=self.provenance_policy,
+            staging_dir=self.directory / "mismatch",
+            clock=CLOCK,
+            state=platform_promotion.bootstrap_state(),
+            bootstrap=True,
+            provenance_verifier=self._verifier,
+        )
+        self.assertFalse(mismatch_result["accepted"])
+        self.assertEqual(mismatch_result["outcome"], "verification-failed")
 
         lock_dir = self.directory / "locked"
         lock_dir.mkdir()
@@ -468,6 +506,257 @@ class ProducerConsumerTest(unittest.TestCase):
         self.assertNotIn("synthetic_verified_provenance_for_tests", source)
         self.assertNotIn("52015574799", source)
         self.assertIn("deployment_authorized", source)
+        self.assertNotIn("immutable-releases", source)
+
+
+class ReleaseAssuranceTest(unittest.TestCase):
+    def test_release_level_immutability_cases(self) -> None:
+        cases = (
+            ({"immutable": True}, True),
+            ({"immutable": False}, False),
+            ({}, False),
+            ({"immutable": "true"}, False),
+        )
+        for payload, expected in cases:
+            with self.subTest(payload=payload):
+                if expected:
+                    self.assertTrue(platform_consumer.release_immutability(payload))
+                else:
+                    with self.assertRaises(platform_consumer.ConsumerError):
+                        platform_consumer.release_immutability(payload)
+
+        transport = SimulatedTransport()
+        repo_urls(
+            transport,
+            [
+                {"id": 1, "tag_name": "prod-1", "draft": False, "prerelease": False, "assets": [], "immutable": True},
+                {"id": 2, "tag_name": "prod-2", "draft": False, "prerelease": False, "assets": [], "immutable": False},
+            ],
+            immutability=False,
+        )
+        with tempfile.TemporaryDirectory(prefix="platform-immut-") as raw:
+            result = platform_consumer.run_discovery_cycle(
+                transport=transport,
+                trust_policy=None,
+                provenance_policy=None,
+                staging_dir=pathlib.Path(raw),
+                clock=CLOCK,
+                state=None,
+            )
+        self.assertEqual(result["outcome"], "immutability-blocked")
+        self.assertFalse(any("immutable-releases" in url for url in transport.calls))
+
+        missing = SimulatedTransport()
+        repo_urls(
+            missing,
+            [{"id": 3, "tag_name": "prod-3", "draft": False, "prerelease": False, "assets": []}],
+            immutability="auth-required",
+        )
+        with tempfile.TemporaryDirectory(prefix="platform-immut-") as raw:
+            missing_result = platform_consumer.run_discovery_cycle(
+                transport=missing,
+                trust_policy=None,
+                provenance_policy=None,
+                staging_dir=pathlib.Path(raw),
+                clock=CLOCK,
+                state=None,
+            )
+        self.assertEqual(missing_result["outcome"], "immutability-blocked")
+
+    def test_tag_resolution_lightweight_annotated_and_mismatch(self) -> None:
+        commit = "a" * 40
+        other = "b" * 40
+        transport = SimulatedTransport()
+        transport.json[f"{platform_consumer.API_ROOT}/repos/{platform_authorization.EXPECTED_REPOSITORY}/git/ref/tags/prod-1"] = {
+            "status": 200,
+            "payload": {"object": {"type": "commit", "sha": commit}},
+        }
+        self.assertEqual(
+            platform_consumer.resolve_tag_commit(transport, {"tag_name": "prod-1", "target_commitish": "main"}),
+            commit,
+        )
+        transport.json[f"{platform_consumer.API_ROOT}/repos/{platform_authorization.EXPECTED_REPOSITORY}/git/ref/tags/prod-2"] = {
+            "status": 200,
+            "payload": {"object": {"type": "tag", "sha": "c" * 40}},
+        }
+        transport.json[f"{platform_consumer.API_ROOT}/repos/{platform_authorization.EXPECTED_REPOSITORY}/git/tags/{'c' * 40}"] = {
+            "status": 200,
+            "payload": {"object": {"type": "commit", "sha": commit}},
+        }
+        self.assertEqual(
+            platform_consumer.resolve_tag_commit(transport, {"tag_name": "prod-2", "target_commitish": commit}),
+            commit,
+        )
+        with self.assertRaises(platform_consumer.ConsumerError):
+            platform_consumer.resolve_tag_commit(transport, {"tag_name": "prod-1", "target_commitish": other})
+        with self.assertRaises(platform_consumer.ConsumerError):
+            platform_consumer.resolve_tag_commit(SimulatedTransport(), {"tag_name": "prod-9", "target_commitish": commit})
+        nested = SimulatedTransport()
+        nested.json[f"{platform_consumer.API_ROOT}/repos/{platform_authorization.EXPECTED_REPOSITORY}/git/ref/tags/prod-3"] = {
+            "status": 200,
+            "payload": {"object": {"type": "tag", "sha": "d" * 40}},
+        }
+        nested.json[f"{platform_consumer.API_ROOT}/repos/{platform_authorization.EXPECTED_REPOSITORY}/git/tags/{'d' * 40}"] = {
+            "status": 200,
+            "payload": {"object": {"type": "tag", "sha": "e" * 40}},
+        }
+        nested.json[f"{platform_consumer.API_ROOT}/repos/{platform_authorization.EXPECTED_REPOSITORY}/git/tags/{'e' * 40}"] = {
+            "status": 200,
+            "payload": {"object": {"type": "tag", "sha": "f" * 40}},
+        }
+        with self.assertRaises(platform_consumer.ConsumerError):
+            platform_consumer.resolve_tag_commit(nested, {"tag_name": "prod-3"})
+        blob = SimulatedTransport()
+        blob.json[f"{platform_consumer.API_ROOT}/repos/{platform_authorization.EXPECTED_REPOSITORY}/git/ref/tags/prod-4"] = {
+            "status": 200,
+            "payload": {"object": {"type": "blob", "sha": "a" * 40}},
+        }
+        with self.assertRaises(platform_consumer.ConsumerError):
+            platform_consumer.resolve_tag_commit(blob, {"tag_name": "prod-4"})
+
+    def test_network_accounting_and_rate_limits(self) -> None:
+        transport = SimulatedTransport()
+        repo_urls(transport, [])
+        with tempfile.TemporaryDirectory(prefix="platform-net-") as raw:
+            first = platform_consumer.run_discovery_cycle(
+                transport=transport,
+                trust_policy=None,
+                provenance_policy=None,
+                staging_dir=pathlib.Path(raw),
+                clock=CLOCK,
+                state=None,
+            )
+        self.assertEqual(first["outcome"], "no-published-release")
+        self.assertEqual(len(transport.calls), 2)
+        transport.json[
+            f"{platform_consumer.API_ROOT}/repos/{platform_authorization.EXPECTED_REPOSITORY}/releases?per_page=30&page=1"
+        ] = {"status": 304, "etag": '"rel"', "payload": None, "link": None, "allow_304": True}
+        unchanged = 0
+        cache = first["cache"]
+        for _ in range(12):
+            transport.calls.clear()
+            with tempfile.TemporaryDirectory(prefix="platform-net-") as raw:
+                result = platform_consumer.run_discovery_cycle(
+                    transport=transport,
+                    trust_policy=None,
+                    provenance_policy=None,
+                    staging_dir=pathlib.Path(raw),
+                    clock=CLOCK,
+                    state=None,
+                    cache=cache,
+                )
+            self.assertEqual(result["outcome"], "no-published-release")
+            unchanged += len(transport.calls)
+            cache = result["cache"]
+        self.assertEqual(unchanged, 12)
+
+        transport.json[
+            f"{platform_consumer.API_ROOT}/repos/{platform_authorization.EXPECTED_REPOSITORY}/releases?per_page=30&page=1"
+        ] = {
+            "status": 200,
+            "etag": '"rel2"',
+            "payload": [{"id": 4, "tag_name": "prod-4", "draft": False, "prerelease": False, "assets": [], "immutable": False}],
+            "link": None,
+        }
+        transport.calls.clear()
+        with tempfile.TemporaryDirectory(prefix="platform-net-") as raw:
+            changed = platform_consumer.run_discovery_cycle(
+                transport=transport,
+                trust_policy=None,
+                provenance_policy=None,
+                staging_dir=pathlib.Path(raw),
+                clock=CLOCK,
+                state=None,
+                cache=cache,
+            )
+        self.assertEqual(changed["outcome"], "immutability-blocked")
+        self.assertEqual(len(transport.calls), 1)
+
+        limited = SimulatedTransport()
+        limited.rate_limit_remaining = 0
+        repo_urls(limited, [])
+        with tempfile.TemporaryDirectory(prefix="platform-net-") as raw:
+            exhausted = platform_consumer.run_discovery_cycle(
+                transport=limited,
+                trust_policy=None,
+                provenance_policy=None,
+                staging_dir=pathlib.Path(raw),
+                clock=CLOCK,
+                state=None,
+            )
+        self.assertEqual(exhausted["outcome"], "rate-limited")
+        self.assertEqual(limited.calls, [])
+
+        low = SimulatedTransport()
+        low.rate_limit_remaining = 3
+        repo_urls(
+            low,
+            [{"id": 5, "tag_name": "prod-5", "draft": False, "prerelease": False, "assets": [], "immutable": True}],
+        )
+        with tempfile.TemporaryDirectory(prefix="platform-net-") as raw:
+            reserved = platform_consumer.run_discovery_cycle(
+                transport=low,
+                trust_policy=None,
+                provenance_policy=None,
+                staging_dir=pathlib.Path(raw),
+                clock=CLOCK,
+                state=None,
+            )
+        self.assertEqual(reserved["outcome"], "rate-limited")
+
+        paged = SimulatedTransport()
+        paged.rate_limit_remaining = 6
+        first_page = f"{platform_consumer.API_ROOT}/repos/{platform_authorization.EXPECTED_REPOSITORY}/releases?per_page=30&page=1"
+        second_page = f"{platform_consumer.API_ROOT}/repos/{platform_authorization.EXPECTED_REPOSITORY}/releases?per_page=30&page=2"
+        repo_urls(paged, [{"id": 6, "tag_name": "prod-6", "draft": False, "prerelease": False, "assets": [], "immutable": True}])
+        paged.json[first_page]["link"] = f'<{second_page}>; rel="next"'
+        paged.json[second_page] = {"status": 200, "etag": '"p2"', "payload": [], "link": None}
+        inventory = platform_consumer.discover_public_releases(paged)
+        self.assertFalse(inventory["complete"])
+        self.assertEqual(paged.calls, [first_page])
+
+        shared_remaining = 0
+        consumer_a = SimulatedTransport()
+        consumer_b = SimulatedTransport()
+        consumer_a.rate_limit_remaining = shared_remaining
+        consumer_b.rate_limit_remaining = shared_remaining
+        repo_urls(consumer_a, [])
+        repo_urls(consumer_b, [])
+        with tempfile.TemporaryDirectory(prefix="platform-net-") as raw:
+            shared = platform_consumer.run_discovery_cycle(
+                transport=consumer_b,
+                trust_policy=None,
+                provenance_policy=None,
+                staging_dir=pathlib.Path(raw),
+                clock=CLOCK,
+                state=None,
+            )
+        self.assertEqual(shared["outcome"], "rate-limited")
+
+        first_retry = platform_consumer.recommended_retry(
+            platform_consumer.ConsumerError("GitHub network request failed"),
+            failures=1,
+        )
+        second_retry = platform_consumer.recommended_retry(
+            platform_consumer.ConsumerError("GitHub network request failed"),
+            failures=2,
+        )
+        self.assertEqual(first_retry["delay_s"], 60)
+        self.assertEqual(second_retry["delay_s"], 120)
+        retry = platform_consumer.recommended_retry(
+            platform_consumer.ConsumerError("GitHub rate limit or access restriction"),
+            retry_after="90",
+        )
+        self.assertEqual(retry["delay_s"], 90)
+
+    def test_tls_context_requires_verification(self) -> None:
+        context = platform_consumer.ssl_context()
+        self.assertEqual(context.verify_mode, __import__("ssl").CERT_REQUIRED)
+        self.assertTrue(context.check_hostname)
+        source = (ROOT / "ops" / "platform_consumer.py").read_text(encoding="utf-8")
+        self.assertNotIn("_create_unverified_context", source)
+        self.assertNotIn("CERT_NONE", source)
+        self.assertIn("SERVER_AUTH_OID", source)
 
 
 if __name__ == "__main__":

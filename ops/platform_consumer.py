@@ -42,6 +42,9 @@ DEFAULT_TIMEOUT_S = 30
 MAX_PAGES = 5
 PER_PAGE = 30
 MAX_REQUESTS_PER_CYCLE = 20
+MAX_TAG_DEREF = 2
+RATE_LIMIT_RESERVE = 6
+SERVER_AUTH_OID = "1.3.6.1.5.5.7.3.1"
 MAX_REDIRECTS = 5
 MAX_JSON_BYTES = 2 * 1024 * 1024
 MAX_APPROVAL_BYTES = platform_authorization.MAX_APPROVAL_BYTES
@@ -117,6 +120,19 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _certificate_not_after(pem: str) -> datetime:
+    handle, raw_path = tempfile.mkstemp(suffix=".pem")
+    os.close(handle)
+    path = pathlib.Path(raw_path)
+    try:
+        path.write_text(pem, encoding="ascii")
+        parsed = ssl._ssl._test_decode_cert(str(path))  # type: ignore[attr-defined]
+        return datetime.strptime(str(parsed["notAfter"]), "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
+    finally:
+        if path.exists():
+            path.unlink()
+
+
 def ssl_context() -> ssl.SSLContext:
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.check_hostname = True
@@ -124,27 +140,19 @@ def ssl_context() -> ssl.SSLContext:
     loaded = 0
     if os.name == "nt" and hasattr(ssl, "enum_certificates"):
         now = utc_now()
-        for store in ("ROOT", "CA"):
-            for cert, encoding, _trust in ssl.enum_certificates(store):
-                if encoding != "x509_asn":
+        for cert, encoding, trust in ssl.enum_certificates("ROOT"):
+            if encoding != "x509_asn":
+                continue
+            if trust is not True and SERVER_AUTH_OID not in set(trust or []):
+                continue
+            pem = ssl.DER_cert_to_PEM_cert(cert)
+            try:
+                if _certificate_not_after(pem) <= now:
                     continue
-                pem = ssl.DER_cert_to_PEM_cert(cert)
-                handle, raw_path = tempfile.mkstemp(suffix=".pem")
-                os.close(handle)
-                path = pathlib.Path(raw_path)
-                try:
-                    path.write_text(pem, encoding="ascii")
-                    parsed = ssl._ssl._test_decode_cert(str(path))  # type: ignore[attr-defined]
-                    expires = datetime.strptime(str(parsed["notAfter"]), "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
-                    if expires <= now:
-                        continue
-                    context.load_verify_locations(cadata=pem)
-                    loaded += 1
-                except (KeyError, ValueError, ssl.SSLError, OSError):
-                    continue
-                finally:
-                    if path.exists():
-                        path.unlink()
+                context.load_verify_locations(cadata=pem)
+                loaded += 1
+            except (KeyError, ValueError, ssl.SSLError, OSError):
+                continue
         if loaded:
             return context
     context.load_default_certs()
@@ -176,6 +184,7 @@ class AnonymousGitHubTransport:
         self.last_status: int | None = None
         self.last_etag: str | None = None
         self.rate_limit_remaining: str | None = None
+        self.rate_limit_reset: str | None = None
         self.retry_after: str | None = None
         self._opener = urllib.request.build_opener(_NoRedirect, urllib.request.HTTPSHandler(context=ssl_context()))
 
@@ -215,6 +224,7 @@ class AnonymousGitHubTransport:
                     continue
                 self.last_status = status
                 self.rate_limit_remaining = headers.get("x-ratelimit-remaining")
+                self.rate_limit_reset = headers.get("x-ratelimit-reset")
                 self.retry_after = headers.get("retry-after")
                 if status == 304:
                     return status, headers, b""
@@ -237,6 +247,7 @@ class AnonymousGitHubTransport:
             self.last_status = status
             self.last_etag = headers.get("etag")
             self.rate_limit_remaining = headers.get("x-ratelimit-remaining")
+            self.rate_limit_reset = headers.get("x-ratelimit-reset")
             self.retry_after = headers.get("retry-after")
             return status, headers, payload
         raise ConsumerError("Release redirect limit exceeded")
@@ -303,14 +314,19 @@ def discover_public_releases(
         if pages > MAX_PAGES:
             complete = False
             break
+        if pages > 1:
+            remaining = remaining_quota(transport)
+            if remaining is not None and remaining <= RATE_LIMIT_RESERVE:
+                complete = False
+                break
         response = transport.get_json(url, etag=etag if pages == 1 else None)
         if response.get("status") == 304:
             cached = cache.get("releases")
-            if not isinstance(cached, list):
-                raise ConsumerError("Cached discovery metadata is missing")
+            if not isinstance(cached, list) or cache.get("complete") is not True:
+                raise ConsumerError("Cached discovery metadata is incomplete")
             return {
                 "releases": cached,
-                "complete": bool(cache.get("complete")),
+                "complete": True,
                 "etag": response.get("etag") or etag,
                 "not_modified": True,
                 "pages": cache.get("pages", 1),
@@ -344,14 +360,18 @@ def discover_repository(transport: ReleaseTransport) -> dict[str, Any]:
         raise ConsumerError("Repository identity is not trusted")
     if payload.get("id") != platform_authorization.EXPECTED_REPOSITORY_ID:
         raise ConsumerError("Repository ID is not trusted")
-    enabled = None
-    try:
-        immutability = transport.get_json(f"{API_ROOT}/repos/{platform_authorization.EXPECTED_REPOSITORY}/immutable-releases")
-        if isinstance(immutability.get("payload"), dict) and "enabled" in immutability["payload"]:
-            enabled = immutability["payload"].get("enabled")
-    except ConsumerError:
-        enabled = None
-    return {"repository": payload, "immutability_enabled": enabled}
+    return {"repository": payload, "repository_verified": True}
+
+
+def release_immutability(release: Mapping[str, Any]) -> bool:
+    if "immutable" not in release:
+        raise ConsumerError("Release immutability cannot be established")
+    value = release.get("immutable")
+    if not isinstance(value, bool):
+        raise ConsumerError("Release immutability is malformed")
+    if value is not True:
+        raise ConsumerError("Published release is not immutable")
+    return True
 
 
 def _asset_map(release: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
@@ -394,37 +414,37 @@ def eligible_release_hints(releases: list[dict[str, Any]]) -> list[dict[str, Any
     return hints
 
 
-def resolve_tag_commit(transport: ReleaseTransport, release: Mapping[str, Any]) -> str | None:
-    target = str(release.get("target_commitish") or "")
-    if platform_candidate.SHA_RE.fullmatch(target):
-        return target
+def resolve_tag_commit(transport: ReleaseTransport, release: Mapping[str, Any]) -> str:
     tag = str(release.get("tag_name") or "")
     if not RELEASE_TAG_RE.fullmatch(tag):
-        return None
-    try:
-        ref = transport.get_json(f"{API_ROOT}/repos/{platform_authorization.EXPECTED_REPOSITORY}/git/ref/tags/{tag}")
-    except ConsumerError:
-        return None
+        raise ConsumerError("Release tag is invalid")
+    ref = transport.get_json(f"{API_ROOT}/repos/{platform_authorization.EXPECTED_REPOSITORY}/git/ref/tags/{tag}")
     payload = ref.get("payload")
     if not isinstance(payload, dict) or not isinstance(payload.get("object"), dict):
-        return None
+        raise ConsumerError("Release tag resolution is invalid")
     obj = payload["object"]
-    sha = str(obj.get("sha") or "")
-    if obj.get("type") == "commit" and platform_candidate.SHA_RE.fullmatch(sha):
-        return sha
-    if obj.get("type") == "tag" and platform_candidate.SHA_RE.fullmatch(sha):
-        try:
-            annotated = transport.get_json(
-                f"{API_ROOT}/repos/{platform_authorization.EXPECTED_REPOSITORY}/git/tags/{sha}"
-            )
-        except ConsumerError:
-            return None
+    depth = 0
+    while str(obj.get("type") or "") == "tag":
+        depth += 1
+        if depth > MAX_TAG_DEREF:
+            raise ConsumerError("Release tag dereferencing exceeded the allowed bound")
+        sha = str(obj.get("sha") or "")
+        if not platform_candidate.SHA_RE.fullmatch(sha):
+            raise ConsumerError("Release tag resolution is invalid")
+        annotated = transport.get_json(f"{API_ROOT}/repos/{platform_authorization.EXPECTED_REPOSITORY}/git/tags/{sha}")
         annotated_payload = annotated.get("payload")
-        if isinstance(annotated_payload, dict) and isinstance(annotated_payload.get("object"), dict):
-            peeled = str(annotated_payload["object"].get("sha") or "")
-            if platform_candidate.SHA_RE.fullmatch(peeled):
-                return peeled
-    return None
+        if not isinstance(annotated_payload, dict) or not isinstance(annotated_payload.get("object"), dict):
+            raise ConsumerError("Release tag resolution is invalid")
+        obj = annotated_payload["object"]
+    if str(obj.get("type") or "") != "commit":
+        raise ConsumerError("Release tag does not resolve to a commit")
+    commit = str(obj.get("sha") or "")
+    if not platform_candidate.SHA_RE.fullmatch(commit):
+        raise ConsumerError("Release tag resolution is invalid")
+    target = str(release.get("target_commitish") or "")
+    if platform_candidate.SHA_RE.fullmatch(target) and target != commit:
+        raise ConsumerError("Release tag target does not match the approved source commit")
+    return commit
 
 
 def expected_assets_for_hint(release: Mapping[str, Any]) -> tuple[str, ...]:
@@ -548,7 +568,7 @@ def verify_published_release(
     platform_authorization.evaluate_authorization_time(approval, clock)
     if approval["release_tag"] != release.get("tag_name"):
         raise ConsumerError("Release tag does not match the authorization")
-    if tag_commit is not None and tag_commit != approval["source_commit"]:
+    if tag_commit is None or tag_commit != approval["source_commit"]:
         raise ConsumerError("Release tag target does not match the approved source commit")
     selection = select_authenticated_release(
         [{"release": release, "approval": approval}],
@@ -698,9 +718,38 @@ def _run_discovery_cycle_locked(
     provenance_verifier: Callable[..., Any] | None = None,
     immutability_enabled: bool | None = None,
 ) -> dict[str, Any]:
-    identity = discover_repository(transport)
-    enabled = identity["immutability_enabled"] if immutability_enabled is None else immutability_enabled
+    cache = dict(cache or {})
+    remaining = remaining_quota(transport)
+    if remaining is not None and remaining <= 0:
+        return {
+            "outcome": "rate-limited",
+            "accepted": False,
+            "reason": "Anonymous GitHub quota is exhausted",
+            "handoff": None,
+            "state_advanced": False,
+            "deployment_preserved": True,
+            "cache": cache,
+            "retry": recommended_retry(
+                ConsumerError("Anonymous GitHub quota is exhausted"),
+                retry_after=getattr(transport, "retry_after", None),
+                reset_at=getattr(transport, "rate_limit_reset", None),
+                clock=clock,
+            ),
+        }
+    if cache.get("repository_verified") is not True:
+        discover_repository(transport)
+        cache["repository_verified"] = True
     inventory = discover_public_releases(transport, cache=cache)
+    cache.update(
+        {
+            "url": f"{API_ROOT}/repos/{platform_authorization.EXPECTED_REPOSITORY}/releases?per_page={PER_PAGE}&page=1",
+            "etag": inventory.get("etag"),
+            "releases": inventory.get("releases"),
+            "complete": inventory.get("complete"),
+            "pages": inventory.get("pages"),
+            "repository_verified": True,
+        }
+    )
     if not inventory["complete"]:
         return {
             "outcome": "incomplete-discovery",
@@ -709,7 +758,7 @@ def _run_discovery_cycle_locked(
             "handoff": None,
             "state_advanced": False,
             "deployment_preserved": True,
-            "cache": inventory,
+            "cache": cache,
         }
     hints = eligible_release_hints(inventory["releases"])
     if not hints:
@@ -720,18 +769,75 @@ def _run_discovery_cycle_locked(
             "handoff": None,
             "state_advanced": False,
             "deployment_preserved": True,
-            "cache": inventory,
-            "immutability_enabled": enabled,
+            "cache": cache,
         }
-    if enabled is not True:
+    immutable_hints: list[dict[str, Any]] = []
+    blocked_immutability = False
+    for release in hints:
+        try:
+            release_immutability(release)
+        except ConsumerError:
+            blocked_immutability = True
+            continue
+        immutable_hints.append(release)
+    if not immutable_hints:
         return {
             "outcome": "immutability-blocked",
             "accepted": False,
-            "reason": "Required immutable-release policy is unknown or disabled",
+            "reason": "Published release immutability is missing, malformed or disabled",
             "handoff": None,
             "state_advanced": False,
             "deployment_preserved": True,
-            "cache": inventory,
+            "cache": cache,
+        }
+    if blocked_immutability:
+        newest_hint = max(hints, key=lambda item: int(str(item.get("tag_name") or "prod-0").split("-", 1)[1]))
+        try:
+            release_immutability(newest_hint)
+        except ConsumerError:
+            return {
+                "outcome": "immutability-blocked",
+                "accepted": False,
+                "reason": "Newest published release immutability cannot be established",
+                "handoff": None,
+                "state_advanced": False,
+                "deployment_preserved": True,
+                "cache": cache,
+            }
+    hints = immutable_hints
+    if (
+        inventory.get("not_modified")
+        and cache.get("verified_release_id")
+        and cache.get("verified_handoff") is not None
+    ):
+        try:
+            handoff = require_handoff(cache["verified_handoff"])
+            platform_authorization.evaluate_authorization_time(
+                {"issued_at": cache.get("verified_issued_at"), "expires_at": cache.get("verified_expires_at")},
+                clock,
+            )
+            return {
+                "outcome": "already-verified",
+                "accepted": True,
+                "reason": "Unchanged immutable release remains verified",
+                "handoff": handoff,
+                "state_advanced": False,
+                "deployment_authorized": False,
+                "deployment_preserved": True,
+                "cache": cache,
+            }
+        except (ConsumerError, platform_authorization.AuthorizationError, KeyError, TypeError):
+            pass
+    remaining = remaining_quota(transport)
+    if remaining is not None and remaining < RATE_LIMIT_RESERVE:
+        return {
+            "outcome": "rate-limited",
+            "accepted": False,
+            "reason": "Anonymous GitHub quota reserve is too low for asset retrieval",
+            "handoff": None,
+            "state_advanced": False,
+            "deployment_preserved": True,
+            "cache": cache,
         }
     if trust_policy is None or provenance_policy is None:
         raise ConsumerError("Independent trust material is missing")
@@ -772,12 +878,10 @@ def _run_discovery_cycle_locked(
                 "handoff": None,
                 "state_advanced": False,
                 "deployment_preserved": True,
-                "cache": inventory,
+                "cache": cache,
             }
         selected = selection["selected"]
         tag_commit = resolve_tag_commit(transport, selected["release"])
-        if tag_commit is None:
-            raise ConsumerError("Release tag target is unavailable")
         result = verify_published_release(
             transport=transport,
             release=selected["release"],
@@ -790,10 +894,18 @@ def _run_discovery_cycle_locked(
             provenance_verifier=provenance_verifier,
             tag_commit=tag_commit,
         )
-        result["cache"] = inventory
+        cache["verified_release_id"] = selected["release"].get("id")
+        cache["verified_handoff"] = result.get("handoff")
+        cache["verified_issued_at"] = selected["approval"].get("issued_at")
+        cache["verified_expires_at"] = selected["approval"].get("expires_at")
+        cache["verified_tag_commit"] = tag_commit
+        cache["consecutive_failures"] = 0
+        result["cache"] = cache
         result["deployment_preserved"] = True
         return result
     except (ConsumerError, platform_authorization.AuthorizationError, platform_candidate.CandidateError) as exc:
+        failures = int(cache.get("consecutive_failures") or 0) + 1
+        cache["consecutive_failures"] = failures
         return {
             "outcome": "verification-failed",
             "accepted": False,
@@ -801,14 +913,39 @@ def _run_discovery_cycle_locked(
             "handoff": None,
             "state_advanced": False,
             "deployment_preserved": True,
-            "cache": inventory,
+            "cache": cache,
+            "retry": recommended_retry(
+                exc,
+                retry_after=getattr(transport, "retry_after", None),
+                reset_at=getattr(transport, "rate_limit_reset", None),
+                clock=clock,
+                failures=failures,
+            ),
         }
 
 
-def recommended_retry(error: Exception, *, retry_after: str | None = None) -> dict[str, Any]:
-    delay = 60
+def remaining_quota(transport: ReleaseTransport) -> int | None:
+    value = getattr(transport, "rate_limit_remaining", None)
+    if isinstance(value, str) and value.isdigit():
+        return int(value)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def recommended_retry(
+    error: Exception,
+    *,
+    retry_after: str | None = None,
+    reset_at: str | None = None,
+    clock: platform_authorization.TrustedClock | None = None,
+    failures: int = 1,
+) -> dict[str, Any]:
+    delay = min(60 * (2 ** max(failures - 1, 0)), 3600)
     if retry_after and retry_after.isdigit():
         delay = min(max(int(retry_after), 60), 3600)
+    elif reset_at and reset_at.isdigit() and clock is not None and clock.reliable:
+        delay = min(max(int(reset_at) - int(clock.now.timestamp()), 60), 3600)
     return {
         "retry": True,
         "delay_s": delay,
@@ -844,11 +981,12 @@ def main(argv: list[str] | None = None) -> int:
             inventory = discover_public_releases(transport)
             print(f"repository={identity['repository'].get('full_name')}")
             print(f"repository_id={identity['repository'].get('id')}")
-            print(f"immutability_enabled={identity['immutability_enabled']}")
             print(f"release_count={len(inventory['releases'])}")
             print(f"discovery_complete={inventory['complete']}")
             print(f"http_status={transport.last_status}")
+            print(f"request_count={transport.request_count}")
             print(f"rate_limit_remaining={transport.rate_limit_remaining}")
+            print("administrative_immutability_requested=false")
             print("authorization=absent")
             print("deployment_authorized=false")
             return 0
