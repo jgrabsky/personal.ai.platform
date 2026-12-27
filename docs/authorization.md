@@ -181,10 +181,15 @@ Installation and activation are separate. Ordinary platform deployment does not 
 
 The unprivileged verifier identity may refresh authenticated public trust roots in the verifier trust directory by running the existing official GitHub CLI TUF retrieval path. That cache is trusted only inside the verification process. Allowed-signers policy, signer identity, revocation material and authoritative replay state remain root-owned and read-only to the service. Retrieval age is stored only with the authenticated root metadata written by a successful refresh. A failed refresh preserves the previous roots and original retrieval time. Discovery cache cannot establish trust freshness. The future privileged apply controller must independently establish its own required trust. It must not rely solely on the unprivileged verifier's writable trust material, staging record or successful verification result. That independent trust establishment is a mandatory later requirement and is not implemented here.
 
+Runtime protection sets ownership and mode on the installed runtime directory only. It does not recurse through virtual-environment contents and does not follow interpreter or directory symlinks. Legitimate `venv` interpreter links to system Python are preserved. System Python and other shared operating-system resources are not installation targets. Ordinary runtime files keep their existing executable or non-executable modes. A later ownership or mode check fails closed if the runtime tree is missing, not root-controlled, or writable by group or other.
+
+The shared platform state parent `/var/lib/personal-ai-platform` is created explicitly as `root:root` `0755` before any verifier-owned descendant. Installation does not rely on implicit intermediate-directory ownership. An existing root-controlled parent is preserved. An unexpected owner, symlink or non-directory parent is rejected rather than rewritten.
+
 | Resource | Owner | Group | Mode | Writer | Purpose |
 |---|---|---|---|---|---|
 | `/srv/platform/verifier/revisions/<commit>` | root | root | 0755 | root | Protected verifier source |
 | `/srv/platform/verifier/venvs/<commit>` | root | root | 0755 | root | Isolated verifier runtime |
+| `/var/lib/personal-ai-platform` | root | root | 0755 | root | Shared platform state parent |
 | `/srv/platform/verifier/gh/gh` | root | root | 0755 | root | Official GitHub CLI after E4 integrity pin |
 | `/etc/personal-ai-platform/verifier/allowed_signers` | root | root | 0644 | root | Independently provisioned signer policy |
 | `/etc/personal-ai-platform/verifier/signer-identity` | root | root | 0644 | root | Verification identity |
@@ -217,4 +222,4 @@ Untrusted persistent cache, optional and never authoritative:
 
 Each new process without that cache performs repository identity discovery and one releases listing. After cache initialization, an unchanged invocation targets one conditional releases request. Asset retrieval occurs only after an eligible immutable `prod-<sequence>` hint is present. Interrupted discovery must leave trusted replay state unchanged. No daemon or database is required.
 
-Future inspection uses `systemctl status personal-ai-platform-verify.timer` and the sanitized journal identifier `platform-verify`. Disablement stops the timer and leaves durable verifier state, signer policy, replay state and the existing manual recovery path in place. Offline qualification uses `python tests/run_offline.py`. Hosted Linux CI also renders the verification units, checks playbook syntax and starts the isolated verifier entry points. Live idempotency and host acceptance remain later authorized checks.
+Future inspection uses `systemctl status personal-ai-platform-verify.timer` and the sanitized journal identifier `platform-verify`. Disablement stops the timer and leaves durable verifier state, signer policy, replay state and the existing manual recovery path in place. Offline qualification uses `python tests/run_offline.py`. Hosted Linux CI also renders the verification units, checks playbook syntax, starts the isolated verifier entry points and qualifies the shared verifier filesystem tasks against a disposable fixture. Live idempotency and host acceptance remain later authorized checks.

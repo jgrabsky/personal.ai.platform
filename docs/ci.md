@@ -23,7 +23,7 @@ Hosted Linux CI also runs native infrastructure qualification after installing t
 python tests/run_infra.py
 ```
 
-That command requires Linux, `systemd-analyze` and `ansible-playbook`. It is not part of the SURFACE offline suite.
+That command requires Linux, `systemd-analyze` and `ansible-playbook`. It is not part of the SURFACE offline suite. Native qualification also applies the shared verifier directory and runtime-protection tasks to a disposable fixture, checks symlink-target preservation, shared-parent ownership and a second identical application. Those filesystem tasks are the same definitions used by the installation role. The fixture never uses system Python or operating-system directories as mutable targets. Live host installation remains a later authorized check.
 
 The offline suite needs PyYAML, which is already pinned in `ansible/requirements.txt`. It must not need network access, GitHub credentials, SSH, GEEKOM, inference, a GPU, private inventory or model downloads. Verification-controller tests use synthetic transports, ephemeral test keys and isolated temporary directories.
 
@@ -49,7 +49,7 @@ A locally generated bundle is useful for packaging checks. It is not a retained 
 | Job / check name | Purpose |
 |---|---|
 | `windows-offline` | Deterministic offline tests on Windows |
-| `linux-infra` | Native systemd, Ansible syntax, template rendering and isolated verifier startup on Linux |
+| `linux-infra` | Native systemd, Ansible syntax, template rendering, isolated verifier startup and disposable Ansible filesystem qualification on Linux |
 | `linux-offline` | Deterministic offline tests on Linux, including POSIX enforcement. It always evaluates `linux-infra` and fails unless that job succeeded |
 | `dependency-integration` | Bounded PyPI pin and resolution checks |
 | `release-candidate` | Trusted main-push packaging, validation, attestation and 90-day artifact staging |
@@ -138,4 +138,4 @@ Existing manual recovery remains available: copy an approved checkout or Git bun
 
 Keep offline tests, bounded external checks, pinned actions, least-privilege workflow permissions and stable check names. Do not treat CI success, candidate retention or attestation as deployment approval. Trusted `main` candidate generation and attestation are implemented. Independent production authorization is described in [authorization](authorization.md).
 
-Actions artifacts require authentication and expire. Structural candidate validation alone does not prove trusted provenance. Operator inspection of a retained candidate, anonymous consumer verification and the verification-only controller are described in [authorization](authorization.md). Offline tests cover clock-health, operational refresh, repeated backoff and static verification IaC inspection. Hosted Linux CI also renders the verification units, runs `systemd-analyze verify`, checks verification playbook syntax and starts the isolated verifier entry points. That qualification does not install units, enable the timer or prove live host idempotency. Host polling installation and deployment apply remain later increments.
+Actions artifacts require authentication and expire. Structural candidate validation alone does not prove trusted provenance. Operator inspection of a retained candidate, anonymous consumer verification and the verification-only controller are described in [authorization](authorization.md). Offline tests cover clock-health, operational refresh, repeated backoff and static verification IaC inspection. Hosted Linux CI also renders the verification units, runs `systemd-analyze verify`, checks verification playbook syntax, starts the isolated verifier entry points and applies the shared verifier filesystem tasks twice against a disposable fixture. That qualification does not install units, enable the timer or prove live host idempotency. Host polling installation and deployment apply remain later increments.

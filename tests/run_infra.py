@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Native Linux qualification for verification systemd and Ansible definitions.
 
-This entry point renders repository templates, checks unit syntax and runs
-isolated startup against a synthetic layout. It does not install units,
-enable timers or contact operational hosts.
+This entry point renders repository templates, checks unit syntax, runs
+isolated startup against a synthetic layout and applies the shared verifier
+filesystem tasks to a disposable fixture. It does not install units, enable
+timers or contact operational hosts.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import pathlib
@@ -27,22 +29,49 @@ PLAYBOOKS = (
     "playbooks/activate-verification.yml",
     "playbooks/disable-verification.yml",
 )
+FILESYSTEM_PLAYBOOK = "playbooks/qualify-verification-filesystem.yml"
+FORBIDDEN_MUTABLE_PREFIXES = (
+    "/usr",
+    "/bin",
+    "/lib",
+    "/lib64",
+    "/etc/personal-ai-platform",
+    "/var/lib/personal-ai-platform",
+    "/srv/platform",
+)
+REVISION = "a" * 40
 
 
 def fail(message: str) -> None:
     raise SystemExit(message)
 
 
-def run(argv: list[str], *, cwd: pathlib.Path | None = None, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+def run(
+    argv: list[str],
+    *,
+    cwd: pathlib.Path | None = None,
+    env: dict[str, str] | None = None,
+    timeout: int = 60,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         argv,
         check=False,
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=timeout,
         cwd=None if cwd is None else str(cwd),
         env=env,
     )
+
+
+def sudo(
+    argv: list[str],
+    *,
+    timeout: int = 60,
+    cwd: pathlib.Path | None = None,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    return run(["sudo", "-n", *argv], timeout=timeout, cwd=cwd, env=env)
 
 
 def load_defaults() -> dict[str, object]:
@@ -89,7 +118,7 @@ def qualify_ansible() -> None:
     env = os.environ.copy()
     env["ANSIBLE_CONFIG"] = str(ANSIBLE_DIR / "ansible.cfg")
     env["REVISION"] = "a" * 40
-    for playbook in PLAYBOOKS:
+    for playbook in (*PLAYBOOKS, FILESYSTEM_PLAYBOOK):
         result = run(
             ["ansible-playbook", "--syntax-check", playbook],
             cwd=ANSIBLE_DIR,
@@ -107,6 +136,12 @@ def qualify_ansible() -> None:
     disable = (ANSIBLE_DIR / "roles" / "platform_verify" / "tasks" / "disable.yml").read_text(encoding="utf-8")
     if "enabled: false" not in disable:
         fail("Disablement does not stop the verification timer")
+    directories = (ANSIBLE_DIR / "roles" / "platform_verify" / "tasks" / "directories.yml").read_text(encoding="utf-8")
+    runtime = (ANSIBLE_DIR / "roles" / "platform_verify" / "tasks" / "protect_runtime.yml").read_text(encoding="utf-8")
+    if "platform_verify_state_parent" not in directories:
+        fail("Directory tasks do not establish the shared platform state parent")
+    if "recurse:" in runtime or "recurse:" in directories:
+        fail("Verifier filesystem tasks still use recursive attribute changes")
     print("ansible_role_ok=platform_verify")
 
 
@@ -250,6 +285,380 @@ def qualify_python_layout(fixture_root: pathlib.Path) -> None:
     print("synthetic_layout_ok=true")
 
 
+def sha256_file(path: pathlib.Path) -> str:
+    digest = hashlib.sha256()
+    digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def snapshot(path: pathlib.Path) -> dict[str, object]:
+    info = path.lstat()
+    payload: dict[str, object] = {
+        "mode": oct(stat.S_IMODE(info.st_mode)),
+        "uid": info.st_uid,
+        "gid": info.st_gid,
+        "is_lnk": stat.S_ISLNK(info.st_mode),
+        "is_dir": stat.S_ISDIR(info.st_mode),
+        "target": os.readlink(path) if path.is_symlink() else None,
+        "sha256": None,
+    }
+    if path.is_file() and not path.is_symlink():
+        payload["sha256"] = sha256_file(path)
+    return payload
+
+
+def require_inside(path: pathlib.Path, fixture_root: pathlib.Path, label: str) -> pathlib.Path:
+    resolved = path.resolve()
+    try:
+        resolved.relative_to(fixture_root.resolve())
+    except ValueError:
+        fail(f"{label} escaped the disposable fixture: {path}")
+    text = str(resolved)
+    for prefix in FORBIDDEN_MUTABLE_PREFIXES:
+        if text == prefix or text.startswith(prefix + "/"):
+            fail(f"{label} resolved onto a protected host path: {resolved}")
+    return resolved
+
+
+def require_unchanged(before: dict[str, object], after: dict[str, object], label: str) -> None:
+    if before != after:
+        fail(f"{label} changed: before={before} after={after}")
+
+
+def parse_changed(output: str) -> int:
+    for line in reversed(output.splitlines()):
+        if "localhost" in line and "changed=" in line:
+            for part in line.replace(":", " ").split():
+                if part.startswith("changed="):
+                    return int(part.split("=", 1)[1])
+    fail("Ansible recap did not report a changed count")
+    raise AssertionError("unreachable")
+
+
+def sudo_python(script: str) -> None:
+    result = sudo(["python3", "-c", script], timeout=60)
+    if result.returncode != 0:
+        fail(result.stderr.strip() or result.stdout.strip() or "Root fixture helper failed")
+
+
+def fixture_vars(fixture_root: pathlib.Path, *, qualify_runtime: bool) -> dict[str, object]:
+    return {
+        "platform_verify_root": str(fixture_root / "srv" / "platform" / "verifier"),
+        "platform_verify_state_parent": str(fixture_root / "var" / "lib" / "personal-ai-platform"),
+        "platform_verify_policy_dir": str(fixture_root / "etc" / "personal-ai-platform" / "verifier"),
+        "platform_verify_revision": REVISION,
+        "platform_verify_source_root": str(ROOT),
+        "platform_verify_python": "/usr/bin/python3",
+        "platform_verify_qualify_runtime": qualify_runtime,
+        "platform_verify_activate": False,
+    }
+
+
+def validate_fixture_boundary(fixture_root: pathlib.Path, values: dict[str, object]) -> None:
+    if not fixture_root.is_dir() or fixture_root.is_symlink():
+        fail("Disposable fixture root is missing or unsafe")
+    require_inside(fixture_root, fixture_root, "fixture root")
+    for key in (
+        "platform_verify_root",
+        "platform_verify_state_parent",
+        "platform_verify_policy_dir",
+        "platform_verify_source_root",
+    ):
+        require_inside(pathlib.Path(str(values[key])), fixture_root if key != "platform_verify_source_root" else ROOT, key)
+    if pathlib.Path("/usr/bin/python3").resolve() == pathlib.Path(str(values["platform_verify_root"])).resolve():
+        fail("Fixture runtime resolved to system Python")
+    sentinel = fixture_root / "sentinel" / "python"
+    if sentinel.exists():
+        resolved = require_inside(sentinel, fixture_root, "interpreter sentinel")
+        if resolved == pathlib.Path("/usr/bin/python3").resolve() or str(resolved).startswith("/usr/"):
+            fail("Interpreter sentinel resolved to system Python")
+
+
+def apply_filesystem_tasks(
+    fixture_root: pathlib.Path,
+    *,
+    qualify_runtime: bool,
+    expect_success: bool,
+) -> tuple[subprocess.CompletedProcess[str], int | None]:
+    values = fixture_vars(fixture_root, qualify_runtime=qualify_runtime)
+    validate_fixture_boundary(fixture_root, values)
+    extra = fixture_root / "filesystem-vars.json"
+    extra.write_text(json.dumps(values), encoding="utf-8")
+    env = os.environ.copy()
+    env["ANSIBLE_CONFIG"] = str(ANSIBLE_DIR / "ansible.cfg")
+    env["REVISION"] = REVISION
+    result = run(
+        [
+            "ansible-playbook",
+            "--become",
+            "-e",
+            f"@{extra}",
+            FILESYSTEM_PLAYBOOK,
+        ],
+        cwd=ANSIBLE_DIR,
+        env=env,
+        timeout=120,
+    )
+    output = (result.stdout or "") + (result.stderr or "")
+    if expect_success:
+        if result.returncode != 0:
+            fail(output.strip() or "Filesystem qualification playbook failed")
+        changed = parse_changed(result.stdout)
+        print(result.stdout.strip())
+        return result, changed
+    if result.returncode == 0:
+        fail("Unsafe filesystem fixture was accepted")
+    print(output.strip())
+    return result, None
+
+
+def prepare_common_fixture(fixture_root: pathlib.Path) -> dict[str, pathlib.Path]:
+    sentinel_dir = fixture_root / "sentinel"
+    sentinel_dir.mkdir(parents=True)
+    sentinel = sentinel_dir / "python"
+    sentinel.write_text("synthetic-interpreter-sentinel\n", encoding="utf-8")
+    sentinel.chmod(0o644)
+    external = fixture_root / "external-tree"
+    nested = external / "nested"
+    nested.mkdir(parents=True)
+    marker = nested / "marker.txt"
+    marker.write_text("external-directory-sentinel\n", encoding="utf-8")
+    marker.chmod(0o644)
+    for path in (
+        fixture_root / "var" / "lib",
+        fixture_root / "srv" / "platform",
+        fixture_root / "etc" / "personal-ai-platform",
+    ):
+        created = sudo(["mkdir", "-p", str(path)])
+        if created.returncode != 0:
+            fail(created.stderr.strip() or f"Unable to create {path}")
+    return {"sentinel": sentinel, "external_marker": marker, "external": external}
+
+
+def populate_runtime(fixture_root: pathlib.Path, sentinel: pathlib.Path, external: pathlib.Path) -> pathlib.Path:
+    runtime = fixture_root / "srv" / "platform" / "verifier" / "venvs" / REVISION
+    sudo_python(
+        "\n".join(
+            [
+                "import os, pathlib, stat",
+                f"runtime = pathlib.Path({str(runtime)!r})",
+                f"sentinel = pathlib.Path({str(sentinel)!r})",
+                f"external = pathlib.Path({str(external)!r})",
+                "(runtime / 'bin').mkdir(parents=True, exist_ok=True)",
+                "(runtime / 'lib').mkdir(parents=True, exist_ok=True)",
+                "(runtime / 'bin' / 'python').symlink_to(sentinel)",
+                "(runtime / 'bin' / 'python3').symlink_to('python')",
+                "(runtime / 'lib64').symlink_to('lib', target_is_directory=True)",
+                "(runtime / 'escape').symlink_to(external, target_is_directory=True)",
+                "data = runtime / 'lib' / 'ordinary.txt'",
+                "data.write_text('ordinary-runtime-data\\n', encoding='utf-8')",
+                "os.chmod(data, 0o644)",
+                "tool = runtime / 'bin' / 'tool'",
+                "tool.write_text('#!/bin/sh\\nexit 0\\n', encoding='utf-8')",
+                "os.chmod(tool, 0o755)",
+                "cfg = runtime / 'pyvenv.cfg'",
+                "cfg.write_text('home = synthetic\\n', encoding='utf-8')",
+                "os.chmod(cfg, 0o644)",
+                "os.chmod(runtime, 0o755)",
+                "os.chmod(runtime / 'bin', 0o755)",
+                "os.chmod(runtime / 'lib', 0o755)",
+            ]
+        )
+    )
+    return runtime
+
+
+def cleanup_fixture(fixture_root: pathlib.Path, prefix: str) -> None:
+    resolved = fixture_root.resolve()
+    temp_root = pathlib.Path(tempfile.gettempdir()).resolve()
+    try:
+        resolved.relative_to(temp_root)
+    except ValueError:
+        fail(f"Refusing to clean a fixture outside the temporary directory: {resolved}")
+    if not resolved.name.startswith(prefix):
+        fail(f"Refusing to clean an unexpected fixture path: {resolved}")
+    removed = sudo(["rm", "-rf", "--", str(resolved)])
+    if removed.returncode != 0 or resolved.exists():
+        fail(removed.stderr.strip() or f"Unable to clean disposable fixture {resolved}")
+
+
+def qualify_filesystem() -> None:
+    ansible = run(["ansible-playbook", "--version"])
+    if ansible.returncode != 0:
+        fail(ansible.stderr.strip() or "ansible-playbook is unavailable")
+    print(f"filesystem_ansible={ansible.stdout.splitlines()[0]}")
+
+    fixture_root = pathlib.Path(tempfile.mkdtemp(prefix="platform-fs-missing-"))
+    try:
+        paths = prepare_common_fixture(fixture_root)
+        populate_runtime(fixture_root, paths["sentinel"], paths["external"])
+        parent = fixture_root / "var" / "lib" / "personal-ai-platform"
+        if parent.exists():
+            fail("Missing-parent fixture unexpectedly created the shared parent")
+        before_sentinel = snapshot(paths["sentinel"])
+        before_marker = snapshot(paths["external_marker"])
+        before_python = snapshot(fixture_root / "srv" / "platform" / "verifier" / "venvs" / REVISION / "bin" / "python")
+        first, first_changed = apply_filesystem_tasks(fixture_root, qualify_runtime=True, expect_success=True)
+        print(f"filesystem_missing_parent_first_changed={first_changed}")
+        if not first_changed:
+            fail("First filesystem application did not report required changes")
+        parent_stat = parent.lstat()
+        if parent_stat.st_uid != 0 or parent_stat.st_gid != 0 or stat.S_IMODE(parent_stat.st_mode) != 0o755:
+            fail("Shared parent was not created as root:root 0755")
+        verifier_state = parent / "verifier"
+        work = verifier_state / "work"
+        trust = verifier_state / "trust"
+        tmp = work / "tmp"
+        import pwd
+
+        service = pwd.getpwnam("platform-verify")
+        for path, mode in ((verifier_state, 0o750), (work, 0o750), (tmp, 0o750), (trust, 0o750)):
+            info = path.lstat()
+            if info.st_uid != service.pw_uid or info.st_gid != service.pw_gid or stat.S_IMODE(info.st_mode) != mode:
+                fail(f"Verifier state directory {path} has unexpected ownership or mode")
+        require_unchanged(before_sentinel, snapshot(paths["sentinel"]), "interpreter sentinel")
+        require_unchanged(before_marker, snapshot(paths["external_marker"]), "external directory sentinel")
+        runtime = fixture_root / "srv" / "platform" / "verifier" / "venvs" / REVISION
+        after_python = snapshot(runtime / "bin" / "python")
+        if after_python["target"] != before_python["target"]:
+            fail("Interpreter symlink destination changed")
+        if os.readlink(runtime / "bin" / "python3") != "python":
+            fail("Internal interpreter symlink was replaced")
+        if os.readlink(runtime / "lib64") != "lib":
+            fail("Internal runtime directory symlink was replaced")
+        if pathlib.Path(os.readlink(runtime / "escape")).resolve() != paths["external"].resolve():
+            fail("External directory symlink destination changed")
+        ordinary = fixture_root / "srv" / "platform" / "verifier" / "venvs" / REVISION / "lib" / "ordinary.txt"
+        tool = fixture_root / "srv" / "platform" / "verifier" / "venvs" / REVISION / "bin" / "tool"
+        if stat.S_IMODE(ordinary.lstat().st_mode) & 0o111:
+            fail("Ordinary runtime file became executable")
+        if not stat.S_IMODE(tool.lstat().st_mode) & 0o111:
+            fail("Executable runtime file lost its executable bit")
+        runtime_dir = fixture_root / "srv" / "platform" / "verifier" / "venvs" / REVISION
+        runtime_info = runtime_dir.lstat()
+        if runtime_info.st_uid != 0 or runtime_info.st_gid != 0:
+            fail("Protected runtime directory is not root-controlled")
+        writable_parent = sudo(["-u", "platform-verify", "test", "-w", str(parent)])
+        if writable_parent.returncode == 0:
+            fail("Verification identity can modify the shared parent")
+        writable_work = sudo(["-u", "platform-verify", "test", "-w", str(work)])
+        if writable_work.returncode != 0:
+            fail("Verification identity cannot write its work directory")
+        writable_runtime = sudo(["-u", "platform-verify", "test", "-w", str(runtime_dir)])
+        if writable_runtime.returncode == 0:
+            fail("Verification identity can modify the protected runtime")
+        second, second_changed = apply_filesystem_tasks(fixture_root, qualify_runtime=True, expect_success=True)
+        print(f"filesystem_missing_parent_second_changed={second_changed}")
+        if second_changed != 0:
+            fail("Second identical filesystem application was not idempotent")
+        require_unchanged(before_sentinel, snapshot(paths["sentinel"]), "interpreter sentinel after repeat")
+        require_unchanged(before_marker, snapshot(paths["external_marker"]), "external directory sentinel after repeat")
+        print("filesystem_missing_parent=passed")
+    finally:
+        cleanup_fixture(fixture_root, "platform-fs-missing-")
+    print("filesystem_missing_parent_cleanup=passed")
+
+    fixture_root = pathlib.Path(tempfile.mkdtemp(prefix="platform-fs-existing-"))
+    try:
+        paths = prepare_common_fixture(fixture_root)
+        parent = fixture_root / "var" / "lib" / "personal-ai-platform"
+        created = sudo(["mkdir", "-p", str(parent)])
+        if created.returncode != 0:
+            fail(created.stderr.strip() or "Unable to create existing shared parent")
+        owned = sudo(["chown", "root:root", str(parent)])
+        chmodded = sudo(["chmod", "0755", str(parent)])
+        if owned.returncode != 0 or chmodded.returncode != 0:
+            fail("Unable to configure the existing shared parent")
+        protected_sibling = parent / "apply"
+        service_sibling = parent / "notify"
+        sudo_python(
+            "\n".join(
+                [
+                    "import os, pathlib",
+                    f"protected = pathlib.Path({str(protected_sibling)!r})",
+                    f"service = pathlib.Path({str(service_sibling)!r})",
+                    "protected.mkdir()",
+                    "os.chmod(protected, 0o755)",
+                    "marker = protected / 'keep.txt'",
+                    "marker.write_text('protected-sibling\\n', encoding='utf-8')",
+                    "os.chmod(marker, 0o644)",
+                    "service.mkdir()",
+                    "os.chmod(service, 0o750)",
+                ]
+            )
+        )
+        service_owned = sudo(["chown", "platform-verify:platform-verify", str(service_sibling)])
+        if service_owned.returncode != 0:
+            fail(service_owned.stderr.strip() or "Unable to create the service-owned sibling")
+        populate_runtime(fixture_root, paths["sentinel"], paths["external"])
+        before_parent = snapshot(parent)
+        before_protected = snapshot(protected_sibling)
+        before_protected_marker = snapshot(protected_sibling / "keep.txt")
+        before_service = snapshot(service_sibling)
+        before_sentinel = snapshot(paths["sentinel"])
+        apply_filesystem_tasks(fixture_root, qualify_runtime=True, expect_success=True)
+        require_unchanged(before_parent, snapshot(parent), "existing shared parent")
+        require_unchanged(before_protected, snapshot(protected_sibling), "protected sibling")
+        require_unchanged(before_protected_marker, snapshot(protected_sibling / "keep.txt"), "protected sibling content")
+        require_unchanged(before_service, snapshot(service_sibling), "service-owned sibling")
+        require_unchanged(before_sentinel, snapshot(paths["sentinel"]), "interpreter sentinel with existing parent")
+        _, second_changed = apply_filesystem_tasks(fixture_root, qualify_runtime=True, expect_success=True)
+        print(f"filesystem_existing_parent_second_changed={second_changed}")
+        if second_changed != 0:
+            fail("Existing-parent second application was not idempotent")
+        print("filesystem_existing_parent=passed")
+    finally:
+        cleanup_fixture(fixture_root, "platform-fs-existing-")
+
+    fixture_root = pathlib.Path(tempfile.mkdtemp(prefix="platform-fs-unsafe-"))
+    try:
+        paths = prepare_common_fixture(fixture_root)
+        parent = fixture_root / "var" / "lib" / "personal-ai-platform"
+        created = sudo(["mkdir", "-p", str(parent)])
+        if created.returncode != 0:
+            fail(created.stderr.strip() or "Unable to create unexpected shared parent")
+        unexpected = sudo(["chown", "platform-verify:platform-verify", str(parent)])
+        if unexpected.returncode != 0:
+            fail(unexpected.stderr.strip() or "Unable to assign unexpected parent ownership")
+        populate_runtime(fixture_root, paths["sentinel"], paths["external"])
+        before_parent = snapshot(parent)
+        apply_filesystem_tasks(fixture_root, qualify_runtime=False, expect_success=False)
+        require_unchanged(before_parent, snapshot(parent), "unexpected shared parent")
+        print("filesystem_unexpected_parent=passed")
+    finally:
+        cleanup_fixture(fixture_root, "platform-fs-unsafe-")
+
+    fixture_root = pathlib.Path(tempfile.mkdtemp(prefix="platform-fs-link-"))
+    try:
+        paths = prepare_common_fixture(fixture_root)
+        real_parent = fixture_root / "var" / "lib" / "other-parent"
+        created = sudo(["mkdir", "-p", str(real_parent)])
+        if created.returncode != 0:
+            fail(created.stderr.strip() or "Unable to create symlink target parent")
+        parent = fixture_root / "var" / "lib" / "personal-ai-platform"
+        linked = sudo(["ln", "-s", str(real_parent), str(parent)])
+        if linked.returncode != 0:
+            fail(linked.stderr.strip() or "Unable to create parent symlink")
+        populate_runtime(fixture_root, paths["sentinel"], paths["external"])
+        before_target = snapshot(real_parent)
+        apply_filesystem_tasks(fixture_root, qualify_runtime=False, expect_success=False)
+        require_unchanged(before_target, snapshot(real_parent), "symlink parent target")
+        print("filesystem_symlink_parent=passed")
+    finally:
+        cleanup_fixture(fixture_root, "platform-fs-link-")
+
+    fixture_root = pathlib.Path(tempfile.mkdtemp(prefix="platform-fs-missing-runtime-"))
+    try:
+        prepare_common_fixture(fixture_root)
+        apply_filesystem_tasks(fixture_root, qualify_runtime=True, expect_success=False)
+        print("filesystem_missing_runtime=passed")
+    finally:
+        cleanup_fixture(fixture_root, "platform-fs-missing-runtime-")
+
+    print("filesystem_system_python_untouched=true")
+    print("native_ansible_filesystem_qualification=passed")
+
+
 def main() -> int:
     if os.name == "nt":
         fail("Native infrastructure qualification requires Linux")
@@ -275,6 +684,7 @@ def main() -> int:
         gh.chmod(0o755)
         qualify_units(defaults, fixture_root)
         qualify_python_layout(fixture_root)
+    qualify_filesystem()
     print("native_infrastructure_qualification=passed")
     return 0
 

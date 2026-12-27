@@ -1,0 +1,20 @@
+---
+- name: Qualify verifier filesystem tasks against a disposable fixture
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: true
+  vars:
+    ansible_become: true
+    platform_verify_activate: false
+  tasks:
+    - name: Apply shared verifier directory tasks
+      ansible.builtin.import_role:
+        name: platform_verify
+        tasks_from: directories.yml
+
+    - name: Apply shared verifier runtime protection tasks
+      ansible.builtin.import_role:
+        name: platform_verify
+        tasks_from: protect_runtime.yml
+      when: platform_verify_qualify_runtime | default(true) | bool
