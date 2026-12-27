@@ -292,7 +292,10 @@ def sha256_file(path: pathlib.Path) -> str:
 
 
 def snapshot(path: pathlib.Path) -> dict[str, object]:
-    info = path.lstat()
+    try:
+        info = path.lstat()
+    except PermissionError:
+        return snapshot_privileged(path)
     payload: dict[str, object] = {
         "mode": oct(stat.S_IMODE(info.st_mode)),
         "uid": info.st_uid,
@@ -305,6 +308,37 @@ def snapshot(path: pathlib.Path) -> dict[str, object]:
     if path.is_file() and not path.is_symlink():
         payload["sha256"] = sha256_file(path)
     return payload
+
+
+def snapshot_privileged(path: pathlib.Path) -> dict[str, object]:
+    script = "\n".join(
+        [
+            "import hashlib, json, os, pathlib, stat",
+            f"path = pathlib.Path({str(path)!r})",
+            "info = path.lstat()",
+            "payload = {",
+            "    'mode': oct(stat.S_IMODE(info.st_mode)),",
+            "    'uid': info.st_uid,",
+            "    'gid': info.st_gid,",
+            "    'is_lnk': stat.S_ISLNK(info.st_mode),",
+            "    'is_dir': stat.S_ISDIR(info.st_mode),",
+            "    'target': os.readlink(path) if path.is_symlink() else None,",
+            "    'sha256': None,",
+            "}",
+            "if path.is_file() and not path.is_symlink():",
+            "    digest = hashlib.sha256()",
+            "    digest.update(path.read_bytes())",
+            "    payload['sha256'] = digest.hexdigest()",
+            "print(json.dumps(payload, sort_keys=True))",
+        ]
+    )
+    result = sudo(["python3", "-c", script])
+    if result.returncode != 0:
+        fail(result.stderr.strip() or f"Unable to inspect {path}")
+    loaded = json.loads(result.stdout)
+    if not isinstance(loaded, dict):
+        fail(f"Privileged snapshot of {path} was invalid")
+    return loaded
 
 
 def require_inside(path: pathlib.Path, fixture_root: pathlib.Path, label: str) -> pathlib.Path:
@@ -502,8 +536,8 @@ def qualify_filesystem() -> None:
         print(f"filesystem_missing_parent_first_changed={first_changed}")
         if not first_changed:
             fail("First filesystem application did not report required changes")
-        parent_stat = parent.lstat()
-        if parent_stat.st_uid != 0 or parent_stat.st_gid != 0 or stat.S_IMODE(parent_stat.st_mode) != 0o755:
+        parent_stat = snapshot(parent)
+        if parent_stat["uid"] != 0 or parent_stat["gid"] != 0 or parent_stat["mode"] != oct(0o755):
             fail("Shared parent was not created as root:root 0755")
         verifier_state = parent / "verifier"
         work = verifier_state / "work"
@@ -513,8 +547,8 @@ def qualify_filesystem() -> None:
 
         service = pwd.getpwnam("platform-verify")
         for path, mode in ((verifier_state, 0o750), (work, 0o750), (tmp, 0o750), (trust, 0o750)):
-            info = path.lstat()
-            if info.st_uid != service.pw_uid or info.st_gid != service.pw_gid or stat.S_IMODE(info.st_mode) != mode:
+            info = snapshot_privileged(path)
+            if info["uid"] != service.pw_uid or info["gid"] != service.pw_gid or info["mode"] != oct(mode):
                 fail(f"Verifier state directory {path} has unexpected ownership or mode")
         require_unchanged(before_sentinel, snapshot(paths["sentinel"]), "interpreter sentinel")
         require_unchanged(before_marker, snapshot(paths["external_marker"]), "external directory sentinel")
