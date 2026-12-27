@@ -35,7 +35,15 @@ class CiContractTest(unittest.TestCase):
         self.assertIn("DEPENDENCY_CHECK", dependency)
 
     def test_required_posix_tests_are_declared(self) -> None:
-        self.assertEqual(len(ci_support.REQUIRED_POSIX_TESTS), 6)
+        self.assertEqual(len(ci_support.REQUIRED_POSIX_TESTS), 8)
+        self.assertIn(
+            "test_verification_infra.SystemdAndIacStaticTest.test_readiness_accepts_installed_current_symlink",
+            ci_support.REQUIRED_POSIX_TESTS,
+        )
+        self.assertIn(
+            "test_verification_infra.SystemdAndIacStaticTest.test_install_reuses_valid_revision_and_rejects_mismatch",
+            ci_support.REQUIRED_POSIX_TESTS,
+        )
         self.assertIn(
             "test_hygiene_boundary.HygieneBoundaryTest.test_symlink_outside_repository_is_rejected",
             ci_support.REQUIRED_POSIX_TESTS,
@@ -52,6 +60,12 @@ class CiContractTest(unittest.TestCase):
             "test_llamacpp_lifecycle.ProfileMarkerIdempotenceTest.test_wrong_mode_is_corrected_on_posix": ROOT
             / "tests"
             / "test_llamacpp_lifecycle.py",
+            "test_verification_infra.SystemdAndIacStaticTest.test_readiness_accepts_installed_current_symlink": ROOT
+            / "tests"
+            / "test_verification_infra.py",
+            "test_verification_infra.SystemdAndIacStaticTest.test_install_reuses_valid_revision_and_rejects_mismatch": ROOT
+            / "tests"
+            / "test_verification_infra.py",
         }
         for test_id, path in mapping.items():
             method = test_id.rsplit(".", 1)[-1]
@@ -73,8 +87,10 @@ class CiContractTest(unittest.TestCase):
         self.assertIn("contents: read", text)
         self.assertIn("windows-offline", text)
         self.assertIn("linux-offline", text)
+        self.assertIn("linux-infra", text)
         self.assertIn("dependency-integration", text)
         self.assertIn("release-candidate", text)
+        self.assertIn("python tests/run_infra.py", text)
         self.assertIn("persist-credentials: false", text)
         self.assertIn("fetch-depth: 0", text)
         self.assertIn("python tests/run_offline.py", text)
@@ -93,14 +109,16 @@ class CiContractTest(unittest.TestCase):
         self.assertNotIn("secrets.", text)
         self.assertEqual(loaded.get("permissions"), {"contents": "read"})
         jobs = loaded["jobs"]
-        self.assertEqual(set(jobs), {"windows-offline", "linux-offline", "dependency-integration", "release-candidate"})
+        self.assertEqual(set(jobs), {"windows-offline", "linux-infra", "linux-offline", "dependency-integration", "release-candidate"})
         self.assertNotIn("permissions", jobs["windows-offline"])
+        self.assertNotIn("permissions", jobs["linux-infra"])
         self.assertNotIn("permissions", jobs["linux-offline"])
         self.assertNotIn("permissions", jobs["dependency-integration"])
+        self.assertEqual(jobs["linux-offline"].get("needs"), ["linux-infra"])
         candidate = jobs["release-candidate"]
         self.assertEqual(
             candidate.get("needs"),
-            ["windows-offline", "linux-offline", "dependency-integration"],
+            ["windows-offline", "linux-infra", "linux-offline", "dependency-integration"],
         )
         self.assertEqual(
             candidate.get("permissions"),
@@ -114,6 +132,7 @@ class CiContractTest(unittest.TestCase):
         self.assertIn("github.event_name == 'push'", candidate.get("if", ""))
         self.assertIn("github.ref == 'refs/heads/main'", candidate.get("if", ""))
         self.assertIn("needs.windows-offline.result == 'success'", candidate.get("if", ""))
+        self.assertIn("needs.linux-infra.result == 'success'", candidate.get("if", ""))
         self.assertIn("needs.linux-offline.result == 'success'", candidate.get("if", ""))
         self.assertIn("needs.dependency-integration.result == 'success'", candidate.get("if", ""))
         self.assertIn("retention-days: 90", text)

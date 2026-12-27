@@ -108,6 +108,7 @@ class RepoHygieneTest(unittest.TestCase):
             "docs/authorization.md",
             "tests/run_offline.py",
             "tests/run_dependency_checks.py",
+            "tests/run_infra.py",
             ".github/workflows/ci.yml",
         ]:
             self.assertTrue((ROOT / relative).is_file(), relative)
