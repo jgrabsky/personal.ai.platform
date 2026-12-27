@@ -3,12 +3,14 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import pathlib
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -341,6 +343,13 @@ class RateLimitTest(ControllerFixture):
         self.assertEqual(held["outcome"], platform_controller.OUTCOME_DEFERRED)
         self.assertEqual(restarted.calls, [])
 
+        invalid_delay = self._empty_transport()
+        invalid_delay.rate_limit_remaining = 0
+        invalid_delay.retry_after = "soon"
+        ignored = self._run(invalid_delay, work_dir=self.directory / "invalid-delay")
+        self.assertEqual(ignored["outcome"], platform_controller.OUTCOME_DEFERRED)
+        self.assertEqual(invalid_delay.calls, [])
+
         later = platform_controller.ClockHealth(
             status=platform_controller.CLOCK_RELIABLE,
             now=NOW + timedelta(seconds=90),
@@ -393,12 +402,22 @@ class ClockAndTrustTest(ControllerFixture):
 
         first = self._empty_transport()
         self._run(first)
+        cache_path = self.work / platform_controller.CACHE_FILENAME
+        cache = json.loads(cache_path.read_text(encoding="utf-8"))
+        cache["last_clock_at"] = platform_controller.utc_timestamp(NOW + timedelta(days=30))
+        cache_path.write_bytes(platform_authorization.canonical_json_bytes(cache))
+        untrusted = self._empty_transport()
+        ignored_cache_clock = self._run(untrusted)
+        self.assertEqual(ignored_cache_clock["outcome"], platform_controller.OUTCOME_NONE)
+        self.assertGreaterEqual(len(untrusted.calls), 1)
+
         backward = self._empty_transport()
         moved = self._run(
             backward,
             clock_health=platform_controller.ClockHealth(
                 status=platform_controller.CLOCK_RELIABLE,
                 now=NOW - timedelta(minutes=10),
+                previous_now=NOW,
             ),
         )
         self.assertEqual(moved["outcome"], platform_controller.OUTCOME_DEFERRED)
@@ -435,6 +454,31 @@ class ClockAndTrustTest(ControllerFixture):
         self.assertEqual(retained["outcome"], platform_controller.OUTCOME_NONE)
         meta_after = json.loads((self.trust_dir / platform_provenance.TRUST_ROOT_META_FILENAME).read_text(encoding="utf-8"))
         self.assertEqual(meta_after["retrieved_at"], meta["retrieved_at"])
+
+        refreshed_root = b'{"mediaType":"application/vnd.dev.sigstore.trustedroot+json;version=0.1","refresh":true}\n'
+
+        def refresh_ok(argv, **_kwargs):
+            return __import__("subprocess").CompletedProcess(argv, 0, refreshed_root, b"")
+
+        success_policy = platform_provenance.LiveProvenancePolicy(
+            gh_executable=str(self.gh),
+            source_commit=self.commit,
+            source_tree=self.tree,
+            clock=platform_authorization.TrustedClock(now=NOW, reliable=True),
+            credential_free=True,
+            isolated_gh_config_dir=self.gh_config,
+            runner=refresh_ok,
+        )
+        refreshed = self._run(
+            self._empty_transport(),
+            work_dir=self.directory / "successful-refresh",
+            provenance_policy=success_policy,
+            refresh_roots=True,
+        )
+        self.assertEqual(refreshed["outcome"], platform_controller.OUTCOME_NONE)
+        meta_refreshed = json.loads((self.trust_dir / platform_provenance.TRUST_ROOT_META_FILENAME).read_text(encoding="utf-8"))
+        self.assertEqual(meta_refreshed["retrieved_at"], platform_controller.utc_timestamp(NOW))
+        self.assertEqual((self.trust_dir / "trusted_root.jsonl").read_bytes(), refreshed_root)
 
         self._seed_roots(NOW - timedelta(days=7))
         expired = self._run(self._empty_transport(), work_dir=self.directory / "expired-roots")
@@ -487,10 +531,8 @@ class AuthorizationReplayTest(ControllerFixture):
         )
         platform_promotion.write_state_atomic(self.state_file, deployed)
         retry = self._run(self._transport(), work_dir=self.directory / "retry")
-        self.assertIn(
-            retry["outcome"],
-            {platform_controller.OUTCOME_VERIFIED, platform_controller.OUTCOME_REVALIDATED, platform_controller.OUTCOME_REJECTED},
-        )
+        self.assertEqual(retry["outcome"], platform_controller.OUTCOME_VERIFIED)
+        self.assertTrue(retry["accepted"])
         after = platform_promotion.load_state_file(self.state_file, bootstrap=False)
         self.assertEqual(after.highest_accepted_sequence, deployed.highest_accepted_sequence)
         self.assertEqual(after.currently_deployed, deployed.currently_deployed)
@@ -581,6 +623,12 @@ class StagingRestartTest(ControllerFixture):
         self.assertEqual(unexpected["outcome"], platform_controller.OUTCOME_REJECTED)
         extra.unlink()
 
+        extra_dir = staged / "unexpected-dir"
+        extra_dir.mkdir()
+        unsafe = self._run(self._transport())
+        self.assertEqual(unsafe["outcome"], platform_controller.OUTCOME_REJECTED)
+        extra_dir.rmdir()
+
         marker = staged / platform_controller.SUCCESS_MARKER_NAME
         marker.write_text("verified\n", encoding="utf-8")
         flagged = self._run(self._transport())
@@ -655,6 +703,47 @@ class FailureIsolationTest(ControllerFixture):
             readonly = self.directory / "readonly-cache.json"
             platform_controller.persist_discovery_cache(self.work / "tmp-cache.json", platform_controller.empty_cache())
             self.assertTrue((self.work / "tmp-cache.json").is_file())
+
+        blocked = self.directory / "not-a-directory"
+        blocked.write_text("blocked\n", encoding="utf-8")
+        failed = platform_controller.run_verification_cycle(
+            transport=self._empty_transport(),
+            clock_health=RELIABLE,
+            work_dir=blocked,
+            state_file=self.state_file,
+            trust_policy=self.policy,
+            provenance_policy=self.provenance_policy,
+            trust_dir=self.trust_dir,
+            provenance_verifier=self._verifier,
+        )
+        self.assertEqual(failed["outcome"], platform_controller.OUTCOME_FAILURE)
+        self.assertFalse(failed["deployment_authorized"])
+        self.assertFalse(failed["state_advanced"])
+
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            code = platform_controller.main(
+                [
+                    "--work-dir",
+                    str(self.directory / "cli-work"),
+                    "--state-file",
+                    str(self.state_file),
+                    "--trust-dir",
+                    str(self.trust_dir),
+                    "--allowed-signers",
+                    str(self.allowed),
+                    "--signer-identity",
+                    TEST_SIGNER,
+                    "--clock-status",
+                    "unknown",
+                    "--gh",
+                    str(self.directory / "missing-gh"),
+                ]
+            )
+        payload = json.loads(buffer.getvalue())
+        self.assertEqual(code, platform_controller.EXIT_FAILED)
+        self.assertEqual(payload["outcome"], platform_controller.OUTCOME_FAILURE)
+        self.assertFalse(payload["deployment_authorized"])
 
         signing = (ROOT / "ops" / "platform_release.py").read_text(encoding="utf-8")
         self.assertIn("Production signing is disabled", signing)

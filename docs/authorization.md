@@ -159,7 +159,7 @@ This consumer continues to verify the existing signed contract and does not intr
 python ops/platform_controller.py --work-dir <dir> --state-file <state> --trust-dir <trust> --allowed-signers <allowed-signers> --signer-identity <identity> --clock-status reliable
 ```
 
-`--clock-status` must be supplied as `reliable`, `unreliable` or `unknown`. A UTC timestamp alone is not treated as proof of synchronized time. Unreliable, unknown or backward-moving time defers new verification.
+`--clock-status` must be supplied as `reliable`, `unreliable` or `unknown`. A UTC timestamp alone is not treated as proof of synchronized time. Unreliable, unknown or backward-moving time defers new verification. Discovery-cache timestamps cannot establish or revoke clock health.
 
 The controller reads authoritative replay state and never writes it. It may persist an untrusted discovery cache, rate-limit backoff and a non-authoritative staging record. After restart it revalidates exact staged bytes with current policy, trust, clock and replay state. A staged success marker cannot bypass verification.
 

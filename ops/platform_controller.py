@@ -97,6 +97,7 @@ class ClockHealth:
 
     status: str
     now: datetime | None = None
+    previous_now: datetime | None = None
 
 
 def utc_timestamp(moment: datetime) -> str:
@@ -157,19 +158,17 @@ def write_bytes_atomic(path: pathlib.Path, payload: bytes) -> None:
         raise
 
 
-def evaluate_clock_health(
-    health: ClockHealth,
-    *,
-    last_clock_at: datetime | None = None,
-) -> platform_authorization.TrustedClock:
+def evaluate_clock_health(health: ClockHealth) -> platform_authorization.TrustedClock:
     if health.status not in CLOCK_STATUSES:
         raise ControllerError("Clock health status is invalid")
     if health.status != CLOCK_RELIABLE or health.now is None or health.now.tzinfo is None:
         now = health.now if health.now is not None and health.now.tzinfo is not None else datetime.now(timezone.utc)
         return platform_authorization.TrustedClock(now=now, reliable=False)
     now = health.now.astimezone(timezone.utc)
-    if last_clock_at is not None:
-        previous = last_clock_at.astimezone(timezone.utc)
+    if health.previous_now is not None:
+        if health.previous_now.tzinfo is None:
+            return platform_authorization.TrustedClock(now=now, reliable=False)
+        previous = health.previous_now.astimezone(timezone.utc)
         if now + CLOCK_SKEW < previous:
             return platform_authorization.TrustedClock(now=now, reliable=False)
     return platform_authorization.TrustedClock(now=now, reliable=True)
@@ -302,9 +301,14 @@ def _optional_digit_or_timestamp(value: object) -> str | None:
         return None
     if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
         return str(value)
-    if isinstance(value, str) and value:
+    if not isinstance(value, str) or not value:
+        return None
+    if value.isdigit():
         return value
-    return None
+    try:
+        return utc_timestamp(platform_authorization.parse_utc_timestamp(value, "delay"))
+    except platform_authorization.AuthorizationError:
+        return None
 
 
 def bounded_delay_seconds(
@@ -502,14 +506,11 @@ def run_verification_cycle(
     refresh_roots: bool = False,
     provenance_verifier: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    work_dir.mkdir(parents=True, exist_ok=True)
     cache_path = work_dir / CACHE_FILENAME
     staging_root = work_dir / STAGING_DIRNAME
     staging_dir = staging_root / "verified"
     record_path = work_dir / STAGING_RECORD_FILENAME
-    cache = load_discovery_cache(cache_path)
-    last_clock = _parse_optional_timestamp(cache.get("last_clock_at"), "last_clock_at")
-    clock = evaluate_clock_health(clock_health, last_clock_at=last_clock)
+    clock = evaluate_clock_health(clock_health)
     request_count_before = getattr(transport, "request_count", None)
     calls_before = len(getattr(transport, "calls", []) or [])
 
@@ -526,6 +527,8 @@ def run_verification_cycle(
         persist_discovery_cache(cache_path, updated)
 
     try:
+        work_dir.mkdir(parents=True, exist_ok=True)
+        cache = load_discovery_cache(cache_path)
         if not clock.reliable:
             cache["last_clock_at"] = utc_timestamp(clock.now) if clock.now.tzinfo else cache.get("last_clock_at")
             persist(cache)
@@ -830,31 +833,46 @@ def main(argv: list[str] | None = None) -> int:
         status=args.clock_status,
         now=datetime.now(timezone.utc) if args.clock_status == CLOCK_RELIABLE else None,
     )
-    trust = platform_authorization.TrustPolicy(
-        signer_identity=args.signer_identity,
-        namespace=platform_authorization.PRODUCTION_NAMESPACE,
-        allowed_signers_path=pathlib.Path(args.allowed_signers),
-        revoked_signers_path=pathlib.Path(args.revoked_signers) if args.revoked_signers else None,
-        ssh_keygen=platform_authorization.resolve_ssh_keygen(),
-    )
-    provenance = platform_provenance.LiveProvenancePolicy(
-        gh_executable=platform_provenance.resolve_gh(args.gh),
-        source_commit="0" * 40,
-        source_tree="0" * 40,
-        clock=platform_authorization.TrustedClock(now=datetime.now(timezone.utc), reliable=False),
-        credential_free=True,
-        isolated_gh_config_dir=pathlib.Path(args.work_dir) / "gh-config",
-    )
-    result = run_verification_cycle(
-        transport=platform_consumer.AnonymousGitHubTransport(),
-        clock_health=clock_health,
-        work_dir=pathlib.Path(args.work_dir),
-        state_file=pathlib.Path(args.state_file),
-        trust_policy=trust,
-        provenance_policy=provenance,
-        trust_dir=pathlib.Path(args.trust_dir),
-        refresh_roots=args.refresh_roots,
-    )
+    try:
+        trust = platform_authorization.TrustPolicy(
+            signer_identity=args.signer_identity,
+            namespace=platform_authorization.PRODUCTION_NAMESPACE,
+            allowed_signers_path=pathlib.Path(args.allowed_signers),
+            revoked_signers_path=pathlib.Path(args.revoked_signers) if args.revoked_signers else None,
+            ssh_keygen=platform_authorization.resolve_ssh_keygen(),
+        )
+        provenance = platform_provenance.LiveProvenancePolicy(
+            gh_executable=platform_provenance.resolve_gh(args.gh),
+            source_commit="0" * 40,
+            source_tree="0" * 40,
+            clock=platform_authorization.TrustedClock(now=datetime.now(timezone.utc), reliable=False),
+            credential_free=True,
+            isolated_gh_config_dir=pathlib.Path(args.work_dir) / "gh-config",
+        )
+        result = run_verification_cycle(
+            transport=platform_consumer.AnonymousGitHubTransport(),
+            clock_health=clock_health,
+            work_dir=pathlib.Path(args.work_dir),
+            state_file=pathlib.Path(args.state_file),
+            trust_policy=trust,
+            provenance_policy=provenance,
+            trust_dir=pathlib.Path(args.trust_dir),
+            refresh_roots=args.refresh_roots,
+        )
+    except (
+        ControllerError,
+        platform_authorization.AuthorizationError,
+        platform_consumer.ConsumerError,
+        platform_promotion.PromotionError,
+        platform_provenance.ProvenanceError,
+        platform_candidate.CandidateError,
+        OSError,
+    ) as exc:
+        result = _result(
+            outcome=OUTCOME_FAILURE,
+            reason=str(exc),
+            clock=None,
+        )
     print(json.dumps(result, sort_keys=True, separators=(",", ":")))
     return outcome_exit_code(str(result["outcome"]))
 
