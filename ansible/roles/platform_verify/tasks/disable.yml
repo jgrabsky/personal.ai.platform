@@ -1,0 +1,15 @@
+---
+- name: Stop and disable the verification timer
+  ansible.builtin.systemd:
+    name: "{{ platform_verify_timer_name }}"
+    enabled: false
+    state: stopped
+  when: not ansible_check_mode
+  failed_when: false
+
+- name: Stop the verification service if it is running
+  ansible.builtin.systemd:
+    name: "{{ platform_verify_service_name }}"
+    state: stopped
+  when: not ansible_check_mode
+  failed_when: false

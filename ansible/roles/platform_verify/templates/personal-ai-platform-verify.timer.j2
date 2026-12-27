@@ -1,0 +1,14 @@
+[Unit]
+Description=Personal AI Platform verification timer
+Requires={{ platform_verify_service_name }}
+
+[Timer]
+OnBootSec={{ platform_verify_on_boot_sec }}
+OnUnitActiveSec={{ platform_verify_on_unit_active_sec }}
+AccuracySec=30s
+Persistent=false
+WakeSystem=false
+Unit={{ platform_verify_service_name }}
+
+[Install]
+WantedBy=timers.target

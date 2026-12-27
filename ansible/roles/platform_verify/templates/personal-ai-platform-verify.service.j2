@@ -1,0 +1,49 @@
+[Unit]
+Description=Personal AI Platform verification-only release cycle
+After=network-online.target time-sync.target
+Wants=network-online.target time-sync.target
+RequiresMountsFor={{ platform_verify_root }}
+
+[Service]
+Type=oneshot
+User={{ platform_verify_user }}
+Group={{ platform_verify_group }}
+WorkingDirectory={{ platform_verify_work_dir }}
+ExecStart={{ platform_verify_root }}/venv/bin/python -I {{ platform_verify_root }}/current/ops/platform_controller.py --operational --work-dir {{ platform_verify_work_dir }} --state-file {{ platform_verify_state_file }} --trust-dir {{ platform_verify_trust_dir }} --allowed-signers {{ platform_verify_allowed_signers }} --signer-identity-file {{ platform_verify_signer_identity_file }} --gh {{ platform_verify_gh }} --ssh-keygen {{ platform_verify_ssh_keygen }} --timedatectl {{ platform_verify_timedatectl }}
+TimeoutStartSec={{ platform_verify_timeout_start_sec }}
+UMask=0077
+Nice=10
+Environment=PATH=/usr/bin:/bin
+Environment=HOME={{ platform_verify_state_dir }}
+Environment=TMPDIR={{ platform_verify_work_dir }}/tmp
+Environment=PYTHONNOUSERSITE=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=GIT_TERMINAL_PROMPT=0
+Environment=GH_PROMPT_DISABLED=1
+Environment=GH_NO_UPDATE_NOTIFIER=1
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+ReadOnlyPaths={{ platform_verify_root }} {{ platform_verify_policy_dir }}
+ReadWritePaths={{ platform_verify_state_dir }}
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=platform-verify
+SuccessExitStatus=2
+
+[Install]
+WantedBy=multi-user.target

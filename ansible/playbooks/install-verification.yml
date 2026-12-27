@@ -1,0 +1,26 @@
+---
+- name: Install verification-only infrastructure without activation
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: true
+  vars:
+    ansible_become: true
+    platform_verify_activate: false
+  pre_tasks:
+    - name: Confirm privilege escalation
+      ansible.builtin.command:
+        argv:
+          - id
+          - -u
+      register: platform_verify_become_uid
+      changed_when: false
+      check_mode: false
+
+    - name: Require root for verification installation
+      ansible.builtin.assert:
+        that:
+          - platform_verify_become_uid.stdout == "0"
+        fail_msg: Privilege escalation did not take effect. Verification installation must run as root.
+  roles:
+    - role: platform_verify

@@ -1,0 +1,35 @@
+---
+- name: Activate the verification timer only after readiness succeeds
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: true
+  vars:
+    ansible_become: true
+    platform_verify_activate: true
+  pre_tasks:
+    - name: Confirm privilege escalation
+      ansible.builtin.command:
+        argv:
+          - id
+          - -u
+      register: platform_verify_become_uid
+      changed_when: false
+      check_mode: false
+
+    - name: Require root for verification activation
+      ansible.builtin.assert:
+        that:
+          - platform_verify_become_uid.stdout == "0"
+        fail_msg: Privilege escalation did not take effect. Verification activation must run as root.
+  tasks:
+    - name: Require deliberate verification activation
+      ansible.builtin.assert:
+        that:
+          - platform_verify_activate | bool
+        fail_msg: Verification activation must be requested explicitly.
+
+    - name: Activate verification after readiness checks
+      ansible.builtin.include_role:
+        name: platform_verify
+        tasks_from: activate.yml

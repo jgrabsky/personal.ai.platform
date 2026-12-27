@@ -1,0 +1,37 @@
+---
+platform_verify_user: platform-verify
+platform_verify_group: platform-verify
+platform_verify_root: /srv/platform/verifier
+platform_verify_policy_dir: /etc/personal-ai-platform/verifier
+platform_verify_state_dir: /var/lib/personal-ai-platform/verifier
+platform_verify_work_dir: "{{ platform_verify_state_dir }}/work"
+platform_verify_trust_dir: "{{ platform_verify_state_dir }}/trust"
+platform_verify_source_root: "{{ playbook_dir }}/../.."
+platform_verify_revision: "{{ lookup('ansible.builtin.env', 'REVISION') }}"
+platform_verify_python: /usr/bin/python3
+platform_verify_ssh_keygen: /usr/bin/ssh-keygen
+platform_verify_timedatectl: /usr/bin/timedatectl
+platform_verify_gh: "{{ platform_verify_root }}/gh/gh"
+platform_verify_gh_sha256: ""
+platform_verify_allowed_signers: "{{ platform_verify_policy_dir }}/allowed_signers"
+platform_verify_signer_identity_file: "{{ platform_verify_policy_dir }}/signer-identity"
+platform_verify_revoked_signers: "{{ platform_verify_policy_dir }}/revoked.krl"
+platform_verify_state_file: "{{ platform_verify_policy_dir }}/authorization-state.json"
+platform_verify_service_name: personal-ai-platform-verify.service
+platform_verify_timer_name: personal-ai-platform-verify.timer
+platform_verify_unit_dir: /etc/systemd/system
+platform_verify_timeout_start_sec: 240
+platform_verify_on_boot_sec: 2min
+platform_verify_on_unit_active_sec: 5min
+platform_verify_activate: false
+platform_verify_modules:
+  - platform_authorization.py
+  - platform_candidate.py
+  - platform_clock.py
+  - platform_consumer.py
+  - platform_controller.py
+  - platform_lock.py
+  - platform_promotion.py
+  - platform_provenance.py
+  - platform_release.py
+  - platform_verify.py
