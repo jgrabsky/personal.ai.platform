@@ -180,7 +180,7 @@ From an authorized Windows client, after bootstrap and the reviewed private base
 
 The command uses OpenSSH with a remote TTY. It does not install Ansible or WSL on the client. Use `-Check` for check-mode validation. Privileged Ollama and llama.cpp tasks prompt for the interactive Ansible become password.
 
-This SSH path remains the current deployment and recovery method. Independent signed production authorization is defined in [authorization](authorization.md). Read-only release inspection uses `python ops/platform_release.py inspect`. Anonymous consumer discovery uses `python ops/platform_consumer.py --discover-only`. One verification-only cycle uses `python ops/platform_controller.py`. Host-owned polling, systemd installation and automated apply are not implemented yet.
+This SSH path remains the current deployment and recovery method. Independent signed production authorization is defined in [authorization](authorization.md). Read-only release inspection uses `python ops/platform_release.py inspect`. Anonymous consumer discovery uses `python ops/platform_consumer.py --discover-only`. One verification-only cycle uses `python ops/platform_controller.py`. Source definitions for a later verification-only systemd timer are in `ansible/playbooks/install-verification.yml`, `ansible/playbooks/activate-verification.yml` and `ansible/playbooks/disable-verification.yml`. Those playbooks are not part of ordinary deployment. Live installation, timer activation and automated apply are not authorized by this source increment. Manual recovery remains available.
 
 ## Recovery from a clean installation
 

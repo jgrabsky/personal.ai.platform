@@ -371,7 +371,8 @@ class RateLimitTest(ControllerFixture):
                 now=NOW + timedelta(seconds=120),
             ),
         )
-        self.assertEqual(resumed["outcome"], platform_controller.OUTCOME_NONE)
+        self.assertEqual(resumed["outcome"], platform_controller.OUTCOME_DEFERRED)
+        self.assertEqual(unbounded.calls, [])
 
         delay = platform_controller.bounded_delay_seconds(
             retry_after="999999",
@@ -379,7 +380,14 @@ class RateLimitTest(ControllerFixture):
             clock=platform_authorization.TrustedClock(now=NOW, reliable=True),
             failures=1,
         )
-        self.assertEqual(delay, platform_controller.MAX_BACKOFF_S)
+        self.assertEqual(delay, 999999)
+        honored = platform_controller.bounded_delay_seconds(
+            retry_after="7200",
+            reset_at=None,
+            clock=platform_authorization.TrustedClock(now=NOW, reliable=True),
+            failures=1,
+        )
+        self.assertEqual(honored, 7200)
         invalid = platform_controller.bounded_delay_seconds(
             retry_after="soon",
             reset_at="later",

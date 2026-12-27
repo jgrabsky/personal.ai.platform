@@ -13,7 +13,7 @@ This document describes the local authorization, verification and promotion-pref
 - AD-23: maximum authorization lifetime is seven days. Expiration prevents a new deployment. It does not invalidate an existing successful deployment or required recovery.
 - AD-24: promotion requires the candidate commit to be current `main`. A published valid authorization remains applicable after `main` advances.
 - AD-25: live provenance verification uses the official GitHub CLI. Trusted roots refresh every 24 hours and may be reused for at most seven days. Trust-root freshness is independent of the seven-day production approval lifetime.
-- AD-26: the host owns a systemd-triggered verification cycle every five minutes. The cycle is not installed yet.
+- AD-26: the host owns a systemd-triggered verification cycle every five minutes. Source definitions exist. The cycle is not installed yet.
 - AD-27: release discovery, verification and staging run unprivileged.
 - AD-28: privileged apply is a separately protected controller. It is not implemented yet.
 - AD-29: authoritative replay and deployment state remain independently protected.
@@ -141,7 +141,7 @@ Discovery does not use GitHub tokens, GitHub CLI authentication or workstation c
 
 The publisher verifies repository release immutability before publication. The anonymous consumer verifies the `immutable` property of each published release being evaluated. The administrative immutability endpoint is not used during ordinary discovery. Missing, malformed or false release immutability is rejected. The actual tagged commit is resolved from the Git tag reference, including bounded annotated-tag dereferencing. `target_commitish` alone is not proof of the tagged commit.
 
-The approved polling interval remains five minutes. Unauthenticated REST requests are limited to 60 per hour per IP. Conditional ETag requests still count against that unauthenticated quota. After repository identity is cached, an unchanged in-process cycle uses one conditional releases request. Twelve unchanged in-process cycles therefore use about twelve requests per hour, plus the initial identity check. A future host timer that starts a new process every five minutes uses two requests per unchanged cycle unless repository identity, ETag and inventory cache are persisted: one identity request and one releases request. Twelve such process starts therefore use about twenty-four requests per hour. Worst case remains bounded by five release pages and twenty requests per cycle. HTTP 304 reuses cached discovery metadata only as a hint and cannot authorize a changed or expired release. The consumer keeps a small remaining-quota reserve before asset retrieval. Rate limits honor `Retry-After`, reset time and bounded backoff. Empty inventory is not a deployment failure. Concurrent discovery in one staging directory is excluded by a PID lock. A leftover lock whose recorded process is no longer running is recovered; an unreadable lock fails closed.
+The approved polling interval remains five minutes. Unauthenticated REST requests are limited to 60 per hour per IP. Conditional ETag requests still count against that unauthenticated quota. After repository identity is cached, an unchanged in-process cycle uses one conditional releases request. Twelve unchanged in-process cycles therefore use about twelve requests per hour, plus the initial identity check. A future host timer that starts a new process every five minutes uses two requests per unchanged cycle unless repository identity, ETag and inventory cache are persisted: one identity request and one releases request. Twelve such process starts therefore use about twenty-four requests per hour. Worst case remains bounded by five release pages and twenty requests per cycle. HTTP 304 reuses cached discovery metadata only as a hint and cannot authorize a changed or expired release. The consumer keeps a small remaining-quota reserve before asset retrieval. Local exponential backoff remains between 60 seconds and one hour. A valid numeric `Retry-After` or quota-reset delay is honored for as long as the resulting eligibility timestamp remains representable. Malformed guidance falls back to the local backoff. An unrepresentable server restriction defers verification. Persisted future eligibility is honored across restarts. Corrupted persisted eligibility defers rather than authorizing an early retry. Because the discovery cache is untrusted, a writer of that cache can also suppress discovery until a recorded future time. Rate limits honor `Retry-After`, reset time and bounded backoff. Empty inventory is not a deployment failure. Concurrent discovery in one staging directory is excluded by a PID lock. A leftover lock whose recorded process is no longer running is recovered; an unreadable lock fails closed.
 
 Expected assets remain the five production files. Approval and signature are retrieved before the bundle. Redirects must stay on documented GitHub HTTPS hosts. Credentials are never forwarded.
 
@@ -159,21 +159,49 @@ This consumer continues to verify the existing signed contract and does not intr
 python ops/platform_controller.py --work-dir <dir> --state-file <state> --trust-dir <trust> --allowed-signers <allowed-signers> --signer-identity <identity> --clock-status reliable
 ```
 
-`--clock-status` must be supplied as `reliable`, `unreliable` or `unknown`. A UTC timestamp alone is not treated as proof of synchronized time. Unreliable, unknown or backward-moving time defers new verification. Discovery-cache timestamps cannot establish or revoke clock health.
+`--clock-status` must be supplied as `reliable`, `unreliable` or `unknown` for a manual cycle. A UTC timestamp alone is not treated as proof of synchronized time. Unreliable, unknown or backward-moving time defers new verification. Discovery-cache timestamps cannot establish or revoke clock health.
 
-The controller reads authoritative replay state and never writes it. It may persist an untrusted discovery cache, rate-limit backoff and a non-authoritative staging record. After restart it revalidates exact staged bytes with current policy, trust, clock and replay state. A staged success marker cannot bypass verification.
+The operational systemd invocation uses `--operational`. That mode observes clock health through `/usr/bin/timedatectl show --property=NTPSynchronized --value`, records the current host time under the same assessment, and enables authenticated trust-root refresh. It rejects a caller-supplied `--clock-status`. Missing `timedatectl`, timeouts, permission failures and unexpected responses are treated as unknown time and defer new verification.
 
-Structured outcomes are `no-eligible-release`, `verification-completed`, `previously-verified`, `deferred`, `rejected`, `invalid-local-state` and `controller-failure`. Exit codes are `0` for a completed or empty cycle, `2` for deferral and `1` for rejection or controller failure. Output is sanitized JSON. `deployment_authorized` and `apply_authorized` remain false.
+The controller reads authoritative replay state and never writes it. It may persist an untrusted discovery cache, rate-limit backoff and a non-authoritative staging record. After restart it revalidates exact staged bytes with current policy, trust, clock and replay state. A staged success marker cannot bypass verification. Repeated HTTP 403/429 or exhausted-quota failures increase bounded backoff from the persisted consecutive-failure count. Local exponential delay remains capped at one hour. Valid representable `Retry-After` or reset metadata replaces that delay, including values longer than one hour. Malformed guidance does not replace local backoff. An unrepresentable restriction or corrupted persisted eligibility defers verification. The untrusted discovery cache cannot both honor long server restrictions across restart and independently prove that a future eligibility timestamp was not written locally.
+
+Structured outcomes are `no-eligible-release`, `verification-completed`, `previously-verified`, `deferred`, `rejected`, `invalid-local-state` and `controller-failure`. Exit codes are `0` for a completed or empty cycle, `2` for deferral and `1` for rejection or controller failure. Output is sanitized JSON. `deployment_authorized` and `apply_authorized` remain false. `requires_revalidation_before_apply` remains true.
 
 Trusted inputs remain the allowed-signers file, signer identity, optional revocation file, trusted-root cache and authoritative replay state. Untrusted persisted values include repository identity hints, ETag, inventory, quota metadata and staging records. Cache manipulation cannot change the approved GitHub destination or establish production approval.
 
+## Systemd and infrastructure definitions
+
+The verification-only service is `personal-ai-platform-verify.service`. The timer is `personal-ai-platform-verify.timer`. These definitions are source only. They are not installed, enabled or operational on the host.
+
+The timer starts one oneshot cycle about two minutes after boot and then every five minutes after the previous cycle becomes active. `Persistent=false` avoids a catch-up burst after downtime. systemd does not start a second copy of the same oneshot while a cycle is still running. If a cycle lasts longer than five minutes, the next timer elapse waits. The Python process does not sleep or poll. The controller still decides whether persisted backoff currently allows network activity.
+
+The service runs as the dedicated `platform-verify` identity. It uses an explicit protected Python runtime, isolated interpreter mode, a fixed `PATH` of `/usr/bin:/bin`, and no operator home, GitHub token or sudo. Hardening is limited to controls compatible with Python, Git, OpenSSH, GitHub CLI, DNS, TLS and `timedatectl`: `NoNewPrivileges`, `PrivateTmp`, `PrivateDevices`, `ProtectSystem=strict`, `ProtectHome`, empty capability sets, and `ReadWritePaths` limited to the verifier state directory. Exit status `2` is treated as a successful deferral.
+
+Installation and activation are separate. Ordinary platform deployment does not install or enable this timer. Installation copies verifier modules only from a clean checkout of the approved revision. A completed matching revision and runtime are reused. An incomplete selected revision is not rewritten in place. `current` and `venv` are switched together only after the revision is validated, and an interrupted switch is restored to the previous selection. A mismatched selection cannot pass readiness. Installation readiness does not require production signer policy, replay state or a GitHub CLI integrity pin. Activation requires a trusted verifier revision, matching GitHub CLI integrity pin, signer policy, initialized authoritative replay state, clock-health adapter and writable cache and trust directories. Missing prerequisites stop and disable the timer. Installation does not create production keys, fake trust roots or initialized replay state.
+
+The unprivileged verifier identity may refresh authenticated public trust roots in the verifier trust directory by running the existing official GitHub CLI TUF retrieval path. That cache is trusted only inside the verification process. Allowed-signers policy, signer identity, revocation material and authoritative replay state remain root-owned and read-only to the service. Retrieval age is stored only with the authenticated root metadata written by a successful refresh. A failed refresh preserves the previous roots and original retrieval time. Discovery cache cannot establish trust freshness. The future privileged apply controller must independently establish its own required trust. It must not rely solely on the unprivileged verifier's writable trust material, staging record or successful verification result. That independent trust establishment is a mandatory later requirement and is not implemented here.
+
+| Resource | Owner | Group | Mode | Writer | Purpose |
+|---|---|---|---|---|---|
+| `/srv/platform/verifier/revisions/<commit>` | root | root | 0755 | root | Protected verifier source |
+| `/srv/platform/verifier/venvs/<commit>` | root | root | 0755 | root | Isolated verifier runtime |
+| `/srv/platform/verifier/gh/gh` | root | root | 0755 | root | Official GitHub CLI after E4 integrity pin |
+| `/etc/personal-ai-platform/verifier/allowed_signers` | root | root | 0644 | root | Independently provisioned signer policy |
+| `/etc/personal-ai-platform/verifier/signer-identity` | root | root | 0644 | root | Verification identity |
+| `/etc/personal-ai-platform/verifier/authorization-state.json` | root | root | 0644 | future apply only | Authoritative replay state |
+| `/var/lib/personal-ai-platform/verifier/trust` | platform-verify | platform-verify | 0750 | platform-verify | Authenticated public trust-root refresh |
+| `/var/lib/personal-ai-platform/verifier/work` | platform-verify | platform-verify | 0750 | platform-verify | Discovery cache, backoff, staging |
+| `/etc/systemd/system/personal-ai-platform-verify.*` | root | root | 0644 | root | Unit definitions |
+
+A writable cache or staging directory is never an executable or policy search path. The service cannot rewrite installed verifier source, signer policy, authoritative replay state, controller revisions, model storage or unit files.
+
 ## Remaining boundaries
 
-Production key generation, production signing, GitHub publication, immutable-release enablement, official host `gh` installation, persistent host trust-root provisioning, systemd polling, notification and deployment apply remain later increments. Manual SSH recovery remains available.
+Production key generation, production signing, GitHub publication, immutable-release enablement, official host `gh` installation and integrity pinning, persistent host trust-root provisioning, live systemd installation, notification and deployment apply remain later increments. Manual SSH recovery remains available. OPEN-02 remains open.
 
 ## Future host polling contract
 
-A later increment may schedule one controller process every five minutes. That process must receive independently provisioned trust material and must not treat discovery cache as authorization.
+Source now defines a host timer that can schedule one controller process every five minutes. That process must receive independently provisioned trust material and must not treat discovery cache as authorization. The timer is not installed by this increment.
 
 Trusted persistent host state:
 
@@ -188,3 +216,5 @@ Untrusted persistent cache, optional and never authoritative:
 - Rate-limit remaining, reset and consecutive failure count
 
 Each new process without that cache performs repository identity discovery and one releases listing. After cache initialization, an unchanged invocation targets one conditional releases request. Asset retrieval occurs only after an eligible immutable `prod-<sequence>` hint is present. Interrupted discovery must leave trusted replay state unchanged. No daemon or database is required.
+
+Future inspection uses `systemctl status personal-ai-platform-verify.timer` and the sanitized journal identifier `platform-verify`. Disablement stops the timer and leaves durable verifier state, signer policy, replay state and the existing manual recovery path in place. Offline qualification uses `python tests/run_offline.py`. Hosted Linux CI also renders the verification units, checks playbook syntax and starts the isolated verifier entry points. Live idempotency and host acceptance remain later authorized checks.

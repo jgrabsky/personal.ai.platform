@@ -17,6 +17,14 @@ On Linux, require the POSIX cases that Windows may skip:
 python tests/run_offline.py --require-posix
 ```
 
+Hosted Linux CI also runs native infrastructure qualification after installing the pinned Ansible tooling:
+
+```
+python tests/run_infra.py
+```
+
+That command requires Linux, `systemd-analyze` and `ansible-playbook`. It is not part of the SURFACE offline suite.
+
 The offline suite needs PyYAML, which is already pinned in `ansible/requirements.txt`. It must not need network access, GitHub credentials, SSH, GEEKOM, inference, a GPU, private inventory or model downloads. Verification-controller tests use synthetic transports, ephemeral test keys and isolated temporary directories.
 
 Local candidate packaging, using a disposable output directory outside the working tree:
@@ -34,18 +42,19 @@ A locally generated bundle is useful for packaging checks. It is not a retained 
 - Python 3.12, matching the Ubuntu 24.04 controller. Local Windows development may use a newer CPython if the offline suite still passes.
 - Version-controlled text files, including `.gitattributes` and `.gitignore`, must remain LF in the working tree. `.gitattributes` sets `eol=lf` so Git for Windows `core.autocrlf=true` checkouts do not rewrite those policy files to CRLF.
 - Windows may skip directory-symlink, file-symlink and POSIX marker-mode tests when the filesystem does not support those semantics. Windows also skips directory-symlink replacement cases because `os.replace` cannot overwrite an existing directory symlink.
-- Linux CI fails if any of the five historical POSIX cases, or the symlink-escape hygiene case, is missing or skipped.
+- Linux CI fails if any of the six previously mandatory POSIX cases, the installed current-selector readiness case, or the verifier selection case is missing or skipped.
 
 ## Jobs and check names
 
 | Job / check name | Purpose |
 |---|---|
 | `windows-offline` | Deterministic offline tests on Windows |
-| `linux-offline` | Deterministic offline tests on Linux, including POSIX enforcement |
+| `linux-infra` | Native systemd, Ansible syntax, template rendering and isolated verifier startup on Linux |
+| `linux-offline` | Deterministic offline tests on Linux, including POSIX enforcement. It always evaluates `linux-infra` and fails unless that job succeeded |
 | `dependency-integration` | Bounded PyPI pin and resolution checks |
 | `release-candidate` | Trusted main-push packaging, validation, attestation and 90-day artifact staging |
 
-Required merge checks remain `windows-offline` and `linux-offline`. `dependency-integration` remains mandatory for candidate generation. `release-candidate` is skipped on pull requests and is not a merge check.
+Required merge checks remain `windows-offline` and `linux-offline`. `linux-offline` uses `if: always()` and fails unless `linux-infra` concluded `success`. A failed, cancelled or skipped native qualification therefore fails the required Linux check instead of skipping it. GitHub treats a skipped required check as successful, so the required job must conclude `failure` in those cases. `dependency-integration` and `linux-infra` remain mandatory for candidate generation. `release-candidate` is skipped on pull requests and is not a merge check.
 
 ## Candidate generation
 
@@ -54,7 +63,7 @@ After a push to `main`, the existing `ci` workflow may generate a release candid
 - The repository is `jgrabsky/personal.ai.platform`.
 - The event is `push`.
 - The ref is `refs/heads/main`.
-- `windows-offline`, `linux-offline` and `dependency-integration` each concluded `success`.
+- `windows-offline`, `linux-infra`, `linux-offline` and `dependency-integration` each concluded `success`.
 - The workflow has not been cancelled.
 - The source checkout resolves to the event SHA.
 - Live `main` still equals that SHA, checked before generation, after validation and again immediately before attestation and retention.
@@ -129,4 +138,4 @@ Existing manual recovery remains available: copy an approved checkout or Git bun
 
 Keep offline tests, bounded external checks, pinned actions, least-privilege workflow permissions and stable check names. Do not treat CI success, candidate retention or attestation as deployment approval. Trusted `main` candidate generation and attestation are implemented. Independent production authorization is described in [authorization](authorization.md).
 
-Actions artifacts require authentication and expire. Structural candidate validation alone does not prove trusted provenance. Operator inspection of a retained candidate, anonymous consumer verification and the verification-only controller are described in [authorization](authorization.md). Host polling, systemd installation and deployment apply remain later increments.
+Actions artifacts require authentication and expire. Structural candidate validation alone does not prove trusted provenance. Operator inspection of a retained candidate, anonymous consumer verification and the verification-only controller are described in [authorization](authorization.md). Offline tests cover clock-health, operational refresh, repeated backoff and static verification IaC inspection. Hosted Linux CI also renders the verification units, runs `systemd-analyze verify`, checks verification playbook syntax and starts the isolated verifier entry points. That qualification does not install units, enable the timer or prove live host idempotency. Host polling installation and deployment apply remain later increments.

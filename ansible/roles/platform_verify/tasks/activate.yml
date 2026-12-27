@@ -1,0 +1,72 @@
+---
+- name: Evaluate verification readiness
+  ansible.builtin.command:
+    argv:
+      - "{{ platform_verify_root }}/venv/bin/python"
+      - -I
+      - "{{ platform_verify_root }}/current/ops/platform_verify.py"
+      - --source-root
+      - "{{ platform_verify_root }}/current"
+      - --python-executable
+      - "{{ platform_verify_root }}/venv/bin/python"
+      - --gh
+      - "{{ platform_verify_gh }}"
+      - --gh-sha256
+      - "{{ platform_verify_gh_sha256 }}"
+      - --ssh-keygen
+      - "{{ platform_verify_ssh_keygen }}"
+      - --timedatectl
+      - "{{ platform_verify_timedatectl }}"
+      - --allowed-signers
+      - "{{ platform_verify_allowed_signers }}"
+      - --signer-identity-file
+      - "{{ platform_verify_signer_identity_file }}"
+      - --state-file
+      - "{{ platform_verify_state_file }}"
+      - --trust-dir
+      - "{{ platform_verify_trust_dir }}"
+      - --work-dir
+      - "{{ platform_verify_work_dir }}"
+  register: platform_verify_readiness
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Report verification readiness
+  ansible.builtin.debug:
+    var: platform_verify_readiness.stdout
+
+- name: Disable the verification timer when prerequisites are missing
+  ansible.builtin.systemd:
+    name: "{{ platform_verify_timer_name }}"
+    enabled: false
+    state: stopped
+  when:
+    - platform_verify_readiness.rc != 0
+    - not ansible_check_mode
+  failed_when: false
+
+- name: Stop the verification service when prerequisites are missing
+  ansible.builtin.systemd:
+    name: "{{ platform_verify_service_name }}"
+    state: stopped
+  when:
+    - platform_verify_readiness.rc != 0
+    - not ansible_check_mode
+  failed_when: false
+
+- name: Leave the verification timer inactive when prerequisites are missing
+  ansible.builtin.assert:
+    that:
+      - platform_verify_readiness.rc == 0
+    fail_msg: Verification prerequisites are incomplete. The timer remains inactive.
+
+- name: Enable and start the verification timer
+  ansible.builtin.systemd:
+    name: "{{ platform_verify_timer_name }}"
+    enabled: true
+    state: started
+    daemon_reload: true
+  when:
+    - platform_verify_activate | bool
+    - not ansible_check_mode

@@ -772,6 +772,7 @@ def _run_discovery_cycle_locked(
     cache = dict(cache or {})
     remaining = remaining_quota(transport)
     if remaining is not None and remaining <= 0:
+        failures = int(cache.get("consecutive_failures") or 0) + 1
         return {
             "outcome": "rate-limited",
             "accepted": False,
@@ -785,6 +786,7 @@ def _run_discovery_cycle_locked(
                 retry_after=getattr(transport, "retry_after", None),
                 reset_at=getattr(transport, "rate_limit_reset", None),
                 clock=clock,
+                failures=failures,
             ),
         }
     if cache.get("repository_verified") is not True:
@@ -881,6 +883,7 @@ def _run_discovery_cycle_locked(
             pass
     remaining = remaining_quota(transport)
     if remaining is not None and remaining < RATE_LIMIT_RESERVE:
+        failures = int(cache.get("consecutive_failures") or 0) + 1
         return {
             "outcome": "rate-limited",
             "accepted": False,
@@ -889,6 +892,13 @@ def _run_discovery_cycle_locked(
             "state_advanced": False,
             "deployment_preserved": True,
             "cache": cache,
+            "retry": recommended_retry(
+                ConsumerError("Anonymous GitHub quota reserve is too low for asset retrieval"),
+                retry_after=getattr(transport, "retry_after", None),
+                reset_at=getattr(transport, "rate_limit_reset", None),
+                clock=clock,
+                failures=failures,
+            ),
         }
     if trust_policy is None or provenance_policy is None:
         raise ConsumerError("Independent trust material is missing")
@@ -985,6 +995,80 @@ def remaining_quota(transport: ReleaseTransport) -> int | None:
     return None
 
 
+MIN_RETRY_S = 60
+MAX_LOCAL_RETRY_S = 3600
+SERVER_RETRY_NONE = "none"
+SERVER_RETRY_VALID = "valid"
+SERVER_RETRY_UNSAFE = "unsafe"
+
+
+def local_retry_delay_seconds(failures: int) -> int:
+    return min(MIN_RETRY_S * (2 ** max(failures - 1, 0)), MAX_LOCAL_RETRY_S)
+
+
+def representable_retry_delay_seconds(now: datetime, seconds: int) -> int | None:
+    if isinstance(seconds, bool) or not isinstance(seconds, int) or seconds < 0:
+        return None
+    try:
+        eligible = now + timedelta(seconds=seconds)
+    except (OverflowError, OSError, ValueError):
+        return None
+    if eligible.tzinfo is None:
+        eligible = eligible.replace(tzinfo=timezone.utc)
+    eligible = eligible.astimezone(timezone.utc)
+    if eligible.year < 1 or eligible.year > 9999:
+        return None
+    return max(seconds, MIN_RETRY_S)
+
+
+def classify_server_retry(
+    *,
+    retry_after: str | None,
+    reset_at: str | None,
+    clock: platform_authorization.TrustedClock | None,
+) -> tuple[str, int | None]:
+    now = clock.now if clock is not None else datetime.now(timezone.utc)
+    if retry_after and retry_after.isdigit():
+        delay = representable_retry_delay_seconds(now, int(retry_after))
+        if delay is None:
+            return SERVER_RETRY_UNSAFE, None
+        return SERVER_RETRY_VALID, delay
+    if reset_at and reset_at.isdigit() and clock is not None and clock.reliable:
+        remaining = int(reset_at) - int(clock.now.timestamp())
+        if remaining < 0:
+            return SERVER_RETRY_VALID, MIN_RETRY_S
+        delay = representable_retry_delay_seconds(clock.now, remaining)
+        if delay is None:
+            return SERVER_RETRY_UNSAFE, None
+        return SERVER_RETRY_VALID, delay
+    return SERVER_RETRY_NONE, None
+
+
+def server_retry_delay_seconds(
+    *,
+    retry_after: str | None,
+    reset_at: str | None,
+    clock: platform_authorization.TrustedClock | None,
+) -> int | None:
+    status, delay = classify_server_retry(retry_after=retry_after, reset_at=reset_at, clock=clock)
+    if status == SERVER_RETRY_VALID:
+        return delay
+    return None
+
+
+def bounded_retry_delay_seconds(
+    *,
+    retry_after: str | None,
+    reset_at: str | None,
+    clock: platform_authorization.TrustedClock | None,
+    failures: int,
+) -> int:
+    status, delay = classify_server_retry(retry_after=retry_after, reset_at=reset_at, clock=clock)
+    if status == SERVER_RETRY_VALID and delay is not None:
+        return delay
+    return local_retry_delay_seconds(failures)
+
+
 def recommended_retry(
     error: Exception,
     *,
@@ -993,11 +1077,12 @@ def recommended_retry(
     clock: platform_authorization.TrustedClock | None = None,
     failures: int = 1,
 ) -> dict[str, Any]:
-    delay = min(60 * (2 ** max(failures - 1, 0)), 3600)
-    if retry_after and retry_after.isdigit():
-        delay = min(max(int(retry_after), 60), 3600)
-    elif reset_at and reset_at.isdigit() and clock is not None and clock.reliable:
-        delay = min(max(int(reset_at) - int(clock.now.timestamp()), 60), 3600)
+    delay = bounded_retry_delay_seconds(
+        retry_after=retry_after,
+        reset_at=reset_at,
+        clock=clock,
+        failures=failures,
+    )
     return {
         "retry": True,
         "delay_s": delay,

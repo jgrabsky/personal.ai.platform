@@ -97,12 +97,18 @@ class RepoHygieneTest(unittest.TestCase):
             "ops/platform_release.py",
             "ops/platform_consumer.py",
             "ops/platform_controller.py",
+            "ops/platform_clock.py",
+            "ops/platform_verify.py",
+            "ansible/playbooks/install-verification.yml",
+            "ansible/playbooks/activate-verification.yml",
+            "ansible/playbooks/disable-verification.yml",
             "docs/history/install.md",
             "docs/history/reference-host.json",
             "docs/ci.md",
             "docs/authorization.md",
             "tests/run_offline.py",
             "tests/run_dependency_checks.py",
+            "tests/run_infra.py",
             ".github/workflows/ci.yml",
         ]:
             self.assertTrue((ROOT / relative).is_file(), relative)

@@ -35,6 +35,8 @@ REQUIRED_POSIX_TESTS = (
     "test_llamacpp_lifecycle.ModelLifecycleTest.test_disappeared_model_reports_regression",
     "test_llamacpp_lifecycle.ProfileMarkerIdempotenceTest.test_wrong_mode_is_corrected_on_posix",
     "test_hygiene_boundary.HygieneBoundaryTest.test_symlink_outside_repository_is_rejected",
+    "test_verification_infra.SystemdAndIacStaticTest.test_readiness_accepts_installed_current_symlink",
+    "test_verification_infra.SystemdAndIacStaticTest.test_install_reuses_valid_revision_and_rejects_mismatch",
 )
 OFFLINE_SUITE_DEADLINE_S = 480
 DEPENDENCY_JOB_DEADLINE_S = 300
