@@ -96,6 +96,7 @@ class RepoHygieneTest(unittest.TestCase):
             "ops/platform_provenance.py",
             "ops/platform_release.py",
             "ops/platform_consumer.py",
+            "ops/platform_controller.py",
             "docs/history/install.md",
             "docs/history/reference-host.json",
             "docs/ci.md",
