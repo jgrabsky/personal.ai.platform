@@ -388,6 +388,33 @@ class RateLimitTest(ControllerFixture):
         )
         self.assertEqual(invalid, 120)
 
+    def test_http_rate_limit_persists_backoff_across_restart(self) -> None:
+        class RateLimitTransport(SimulatedTransport):
+            def get_json(self, url: str, *, etag: str | None = None) -> dict[str, object]:
+                self.calls.append(url)
+                self.rate_limit_remaining = 0
+                self.retry_after = "90"
+                raise platform_consumer.ConsumerError("GitHub rate limit or access restriction")
+
+        limited = RateLimitTransport()
+        repo_urls(limited, [])
+        deferred = self._run(limited)
+        self.assertEqual(deferred["outcome"], platform_controller.OUTCOME_DEFERRED)
+        self.assertEqual(deferred["reason"], "GitHub rate limit or access restriction")
+        self.assertIsNotNone(deferred["next_eligible_at"])
+        self.assertEqual(len(limited.calls), 1)
+        cache = json.loads((self.work / platform_controller.CACHE_FILENAME).read_text(encoding="utf-8"))
+        self.assertEqual(cache["next_eligible_at"], deferred["next_eligible_at"])
+        self.assertEqual(cache["rate_limit_remaining"], 0)
+        self.assertGreaterEqual(cache["consecutive_failures"], 1)
+
+        restarted = RateLimitTransport()
+        repo_urls(restarted, [])
+        held = self._run(restarted)
+        self.assertEqual(held["outcome"], platform_controller.OUTCOME_DEFERRED)
+        self.assertEqual(restarted.calls, [])
+        self.assertEqual(held["next_eligible_at"], deferred["next_eligible_at"])
+
 
 class ClockAndTrustTest(ControllerFixture):
     def test_clock_health_and_trust_root_freshness(self) -> None:

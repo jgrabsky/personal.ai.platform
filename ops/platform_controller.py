@@ -326,6 +326,56 @@ def bounded_delay_seconds(
     return delay
 
 
+def rate_limit_failure(reason: object, transport: object) -> bool:
+    remaining = platform_consumer.remaining_quota(transport)
+    if remaining is not None and remaining <= 0:
+        return True
+    text = str(reason or "").lower()
+    return "rate limit" in text or "access restriction" in text
+
+
+def persist_rate_limit_backoff(
+    cache_path: pathlib.Path,
+    cache: Mapping[str, Any],
+    *,
+    transport: platform_consumer.ReleaseTransport,
+    clock: platform_authorization.TrustedClock,
+    retry: Mapping[str, Any] | None = None,
+) -> str:
+    updated = dict(cache)
+    failures = int(updated.get("consecutive_failures") or 0) + 1
+    delay = bounded_delay_seconds(
+        retry_after=getattr(transport, "retry_after", None),
+        reset_at=getattr(transport, "rate_limit_reset", None),
+        clock=clock,
+        failures=failures,
+    )
+    retry_payload = retry if isinstance(retry, Mapping) else {}
+    if isinstance(retry_payload.get("delay_s"), int):
+        delay = min(max(int(retry_payload["delay_s"]), MIN_BACKOFF_S), MAX_BACKOFF_S)
+    eligible = utc_timestamp(clock.now + timedelta(seconds=delay))
+    updated.update(
+        {
+            "schema_version": CACHE_SCHEMA_VERSION,
+            "repository": platform_authorization.EXPECTED_REPOSITORY,
+            "repository_id": platform_authorization.EXPECTED_REPOSITORY_ID,
+            "url": expected_releases_url(),
+            "rate_limit_remaining": _optional_nonnegative_int(
+                getattr(transport, "rate_limit_remaining", updated.get("rate_limit_remaining"))
+            ),
+            "rate_limit_reset": _optional_digit_or_timestamp(
+                getattr(transport, "rate_limit_reset", updated.get("rate_limit_reset"))
+            ),
+            "retry_after": _optional_digit_or_timestamp(getattr(transport, "retry_after", None)),
+            "consecutive_failures": min(failures, 32),
+            "next_eligible_at": eligible,
+            "last_clock_at": utc_timestamp(clock.now),
+        }
+    )
+    persist_discovery_cache(cache_path, updated)
+    return eligible
+
+
 def load_authoritative_state(path: pathlib.Path) -> platform_promotion.TrustedAuthorizationState:
     if not path.exists():
         raise ControllerError("Trusted authorization state is missing")
@@ -759,19 +809,23 @@ def run_verification_cycle(
                 request_count=counted(),
             )
 
-        if outcome in {"rate-limited", "incomplete-discovery"}:
+        if outcome in {"rate-limited", "incomplete-discovery"} or (
+            outcome == "verification-failed" and rate_limit_failure(cycle.get("reason"), transport)
+        ):
             retry = cycle.get("retry") if isinstance(cycle.get("retry"), dict) else {}
-            failures = int(updated_cache.get("consecutive_failures") or 0) + 1
+            failures = int(updated_cache.get("consecutive_failures") or 0)
+            if outcome != "verification-failed":
+                failures += 1
             delay = bounded_delay_seconds(
                 retry_after=getattr(transport, "retry_after", None),
                 reset_at=getattr(transport, "rate_limit_reset", None),
                 clock=clock,
-                failures=failures,
+                failures=max(failures, 1),
             )
             if isinstance(retry.get("delay_s"), int):
                 delay = min(max(int(retry["delay_s"]), MIN_BACKOFF_S), MAX_BACKOFF_S)
             eligible = clock.now + timedelta(seconds=delay)
-            updated_cache["consecutive_failures"] = min(failures, 32)
+            updated_cache["consecutive_failures"] = min(max(failures, 1), 32)
             updated_cache["next_eligible_at"] = utc_timestamp(eligible)
             persist(updated_cache)
             return _result(
@@ -796,10 +850,30 @@ def run_verification_cycle(
             clock=clock,
             request_count=counted(),
         )
+    except platform_consumer.ConsumerError as exc:
+        if clock.reliable and rate_limit_failure(exc, transport):
+            eligible = persist_rate_limit_backoff(
+                cache_path,
+                load_discovery_cache(cache_path),
+                transport=transport,
+                clock=clock,
+            )
+            return _result(
+                outcome=OUTCOME_DEFERRED,
+                reason=str(exc),
+                clock=clock,
+                request_count=counted(),
+                next_eligible_at=eligible,
+            )
+        return _result(
+            outcome=OUTCOME_FAILURE,
+            reason=str(exc),
+            clock=clock,
+            request_count=counted(),
+        )
     except (
         ControllerError,
         platform_authorization.AuthorizationError,
-        platform_consumer.ConsumerError,
         platform_promotion.PromotionError,
         platform_provenance.ProvenanceError,
         platform_candidate.CandidateError,
