@@ -43,7 +43,8 @@ REVISION = "a" * 40
 
 
 def fail(message: str) -> None:
-    raise SystemExit(message)
+    print(message, file=sys.stderr, flush=True)
+    raise SystemExit(1)
 
 
 def run(
@@ -533,12 +534,13 @@ def qualify_filesystem() -> None:
         before_marker = snapshot(paths["external_marker"])
         before_python = snapshot(fixture_root / "srv" / "platform" / "verifier" / "venvs" / REVISION / "bin" / "python")
         first, first_changed = apply_filesystem_tasks(fixture_root, qualify_runtime=True, expect_success=True)
-        print(f"filesystem_missing_parent_first_changed={first_changed}")
+        print(f"filesystem_missing_parent_first_changed={first_changed}", flush=True)
         if not first_changed:
             fail("First filesystem application did not report required changes")
-        parent_stat = snapshot(parent)
-        if parent_stat["uid"] != 0 or parent_stat["gid"] != 0 or parent_stat["mode"] != oct(0o755):
-            fail("Shared parent was not created as root:root 0755")
+        parent_stat = snapshot_privileged(parent)
+        print(f"filesystem_missing_parent_stat={parent_stat}", flush=True)
+        if parent_stat["uid"] != 0 or parent_stat["gid"] != 0 or int(str(parent_stat["mode"]), 8) != 0o755:
+            fail(f"Shared parent was not created as root:root 0755: {parent_stat}")
         verifier_state = parent / "verifier"
         work = verifier_state / "work"
         trust = verifier_state / "trust"
@@ -548,8 +550,9 @@ def qualify_filesystem() -> None:
         service = pwd.getpwnam("platform-verify")
         for path, mode in ((verifier_state, 0o750), (work, 0o750), (tmp, 0o750), (trust, 0o750)):
             info = snapshot_privileged(path)
-            if info["uid"] != service.pw_uid or info["gid"] != service.pw_gid or info["mode"] != oct(mode):
-                fail(f"Verifier state directory {path} has unexpected ownership or mode")
+            print(f"filesystem_state_stat={path.name}:{info}", flush=True)
+            if info["uid"] != service.pw_uid or info["gid"] != service.pw_gid or int(str(info["mode"]), 8) != mode:
+                fail(f"Verifier state directory {path} has unexpected ownership or mode: {info}")
         require_unchanged(before_sentinel, snapshot(paths["sentinel"]), "interpreter sentinel")
         require_unchanged(before_marker, snapshot(paths["external_marker"]), "external directory sentinel")
         runtime = fixture_root / "srv" / "platform" / "verifier" / "venvs" / REVISION
@@ -724,4 +727,12 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except Exception:
+        import traceback
+
+        traceback.print_exc()
+        sys.exit(1)
