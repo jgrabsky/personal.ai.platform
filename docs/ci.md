@@ -50,11 +50,11 @@ A locally generated bundle is useful for packaging checks. It is not a retained 
 |---|---|
 | `windows-offline` | Deterministic offline tests on Windows |
 | `linux-infra` | Native systemd, Ansible syntax, template rendering and isolated verifier startup on Linux |
-| `linux-offline` | Deterministic offline tests on Linux, including POSIX enforcement. It starts only after `linux-infra` succeeds |
+| `linux-offline` | Deterministic offline tests on Linux, including POSIX enforcement. It always evaluates `linux-infra` and fails unless that job succeeded |
 | `dependency-integration` | Bounded PyPI pin and resolution checks |
 | `release-candidate` | Trusted main-push packaging, validation, attestation and 90-day artifact staging |
 
-Required merge checks remain `windows-offline` and `linux-offline`. `linux-offline` depends on `linux-infra`, so native infrastructure qualification cannot be skipped while those required checks succeed. `dependency-integration` and `linux-infra` remain mandatory for candidate generation. `release-candidate` is skipped on pull requests and is not a merge check.
+Required merge checks remain `windows-offline` and `linux-offline`. `linux-offline` uses `if: always()` and fails unless `linux-infra` concluded `success`. A failed, cancelled or skipped native qualification therefore fails the required Linux check instead of skipping it. GitHub treats a skipped required check as successful, so the required job must conclude `failure` in those cases. `dependency-integration` and `linux-infra` remain mandatory for candidate generation. `release-candidate` is skipped on pull requests and is not a merge check.
 
 ## Candidate generation
 

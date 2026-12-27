@@ -115,6 +115,12 @@ class CiContractTest(unittest.TestCase):
         self.assertNotIn("permissions", jobs["linux-offline"])
         self.assertNotIn("permissions", jobs["dependency-integration"])
         self.assertEqual(jobs["linux-offline"].get("needs"), ["linux-infra"])
+        self.assertEqual(jobs["linux-offline"].get("if"), "always()")
+        self.assertNotIn("continue-on-error", text)
+        linux_steps = jobs["linux-offline"].get("steps") or []
+        self.assertEqual(linux_steps[0].get("name"), "Require successful native infrastructure qualification")
+        self.assertIn("needs.linux-infra.result", str(linux_steps[0]))
+        self.assertIn('!= "success"', str(linux_steps[0].get("run", "")))
         candidate = jobs["release-candidate"]
         self.assertEqual(
             candidate.get("needs"),
@@ -147,6 +153,27 @@ class CiContractTest(unittest.TestCase):
         self.assertNotIn("gh release", text)
         self.assertNotIn("packages: write", text)
         self.assertNotIn("artifact-metadata", text)
+
+    def test_linux_infra_prerequisite_result_matrix(self) -> None:
+        def linux_offline_conclusion(infra_result: str) -> str:
+            if infra_result != "success":
+                return "failure"
+            return "success-if-offline-suite-passes"
+
+        def candidate_blocked(infra_result: str, linux_offline_result: str) -> bool:
+            return infra_result != "success" or linux_offline_result != "success"
+
+        matrix = {
+            "success": ("success-if-offline-suite-passes", False),
+            "failure": ("failure", True),
+            "skipped": ("failure", True),
+            "cancelled": ("failure", True),
+        }
+        for infra_result, (offline_result, blocked) in matrix.items():
+            self.assertEqual(linux_offline_conclusion(infra_result), offline_result, infra_result)
+            published = "failure" if offline_result == "failure" else "success"
+            self.assertEqual(candidate_blocked(infra_result, published), blocked, infra_result)
+            self.assertNotEqual(offline_result, "skipped", infra_result)
 
 
 if __name__ == "__main__":

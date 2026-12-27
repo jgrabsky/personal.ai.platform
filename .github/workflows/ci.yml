@@ -57,9 +57,18 @@ jobs:
   linux-offline:
     name: linux-offline
     needs: [linux-infra]
+    if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
+      - name: Require successful native infrastructure qualification
+        env:
+          LINUX_INFRA_RESULT: ${{ needs.linux-infra.result }}
+        run: |
+          if [ "${LINUX_INFRA_RESULT}" != "success" ]; then
+            echo "Native infrastructure qualification concluded ${LINUX_INFRA_RESULT:-missing}."
+            exit 1
+          fi
       - name: Check out the candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
