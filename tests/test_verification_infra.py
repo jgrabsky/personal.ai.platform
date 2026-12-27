@@ -1,0 +1,555 @@
+#!/usr/bin/env python3
+"""Offline qualification for systemd, clock, trust, backoff and verification IaC."""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+
+import yaml
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "ops"))
+sys.path.insert(0, str(ROOT / "tests"))
+
+import platform_authorization
+import platform_clock
+import platform_controller
+import platform_promotion
+import platform_provenance
+import platform_verify
+from test_controller import NOW, ControllerFixture
+
+
+SERVICE_TEMPLATE = ROOT / "ansible" / "roles" / "platform_verify" / "templates" / "personal-ai-platform-verify.service.j2"
+TIMER_TEMPLATE = ROOT / "ansible" / "roles" / "platform_verify" / "templates" / "personal-ai-platform-verify.timer.j2"
+DEFAULTS = ROOT / "ansible" / "roles" / "platform_verify" / "defaults" / "main.yml"
+INSTALL_TASKS = ROOT / "ansible" / "roles" / "platform_verify" / "tasks" / "main.yml"
+ACTIVATE_TASKS = ROOT / "ansible" / "roles" / "platform_verify" / "tasks" / "activate.yml"
+DISABLE_TASKS = ROOT / "ansible" / "roles" / "platform_verify" / "tasks" / "disable.yml"
+MANAGE_PLATFORM = ROOT / "ansible" / "playbooks" / "manage-platform.yml"
+
+
+def completed(stdout: str, returncode: int = 0) -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(["timedatectl"], returncode, stdout, "")
+
+
+class ClockHealthTest(unittest.TestCase):
+    def test_synchronized_unsynchronized_unknown_and_failures(self) -> None:
+        now = NOW
+
+        def runner_for(stdout: str, returncode: int = 0):
+            def runner(*_args, **_kwargs):
+                return completed(stdout, returncode)
+
+            return runner
+
+        reliable = platform_clock.observe_clock_health(runner=runner_for("yes\n"), now_fn=lambda: now)
+        self.assertEqual(reliable.status, platform_controller.CLOCK_RELIABLE)
+        self.assertEqual(reliable.now, now)
+
+        unsync = platform_clock.observe_clock_health(runner=runner_for("no\n"), now_fn=lambda: now)
+        self.assertEqual(unsync.status, platform_controller.CLOCK_UNRELIABLE)
+
+        unknown = platform_clock.observe_clock_health(runner=runner_for("maybe\n"), now_fn=lambda: now)
+        self.assertEqual(unknown.status, platform_controller.CLOCK_UNKNOWN)
+
+        failed = platform_clock.observe_clock_health(runner=runner_for("yes\n", 1), now_fn=lambda: now)
+        self.assertEqual(failed.status, platform_controller.CLOCK_UNKNOWN)
+
+        def missing(*_args, **_kwargs):
+            raise FileNotFoundError("timedatectl")
+
+        self.assertEqual(
+            platform_clock.observe_clock_health(runner=missing, now_fn=lambda: now).status,
+            platform_controller.CLOCK_UNKNOWN,
+        )
+
+        def timeout(*_args, **_kwargs):
+            raise subprocess.TimeoutExpired(["timedatectl"], 5)
+
+        self.assertEqual(
+            platform_clock.observe_clock_health(runner=timeout, now_fn=lambda: now).status,
+            platform_controller.CLOCK_UNKNOWN,
+        )
+
+        def denied(*_args, **_kwargs):
+            raise PermissionError("denied")
+
+        self.assertEqual(
+            platform_clock.observe_clock_health(runner=denied, now_fn=lambda: now).status,
+            platform_controller.CLOCK_UNKNOWN,
+        )
+
+    def test_backward_movement_and_cache_cannot_establish_time(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="platform-clock-") as raw:
+            observation = pathlib.Path(raw) / platform_clock.OBSERVATION_FILENAME
+            cache = pathlib.Path(raw) / platform_controller.CACHE_FILENAME
+            cache.write_text('{"cached_at":"2026-12-26T22:30:00Z","last_clock_at":"2026-12-26T22:30:00Z"}\n', encoding="utf-8")
+
+            def runner(*_args, **_kwargs):
+                return completed("yes\n")
+
+            first = platform_clock.observe_clock_health(
+                observation_path=observation,
+                runner=runner,
+                now_fn=lambda: NOW,
+            )
+            self.assertEqual(first.status, platform_controller.CLOCK_RELIABLE)
+            moved = platform_clock.observe_clock_health(
+                observation_path=observation,
+                runner=runner,
+                now_fn=lambda: NOW - timedelta(minutes=10),
+            )
+            self.assertEqual(moved.status, platform_controller.CLOCK_UNRELIABLE)
+            self.assertEqual(moved.previous_now, NOW)
+
+            observation.write_text("{bad", encoding="utf-8")
+            corrupt = platform_clock.observe_clock_health(
+                observation_path=observation,
+                runner=runner,
+                now_fn=lambda: NOW,
+            )
+            self.assertEqual(corrupt.status, platform_controller.CLOCK_UNKNOWN)
+
+    def test_unreliable_adapter_defers_verification(self) -> None:
+        fixture = ControllerFixture()
+        fixture.setUp()
+        try:
+            transport = fixture._empty_transport()
+            result = fixture._run(
+                transport,
+                clock_health=platform_controller.ClockHealth(
+                    status=platform_controller.CLOCK_UNRELIABLE,
+                    now=NOW,
+                ),
+            )
+            self.assertEqual(result["outcome"], platform_controller.OUTCOME_DEFERRED)
+            self.assertEqual(transport.calls, [])
+        finally:
+            fixture.tearDown()
+
+
+class OperationalTrustTest(ControllerFixture):
+    def test_operational_invocation_requires_refresh_and_clock_adapter(self) -> None:
+        parser = platform_controller.build_parser()
+        args = parser.parse_args(
+            [
+                "--work-dir",
+                str(self.work),
+                "--state-file",
+                str(self.state_file),
+                "--trust-dir",
+                str(self.trust_dir),
+                "--allowed-signers",
+                str(self.allowed),
+                "--signer-identity-file",
+                str(self.directory / "signer-identity"),
+                "--gh",
+                str(self.gh),
+                "--operational",
+            ]
+        )
+        self.assertTrue(platform_controller.operational_refresh_roots(args))
+        identity_file = self.directory / "signer-identity"
+        identity_file.write_text("platform-test-signer\n", encoding="utf-8")
+        self.assertEqual(platform_controller.resolve_signer_identity(args), "platform-test-signer")
+        with self.assertRaises(platform_controller.ControllerError):
+            platform_controller.resolve_cli_clock_health(
+                parser.parse_args(
+                    [
+                        "--work-dir",
+                        str(self.work),
+                        "--state-file",
+                        str(self.state_file),
+                        "--trust-dir",
+                        str(self.trust_dir),
+                        "--allowed-signers",
+                        str(self.allowed),
+                        "--signer-identity",
+                        "platform-test-signer",
+                        "--operational",
+                        "--clock-status",
+                        "reliable",
+                    ]
+                )
+            )
+
+        self._seed_roots(NOW - timedelta(hours=24))
+        due = self._run(self._empty_transport(), work_dir=self.directory / "due-no-refresh")
+        self.assertEqual(due["outcome"], platform_controller.OUTCOME_NONE)
+        meta = json.loads((self.trust_dir / platform_provenance.TRUST_ROOT_META_FILENAME).read_text(encoding="utf-8"))
+        self.assertEqual(meta["retrieved_at"], platform_controller.utc_timestamp(NOW - timedelta(hours=24)))
+
+        refreshed_root = b'{"mediaType":"application/vnd.dev.sigstore.trustedroot+json;version=0.1","refresh":true}\n'
+
+        def refresh_ok(argv, **_kwargs):
+            return subprocess.CompletedProcess(argv, 0, refreshed_root, b"")
+
+        success_policy = platform_provenance.LiveProvenancePolicy(
+            gh_executable=str(self.gh),
+            source_commit=self.commit,
+            source_tree=self.tree,
+            clock=platform_authorization.TrustedClock(now=NOW, reliable=True),
+            credential_free=True,
+            isolated_gh_config_dir=self.gh_config,
+            runner=refresh_ok,
+        )
+        refreshed = self._run(
+            self._empty_transport(),
+            work_dir=self.directory / "operational-refresh",
+            provenance_policy=success_policy,
+            refresh_roots=True,
+        )
+        self.assertEqual(refreshed["outcome"], platform_controller.OUTCOME_NONE)
+        meta_refreshed = json.loads(
+            (self.trust_dir / platform_provenance.TRUST_ROOT_META_FILENAME).read_text(encoding="utf-8")
+        )
+        self.assertEqual(meta_refreshed["retrieved_at"], platform_controller.utc_timestamp(NOW))
+
+        def refresh_fail(argv, **_kwargs):
+            return subprocess.CompletedProcess(argv, 1, b"", b"unavailable")
+
+        self._seed_roots(NOW - timedelta(hours=25))
+        failed_policy = platform_provenance.LiveProvenancePolicy(
+            gh_executable=str(self.gh),
+            source_commit=self.commit,
+            source_tree=self.tree,
+            clock=platform_authorization.TrustedClock(now=NOW, reliable=True),
+            credential_free=True,
+            isolated_gh_config_dir=self.gh_config,
+            runner=refresh_fail,
+        )
+        retained = self._run(
+            self._empty_transport(),
+            work_dir=self.directory / "failed-refresh-age",
+            provenance_policy=failed_policy,
+            refresh_roots=True,
+        )
+        self.assertEqual(retained["outcome"], platform_controller.OUTCOME_NONE)
+        meta_after = json.loads((self.trust_dir / platform_provenance.TRUST_ROOT_META_FILENAME).read_text(encoding="utf-8"))
+        self.assertEqual(meta_after["retrieved_at"], platform_controller.utc_timestamp(NOW - timedelta(hours=25)))
+
+        self._seed_roots(NOW - timedelta(days=7))
+        expired = self._run(
+            self._empty_transport(),
+            work_dir=self.directory / "seven-day",
+            provenance_policy=failed_policy,
+            refresh_roots=True,
+        )
+        self.assertEqual(expired["outcome"], platform_controller.OUTCOME_DEFERRED)
+
+        unreliable = self._run(
+            self._empty_transport(),
+            work_dir=self.directory / "unreliable-refresh",
+            clock_health=platform_controller.ClockHealth(status=platform_controller.CLOCK_UNKNOWN, now=NOW),
+            refresh_roots=True,
+        )
+        self.assertEqual(unreliable["outcome"], platform_controller.OUTCOME_DEFERRED)
+
+
+class RepeatedBackoffTest(ControllerFixture):
+    def _delay_seconds(self, result: dict) -> int:
+        eligible = platform_authorization.parse_utc_timestamp(str(result["next_eligible_at"]), "next_eligible_at")
+        clock_now = NOW
+        return int((eligible - clock_now).total_seconds())
+
+    def test_repeated_failures_grow_persist_and_recover(self) -> None:
+        limited = self._empty_transport()
+        limited.rate_limit_remaining = 0
+        first = self._run(limited)
+        self.assertEqual(first["outcome"], platform_controller.OUTCOME_DEFERRED)
+        self.assertEqual(limited.calls, [])
+        self.assertEqual(self._delay_seconds(first), 60)
+        cache = json.loads((self.work / platform_controller.CACHE_FILENAME).read_text(encoding="utf-8"))
+        self.assertEqual(cache["consecutive_failures"], 1)
+
+        held = self._empty_transport()
+        held.rate_limit_remaining = 0
+        blocked = self._run(held)
+        self.assertEqual(blocked["outcome"], platform_controller.OUTCOME_DEFERRED)
+        self.assertEqual(held.calls, [])
+        self.assertEqual(blocked["next_eligible_at"], first["next_eligible_at"])
+
+        later = platform_controller.ClockHealth(
+            status=platform_controller.CLOCK_RELIABLE,
+            now=NOW + timedelta(seconds=60),
+        )
+        second_transport = self._empty_transport()
+        second_transport.rate_limit_remaining = 0
+        second = self._run(second_transport, clock_health=later)
+        self.assertEqual(second["outcome"], platform_controller.OUTCOME_DEFERRED)
+        second_eligible = platform_authorization.parse_utc_timestamp(str(second["next_eligible_at"]), "next_eligible_at")
+        self.assertEqual(int((second_eligible - later.now).total_seconds()), 120)
+        cache = json.loads((self.work / platform_controller.CACHE_FILENAME).read_text(encoding="utf-8"))
+        self.assertEqual(cache["consecutive_failures"], 2)
+
+        class ForbiddenTransport(type(self._empty_transport())):
+            def get_json(self, url: str, *, etag: str | None = None) -> dict[str, object]:
+                self.calls.append(url)
+                self.rate_limit_remaining = 0
+                raise __import__("platform_consumer").ConsumerError("GitHub rate limit or access restriction")
+
+        http_dir = self.directory / "http-403"
+        http_dir.mkdir()
+        forbidden = ForbiddenTransport()
+        from test_consumer import repo_urls
+
+        repo_urls(forbidden, [])
+        http_first = self._run(forbidden, work_dir=http_dir)
+        self.assertEqual(http_first["outcome"], platform_controller.OUTCOME_DEFERRED)
+        self.assertGreaterEqual(len(forbidden.calls), 1)
+        http_later = platform_controller.ClockHealth(
+            status=platform_controller.CLOCK_RELIABLE,
+            now=NOW + timedelta(seconds=60),
+        )
+        forbidden_again = ForbiddenTransport()
+        repo_urls(forbidden_again, [])
+        http_second = self._run(forbidden_again, work_dir=http_dir, clock_health=http_later)
+        self.assertEqual(http_second["outcome"], platform_controller.OUTCOME_DEFERRED)
+        http_eligible = platform_authorization.parse_utc_timestamp(str(http_second["next_eligible_at"]), "next_eligible_at")
+        self.assertEqual(int((http_eligible - http_later.now).total_seconds()), 120)
+
+        retry_dir = self.directory / "retry-after"
+        retry_dir.mkdir()
+        guided = self._empty_transport()
+        guided.rate_limit_remaining = 0
+        guided.retry_after = "90"
+        retry = self._run(guided, work_dir=retry_dir)
+        self.assertEqual(self._delay_seconds(retry), 90)
+
+        reset_dir = self.directory / "reset"
+        reset_dir.mkdir()
+        reset = self._empty_transport()
+        reset.rate_limit_remaining = 0
+        reset.rate_limit_reset = str(int((NOW + timedelta(seconds=150)).timestamp()))
+        reset_result = self._run(reset, work_dir=reset_dir)
+        self.assertEqual(self._delay_seconds(reset_result), 150)
+
+        invalid_dir = self.directory / "invalid-meta"
+        invalid_dir.mkdir()
+        invalid = self._empty_transport()
+        invalid.rate_limit_remaining = 0
+        invalid.retry_after = "soon"
+        invalid.rate_limit_reset = "later"
+        invalid_result = self._run(invalid, work_dir=invalid_dir)
+        self.assertEqual(self._delay_seconds(invalid_result), 60)
+
+        recovered = self._run(
+            self._empty_transport(),
+            clock_health=platform_controller.ClockHealth(
+                status=platform_controller.CLOCK_RELIABLE,
+                now=NOW + timedelta(seconds=180),
+            ),
+        )
+        self.assertEqual(recovered["outcome"], platform_controller.OUTCOME_NONE)
+        recovered_cache = json.loads((self.work / platform_controller.CACHE_FILENAME).read_text(encoding="utf-8"))
+        self.assertIsNone(recovered_cache["next_eligible_at"])
+
+        excessive = self.work / platform_controller.CACHE_FILENAME
+        payload = json.loads(excessive.read_text(encoding="utf-8"))
+        payload["next_eligible_at"] = platform_controller.utc_timestamp(NOW + timedelta(days=3))
+        excessive.write_bytes(platform_authorization.canonical_json_bytes(payload))
+        unbounded = self._run(
+            self._empty_transport(),
+            clock_health=platform_controller.ClockHealth(
+                status=platform_controller.CLOCK_RELIABLE,
+                now=NOW + timedelta(seconds=200),
+            ),
+        )
+        self.assertEqual(unbounded["outcome"], platform_controller.OUTCOME_NONE)
+
+
+class SystemdAndIacStaticTest(unittest.TestCase):
+    def test_service_timer_and_defaults(self) -> None:
+        service = SERVICE_TEMPLATE.read_text(encoding="utf-8")
+        timer = TIMER_TEMPLATE.read_text(encoding="utf-8")
+        defaults = yaml.safe_load(DEFAULTS.read_text(encoding="utf-8"))
+        self.assertIn("Type=oneshot", service)
+        self.assertIn("User={{ platform_verify_user }}", service)
+        self.assertIn("--operational", service)
+        self.assertNotIn("--clock-status reliable", service)
+        self.assertNotIn("--refresh-roots", service)
+        self.assertIn("--timedatectl", service)
+        self.assertIn("NoNewPrivileges=true", service)
+        self.assertIn("PrivateTmp=true", service)
+        self.assertIn("ProtectSystem=strict", service)
+        self.assertIn("ProtectHome=true", service)
+        self.assertIn("ReadWritePaths={{ platform_verify_state_dir }}", service)
+        self.assertIn("CapabilityBoundingSet=", service)
+        self.assertIn("RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6", service)
+        self.assertIn("TimeoutStartSec={{ platform_verify_timeout_start_sec }}", service)
+        self.assertIn("UMask=0077", service)
+        self.assertNotIn("sudo", service)
+        self.assertNotIn("platform_deploy", service)
+        self.assertNotIn("GH_TOKEN", service)
+        self.assertNotIn("/home/", service)
+        self.assertIn("OnUnitActiveSec={{ platform_verify_on_unit_active_sec }}", timer)
+        self.assertIn("Persistent=false", timer)
+        self.assertIn("OnBootSec={{ platform_verify_on_boot_sec }}", timer)
+        self.assertEqual(defaults["platform_verify_user"], "platform-verify")
+        self.assertEqual(defaults["platform_verify_on_unit_active_sec"], "5min")
+        self.assertFalse(defaults["platform_verify_activate"])
+        self.assertEqual(defaults["platform_verify_gh_sha256"], "")
+        self.assertNotIn("/srv/platform/controller/venv", service)
+        self.assertIn("{{ platform_verify_root }}/venv/bin/python -I", service)
+
+    def test_install_activation_and_ordinary_deploy_separation(self) -> None:
+        install = INSTALL_TASKS.read_text(encoding="utf-8")
+        activate = ACTIVATE_TASKS.read_text(encoding="utf-8")
+        disable = DISABLE_TASKS.read_text(encoding="utf-8")
+        manage = MANAGE_PLATFORM.read_text(encoding="utf-8")
+        self.assertIn("platform_verify_activate: false", (ROOT / "ansible" / "playbooks" / "install-verification.yml").read_text(encoding="utf-8"))
+        self.assertNotIn("enabled: true", install)
+        self.assertIn("platform_verify.py", activate)
+        self.assertIn("enabled: true", activate)
+        self.assertIn("enabled: false", disable)
+        self.assertNotIn("platform_verify", manage)
+        self.assertNotIn("install-verification.yml", manage)
+        self.assertIn("Refuse operator-owned controller paths", install)
+        for path in [
+            ROOT / "ansible" / "playbooks" / "install-verification.yml",
+            ROOT / "ansible" / "playbooks" / "activate-verification.yml",
+            ROOT / "ansible" / "playbooks" / "disable-verification.yml",
+            DEFAULTS,
+            INSTALL_TASKS,
+            ACTIVATE_TASKS,
+            DISABLE_TASKS,
+        ]:
+            loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+            self.assertIsNotNone(loaded, path.name)
+
+    def test_readiness_fails_closed_without_production_bootstrap(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="platform-ready-") as raw:
+            root = pathlib.Path(raw)
+            source = root / "current"
+            (source / "ops").mkdir(parents=True)
+            for name in platform_verify.VERIFIER_MODULES:
+                (source / "ops" / name).write_text("print('x')\n", encoding="utf-8")
+            python = root / "python"
+            python.write_text("python\n", encoding="utf-8")
+            gh = root / "gh"
+            gh.write_bytes(b"gh-bytes")
+            ssh_keygen = root / "ssh-keygen"
+            ssh_keygen.write_text("ssh\n", encoding="utf-8")
+            timedatectl = root / "timedatectl"
+            timedatectl.write_text("time\n", encoding="utf-8")
+            allowed = root / "allowed_signers"
+            allowed.write_text("allowed\n", encoding="utf-8")
+            identity = root / "signer-identity"
+            identity.write_text("platform-test-signer\n", encoding="utf-8")
+            state = root / "authorization-state.json"
+            platform_promotion.write_state_atomic(state, platform_promotion.bootstrap_state())
+            trust = root / "trust"
+            work = root / "work"
+            trust.mkdir()
+            work.mkdir()
+            digest = platform_authorization.sha256_file(gh)
+            ready = platform_verify.evaluate_readiness(
+                {
+                    "source_root": str(source),
+                    "python_executable": str(python),
+                    "gh_executable": str(gh),
+                    "gh_sha256": digest,
+                    "ssh_keygen": str(ssh_keygen),
+                    "timedatectl": str(timedatectl),
+                    "allowed_signers": str(allowed),
+                    "signer_identity_file": str(identity),
+                    "state_file": str(state),
+                    "trust_dir": str(trust),
+                    "work_dir": str(work),
+                }
+            )
+            if os.name != "nt":
+                gh.chmod(0o755)
+                ready = platform_verify.evaluate_readiness(
+                    {
+                        "source_root": str(source),
+                        "python_executable": str(python),
+                        "gh_executable": str(gh),
+                        "gh_sha256": digest,
+                        "ssh_keygen": str(ssh_keygen),
+                        "timedatectl": str(timedatectl),
+                        "allowed_signers": str(allowed),
+                        "signer_identity_file": str(identity),
+                        "state_file": str(state),
+                        "trust_dir": str(trust),
+                        "work_dir": str(work),
+                    }
+                )
+            self.assertTrue(ready["ready"], ready)
+            self.assertFalse(ready["deployment_ready"])
+            self.assertFalse(ready["apply_authorized"])
+
+            missing_pin = platform_verify.evaluate_readiness(
+                {
+                    "source_root": str(source),
+                    "python_executable": str(python),
+                    "gh_executable": str(gh),
+                    "gh_sha256": "",
+                    "ssh_keygen": str(ssh_keygen),
+                    "timedatectl": str(timedatectl),
+                    "allowed_signers": str(allowed),
+                    "signer_identity_file": str(identity),
+                    "state_file": str(state),
+                    "trust_dir": str(trust),
+                    "work_dir": str(work),
+                }
+            )
+            self.assertFalse(missing_pin["ready"])
+            self.assertTrue(any("integrity pin is missing" in item for item in missing_pin["reasons"]))
+
+            missing_state = platform_verify.evaluate_readiness(
+                {
+                    "source_root": str(source),
+                    "python_executable": str(python),
+                    "gh_executable": str(gh),
+                    "gh_sha256": digest,
+                    "ssh_keygen": str(ssh_keygen),
+                    "timedatectl": str(timedatectl),
+                    "allowed_signers": str(allowed),
+                    "signer_identity_file": str(identity),
+                    "state_file": str(root / "missing-state.json"),
+                    "trust_dir": str(trust),
+                    "work_dir": str(work),
+                }
+            )
+            self.assertFalse(missing_state["ready"])
+            self.assertFalse((root / "missing-state.json").exists())
+
+            operator = platform_verify.evaluate_readiness(
+                {
+                    "source_root": "/srv/platform/controller/revisions/" + ("a" * 40),
+                    "python_executable": str(python),
+                    "gh_executable": str(gh),
+                    "gh_sha256": digest,
+                    "ssh_keygen": str(ssh_keygen),
+                    "timedatectl": str(timedatectl),
+                    "allowed_signers": str(allowed),
+                    "signer_identity_file": str(identity),
+                    "state_file": str(state),
+                    "trust_dir": str(trust),
+                    "work_dir": str(work),
+                }
+            )
+            self.assertFalse(operator["ready"])
+
+    def test_controller_source_keeps_apply_boundary(self) -> None:
+        source = (ROOT / "ops" / "platform_controller.py").read_text(encoding="utf-8")
+        self.assertNotIn("load_staging_record", source)
+        self.assertNotIn("platform_deploy", source)
+        self.assertNotIn("bootstrap=True", source)
+        self.assertIn("--operational", source)
+        clock = (ROOT / "ops" / "platform_clock.py").read_text(encoding="utf-8")
+        self.assertNotIn("discovery-cache.json", clock)
+        self.assertIn("NTPSynchronized", clock)
+
+
+if __name__ == "__main__":
+    unittest.main()
