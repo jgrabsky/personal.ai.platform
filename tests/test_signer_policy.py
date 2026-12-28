@@ -148,7 +148,8 @@ class SignerPolicyHygieneTest(unittest.TestCase):
         self.assertIn("production-approver@personal.ai.platform", source)
         self.assertIn("PRODUCTION_NAMESPACE", source)
         self.assertEqual(platform_signer_policy.PRODUCTION_NAMESPACE, "production-approval@personal.ai.platform")
-        self.assertNotIn("BEGIN OPENSSH PRIVATE KEY", source)
+        self.assertNotIn("PRIVATE KEY-----", source)
+        self.assertIn("public-only key material", source)
         playbook = (ROOT / "ansible" / "playbooks" / "provision-verification-signer-policy.yml").read_text(
             encoding="utf-8"
         )
