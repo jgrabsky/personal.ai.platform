@@ -27,6 +27,7 @@ if str(OPS_DIR) not in sys.path:
 import platform_authorization
 import platform_gh_integrity
 import platform_release
+import platform_signer_policy
 
 
 VERIFIER_MODULES = (
@@ -40,6 +41,7 @@ VERIFIER_MODULES = (
     "platform_promotion.py",
     "platform_provenance.py",
     "platform_release.py",
+    "platform_signer_policy.py",
     "platform_verify.py",
 )
 FORBIDDEN_CONTROLLER_PREFIXES = (
@@ -314,16 +316,10 @@ def evaluate_readiness(config: Mapping[str, Any]) -> dict[str, Any]:
     if not gh_ready:
         reasons.extend(str(item) for item in gh_integrity.get("reasons") or ["Official GitHub CLI integrity is incomplete"])
 
-    policy_ready = True
-    if not _require_regular_file(allowed_signers, "Allowed signers policy", reasons):
-        policy_ready = False
-    if not _require_regular_file(signer_identity_file, "Signer identity policy", reasons):
-        policy_ready = False
-    else:
-        identity = signer_identity_file.read_text(encoding="utf-8").strip()
-        if not identity or any(ch.isspace() for ch in identity):
-            reasons.append("Signer identity policy is invalid")
-            policy_ready = False
+    policy = platform_signer_policy.evaluate_signer_policy(allowed_signers, signer_identity_file)
+    policy_ready = bool(policy.get("ready"))
+    if not policy_ready:
+        reasons.extend(str(item) for item in policy.get("reasons") or ["Allowed signers policy is missing or unsafe"])
     revoked = config.get("revoked_signers")
     if revoked:
         if not _require_regular_file(pathlib.Path(str(revoked)), "Revocation policy", reasons):
@@ -638,10 +634,20 @@ def main(argv: list[str] | None = None) -> int:
             "work_dir": args.work_dir,
         }
     )
+    location_reasons: list[str] = []
     try:
         platform_gh_integrity.require_authorized_operational_locations(args.gh, args.gh_pin)
     except platform_gh_integrity.GhIntegrityError as exc:
-        reasons = [platform_gh_integrity.sanitize_reason(str(exc))]
+        location_reasons.append(platform_gh_integrity.sanitize_reason(str(exc)))
+    try:
+        platform_signer_policy.require_authorized_operational_locations(
+            args.allowed_signers,
+            args.signer_identity_file,
+        )
+    except platform_signer_policy.SignerPolicyError as exc:
+        location_reasons.append(platform_signer_policy.sanitize_reason(str(exc)))
+    if location_reasons:
+        reasons = location_reasons
         reasons.extend(str(item) for item in result.get("reasons") or [])
         result = dict(result)
         result["ready"] = False

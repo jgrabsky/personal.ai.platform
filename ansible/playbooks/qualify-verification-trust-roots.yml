@@ -1,0 +1,36 @@
+---
+- name: Qualify independent trust-root acquisition against a disposable fixture
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: true
+  vars_files:
+    - ../roles/platform_verify/defaults/main.yml
+  vars:
+    ansible_become: true
+    platform_verify_activate: false
+    platform_verify_trust_qualify: true
+  tasks:
+    - name: Acquire fixture trust roots without operational location lock
+      ansible.builtin.command:
+        argv:
+          - "{{ platform_verify_python }}"
+          - "{{ platform_verify_source_root }}/ops/platform_provenance.py"
+          - --acquire-trust-roots
+          - --observe-clock
+          - --trust-dir
+          - "{{ platform_verify_trust_dir }}"
+          - --gh
+          - "{{ platform_verify_gh }}"
+          - --timedatectl
+          - "{{ platform_verify_timedatectl }}"
+      become: true
+      become_user: "{{ platform_verify_user }}"
+      register: platform_verify_trust_qualify_result
+      changed_when: platform_verify_trust_qualify_result.stdout is search('"refresh":"replaced"')
+      failed_when: platform_verify_trust_qualify_result.rc != 0
+      check_mode: false
+
+    - name: Report fixture trust-root acquisition
+      ansible.builtin.debug:
+        var: platform_verify_trust_qualify_result.stdout

@@ -25,7 +25,8 @@ import platform_controller
 import platform_promotion
 import platform_provenance
 import platform_verify
-from test_authorization import git, init_repo
+from test_authorization import generate_test_key, git, init_repo
+from test_signer_policy import write_policy
 from test_controller import NOW, ControllerFixture
 
 
@@ -607,7 +608,12 @@ class SystemdAndIacStaticTest(unittest.TestCase):
             ROOT / "ansible" / "playbooks" / "qualify-verification-filesystem.yml",
             ROOT / "ansible" / "playbooks" / "provision-verification-gh.yml",
             ROOT / "ansible" / "playbooks" / "qualify-verification-gh.yml",
+            ROOT / "ansible" / "playbooks" / "provision-verification-signer-policy.yml",
+            ROOT / "ansible" / "playbooks" / "qualify-verification-signer-policy.yml",
+            ROOT / "ansible" / "playbooks" / "acquire-verification-trust-roots.yml",
+            ROOT / "ansible" / "playbooks" / "qualify-verification-trust-roots.yml",
             ROOT / "ansible" / "roles" / "platform_verify" / "tasks" / "provision_gh.yml",
+            ROOT / "ansible" / "roles" / "platform_verify" / "tasks" / "provision_signer_policy.yml",
             DEFAULTS,
             INSTALL_TASKS,
             ACTIVATE_TASKS,
@@ -651,10 +657,8 @@ class SystemdAndIacStaticTest(unittest.TestCase):
             ssh_keygen.write_text("ssh\n", encoding="utf-8")
             timedatectl = root / "timedatectl"
             timedatectl.write_text("time\n", encoding="utf-8")
-            allowed = root / "allowed_signers"
-            allowed.write_text("allowed\n", encoding="utf-8")
-            identity = root / "signer-identity"
-            identity.write_text("platform-test-signer\n", encoding="utf-8")
+            key = generate_test_key(root, "ready-signer")
+            allowed, identity = write_policy(root, pathlib.Path(str(key) + ".pub"))
             state = root / "authorization-state.json"
             platform_promotion.write_state_atomic(state, platform_promotion.bootstrap_state())
             trust = root / "trust"
@@ -749,10 +753,8 @@ class SystemdAndIacStaticTest(unittest.TestCase):
             ssh_keygen.write_text("ssh\n", encoding="utf-8")
             timedatectl = root / "timedatectl"
             timedatectl.write_text("time\n", encoding="utf-8")
-            allowed = root / "allowed_signers"
-            allowed.write_text("allowed\n", encoding="utf-8")
-            identity = root / "signer-identity"
-            identity.write_text("platform-test-signer\n", encoding="utf-8")
+            key = generate_test_key(root, "ready-link-signer")
+            allowed, identity = write_policy(root, pathlib.Path(str(key) + ".pub"))
             state = root / "authorization-state.json"
             platform_promotion.write_state_atomic(state, platform_promotion.bootstrap_state())
             trust = root / "trust"

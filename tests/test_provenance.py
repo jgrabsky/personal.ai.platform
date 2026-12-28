@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -393,11 +394,89 @@ class TrustRootCacheTest(unittest.TestCase):
                 self.cache,
                 platform_authorization.TrustedClock(now=NOW, reliable=False),
             )
+        for name in (
+            platform_provenance.TRUST_ROOT_PREV_FILENAME,
+            platform_provenance.TRUST_ROOT_PREV_META_FILENAME,
+            platform_provenance.TRUST_ROOT_NEXT_FILENAME,
+            platform_provenance.TRUST_ROOT_NEXT_META_FILENAME,
+        ):
+            leftover = self.cache / name
+            if leftover.exists():
+                leftover.unlink()
         (self.cache / "trusted_root.jsonl").write_bytes(
             b'{"mediaType":"application/vnd.dev.sigstore.trustedroot+json;version=0.1","copied":true}\n'
         )
         with self.assertRaises(platform_authorization.AuthorizationError):
             platform_provenance.load_trusted_root_cache(self.cache, CLOCK)
+
+    def test_interrupted_replacement_preserves_previous_generation(self) -> None:
+        original = trusted_root_bytes()
+        self._seed(NOW - timedelta(hours=1), original)
+        previous_root = self.cache / platform_provenance.TRUST_ROOT_PREV_FILENAME
+        previous_meta = self.cache / platform_provenance.TRUST_ROOT_PREV_META_FILENAME
+        previous_root.write_bytes(original)
+        previous_meta.write_bytes((self.cache / platform_provenance.TRUST_ROOT_META_FILENAME).read_bytes())
+        (self.cache / "trusted_root.jsonl").write_bytes(
+            b'{"mediaType":"application/vnd.dev.sigstore.trustedroot+json;version=0.1","partial":true}\n'
+        )
+        restored = platform_provenance.load_trusted_root_cache(self.cache, CLOCK)
+        self.assertEqual((self.cache / "trusted_root.jsonl").read_bytes(), original)
+        self.assertEqual(restored["retrieved_at"], NOW - timedelta(hours=1))
+
+        (self.cache / "trusted_root.jsonl").unlink()
+        (self.cache / platform_provenance.TRUST_ROOT_META_FILENAME).unlink()
+        next_root = self.cache / platform_provenance.TRUST_ROOT_NEXT_FILENAME
+        next_meta = self.cache / platform_provenance.TRUST_ROOT_NEXT_META_FILENAME
+        replacement = b'{"mediaType":"application/vnd.dev.sigstore.trustedroot+json;version=0.1","n":2}\n'
+        next_root.write_bytes(replacement)
+        platform_provenance.write_trusted_root_metadata(
+            self.cache,
+            retrieved_at=NOW,
+            digest=platform_candidate.sha256_file(next_root),
+            source="gh-attestation-trusted-root",
+            filename=platform_provenance.TRUST_ROOT_NEXT_META_FILENAME,
+        )
+        previous_root.unlink(missing_ok=True)
+        previous_meta.unlink(missing_ok=True)
+        recovered_next = platform_provenance.load_trusted_root_cache(self.cache, CLOCK)
+        self.assertEqual((self.cache / "trusted_root.jsonl").read_bytes(), replacement)
+        self.assertEqual(recovered_next["retrieved_at"], NOW)
+
+        (self.cache / "trusted_root.jsonl").write_bytes(b"mixed\n")
+        (self.cache / platform_provenance.TRUST_ROOT_META_FILENAME).write_text("{}\n", encoding="utf-8")
+        previous_root.unlink(missing_ok=True)
+        previous_meta.unlink(missing_ok=True)
+        with self.assertRaises(platform_authorization.AuthorizationError):
+            platform_provenance.load_trusted_root_cache(self.cache, CLOCK)
+
+    def test_independent_acquisition_does_not_require_replay_or_signer_policy(self) -> None:
+        replacement = b'{"mediaType":"application/vnd.dev.sigstore.trustedroot+json;version=0.1","boot":true}\n'
+
+        def refresh_ok(argv, **_kwargs):
+            return subprocess.CompletedProcess(argv, 0, replacement, b"")
+
+        acquired = platform_provenance.acquire_operational_trust_roots(
+            self.cache,
+            self._policy(CLOCK, refresh_ok),
+        )
+        self.assertEqual(acquired["refresh"], "replaced")
+        self.assertEqual((self.cache / "trusted_root.jsonl").read_bytes(), replacement)
+        source = (ROOT / "ops" / "platform_provenance.py").read_text(encoding="utf-8")
+        self.assertIn("--acquire-trust-roots", source)
+        self.assertNotIn("signer-identity", source)
+        self.assertNotIn("authorization-state", source)
+
+        lock = self.cache / platform_provenance.TRUST_ROOT_LOCK_FILENAME
+        lock.write_text(f"{os.getpid()}\n", encoding="ascii")
+        with self.assertRaises(platform_authorization.AuthorizationError):
+            platform_provenance.evaluate_trusted_root_cache(
+                self.cache,
+                self._policy(
+                    platform_authorization.TrustedClock(now=NOW + timedelta(hours=24), reliable=True),
+                    refresh_ok,
+                ),
+            )
+        lock.unlink()
 
 
 class ProvenanceHygieneTest(unittest.TestCase):
