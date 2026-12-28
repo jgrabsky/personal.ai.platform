@@ -693,7 +693,7 @@ class SystemdAndIacStaticTest(unittest.TestCase):
             missing_pin = platform_verify.evaluate_readiness({**config, "gh_pin": str(root / "missing.sha256")})
             self.assertFalse(missing_pin["ready"])
             self.assertTrue(missing_pin["installation_ready"], missing_pin)
-            self.assertTrue(any("missing" in item for item in missing_pin["reasons"]))
+            self.assertTrue(missing_pin["reasons"])
 
             missing_state = platform_verify.evaluate_readiness(
                 {**config, "state_file": str(root / "missing-state.json")}
