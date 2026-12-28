@@ -448,6 +448,7 @@ def apply_filesystem_tasks(
 
 
 def prepare_common_fixture(fixture_root: pathlib.Path) -> dict[str, pathlib.Path]:
+    fixture_root.chmod(0o755)
     sentinel_dir = fixture_root / "sentinel"
     sentinel_dir.mkdir(parents=True)
     sentinel = sentinel_dir / "python"
@@ -580,7 +581,7 @@ def qualify_filesystem() -> None:
             fail("Verification identity can modify the shared parent")
         writable_work = sudo(["-u", "platform-verify", "test", "-w", str(work)])
         if writable_work.returncode != 0:
-            fail("Verification identity cannot write its work directory")
+            fail(writable_work.stderr.strip() or "Verification identity cannot write its work directory")
         writable_runtime = sudo(["-u", "platform-verify", "test", "-w", str(runtime_dir)])
         if writable_runtime.returncode == 0:
             fail("Verification identity can modify the protected runtime")
