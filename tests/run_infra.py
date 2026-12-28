@@ -838,8 +838,18 @@ def prepare_gh_fixture() -> tuple[pathlib.Path, dict[str, pathlib.Path]]:
     sudo_python(
         "\n".join(
             [
-                "import os, pathlib, stat",
+                "import os, pathlib, shutil, stat",
                 f"root = pathlib.Path({str(fixture_root)!r})",
+                f"source_ops = pathlib.Path({str(ROOT / 'ops')!r})",
+                "ops = root / 'ops'",
+                "ops.mkdir()",
+                "os.chown(ops, 0, 0)",
+                "os.chmod(ops, 0o755)",
+                "for path in source_ops.glob('*.py'):",
+                "    destination = ops / path.name",
+                "    shutil.copy2(path, destination)",
+                "    os.chown(destination, 0, 0)",
+                "    os.chmod(destination, 0o644)",
                 "for current, dirs, _files in os.walk(root):",
                 "    os.chown(current, 0, 0)",
                 "    os.chmod(current, 0o755)",
@@ -891,18 +901,22 @@ def prepare_gh_fixture() -> tuple[pathlib.Path, dict[str, pathlib.Path]]:
     }
 
 
-def invoke_as_service(executable: pathlib.Path, pin: pathlib.Path) -> subprocess.CompletedProcess[str]:
+def invoke_as_service(
+    executable: pathlib.Path,
+    pin: pathlib.Path,
+    ops_dir: pathlib.Path,
+) -> subprocess.CompletedProcess[str]:
     script = "\n".join(
         [
             "import pathlib, subprocess, sys",
-            "sys.path.insert(0, %r)" % str(ROOT / "ops"),
+            "sys.path.insert(0, %r)" % str(ops_dir),
             "import platform_gh_integrity",
             "tool = platform_gh_integrity.require_protected_gh(%r, %r)" % (str(executable), str(pin)),
             "completed = subprocess.run([tool], check=False)",
             "raise SystemExit(completed.returncode)",
         ]
     )
-    return sudo(["-u", "platform-verify", "python3", "-c", script], timeout=30)
+    return sudo(["-u", "platform-verify", "python3", "-I", "-c", script], timeout=30)
 
 
 def qualify_gh_integrity() -> None:
@@ -927,7 +941,7 @@ def qualify_gh_integrity() -> None:
             fail(f"Provisioned GitHub CLI ownership or mode is unsafe: {exe_stat}")
         if pin_stat["uid"] != 0 or pin_stat["gid"] != 0 or int(str(pin_stat["mode"]), 8) != 0o644:
             fail(f"Provisioned GitHub CLI pin ownership or mode is unsafe: {pin_stat}")
-        invoked = invoke_as_service(executable, pin)
+        invoked = invoke_as_service(executable, pin, fixture_root / "ops")
         if invoked.returncode != 0:
             fail(invoked.stderr.strip() or invoked.stdout.strip() or "Service identity could not execute the validated GitHub CLI")
         if "approved" not in paths["marker"].read_text(encoding="utf-8"):
@@ -965,7 +979,7 @@ def qualify_gh_integrity() -> None:
         mutated = sudo(["cp", str(paths["replacement"]), str(executable)])
         if mutated.returncode != 0:
             fail(mutated.stderr.strip() or "Unable to mutate synthetic executable")
-        refused = invoke_as_service(executable, pin)
+        refused = invoke_as_service(executable, pin, fixture_root / "ops")
         if refused.returncode == 0:
             fail("Modified GitHub CLI executed after a previous successful validation")
         print("gh_post_readiness_modification_blocked=passed")
@@ -986,7 +1000,7 @@ def qualify_gh_integrity() -> None:
             ),
             expect_success=True,
         )
-        replaced = invoke_as_service(executable, pin)
+        replaced = invoke_as_service(executable, pin, fixture_root / "ops")
         if replaced.returncode != 0 or "replacement" not in paths["marker"].read_text(encoding="utf-8"):
             fail("Explicit synthetic GitHub CLI replacement failed")
         print("gh_explicit_replacement=passed")
@@ -1004,7 +1018,7 @@ def qualify_gh_integrity() -> None:
             ),
             expect_success=False,
         )
-        blocked = invoke_as_service(executable, pin)
+        blocked = invoke_as_service(executable, pin, fixture_root / "ops")
         if blocked.returncode == 0:
             fail("Interrupted GitHub CLI state executed")
         print("gh_interrupted_state_blocked=passed")
@@ -1019,7 +1033,7 @@ def qualify_gh_integrity() -> None:
             ),
             expect_success=True,
         )
-        recovered = invoke_as_service(executable, pin)
+        recovered = invoke_as_service(executable, pin, fixture_root / "ops")
         if recovered.returncode != 0:
             fail("Controlled GitHub CLI recovery failed")
         print("gh_controlled_recovery=passed")
@@ -1045,7 +1059,7 @@ def qualify_gh_integrity() -> None:
 
         sudo(["rm", "-f", "--", str(pin)])
         sudo(["ln", "-s", str(paths["external"]), str(pin)])
-        rejected_pin = invoke_as_service(executable, pin)
+        rejected_pin = invoke_as_service(executable, pin, fixture_root / "ops")
         if rejected_pin.returncode == 0:
             fail("Pin symlink was accepted")
         require_unchanged(before_external, snapshot(paths["external"]), "external pin symlink target")
@@ -1064,7 +1078,7 @@ def qualify_gh_integrity() -> None:
         )
 
         sudo(["chown", "platform-verify:platform-verify", str(executable)])
-        unsafe_owner = invoke_as_service(executable, pin)
+        unsafe_owner = invoke_as_service(executable, pin, fixture_root / "ops")
         if unsafe_owner.returncode == 0:
             fail("Unexpected GitHub CLI ownership was accepted")
         print("gh_unsafe_ownership_rejected=passed")
