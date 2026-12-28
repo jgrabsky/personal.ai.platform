@@ -4,6 +4,8 @@
   connection: local
   gather_facts: false
   become: true
+  vars_files:
+    - ../roles/platform_verify/defaults/main.yml
   vars:
     ansible_become: true
     platform_verify_activate: false
