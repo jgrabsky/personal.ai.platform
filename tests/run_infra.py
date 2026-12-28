@@ -708,7 +708,7 @@ def qualify_filesystem() -> None:
 
 def cleanup_opt_fixture(fixture_root: pathlib.Path) -> None:
     resolved = fixture_root.resolve()
-    if resolved.parent != pathlib.Path("/opt") or not resolved.name.startswith("platform-e4c-gh-"):
+    if resolved.parent != pathlib.Path("/var/lib") or not resolved.name.startswith("platform-e4c-gh-"):
         fail(f"Refusing to clean an unexpected GitHub CLI fixture path: {resolved}")
     removed = sudo(["rm", "-rf", "--", str(resolved)])
     if removed.returncode != 0 or resolved.exists():
@@ -801,27 +801,51 @@ def apply_gh_tasks(
     return result, None
 
 
+def require_safe_host_ancestry(path: pathlib.Path) -> None:
+    current = path
+    while True:
+        info = current.lstat()
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            fail(f"Host ancestry component is unsafe: {current}")
+        if info.st_uid != 0 or info.st_gid != 0 or stat.S_IMODE(info.st_mode) & 0o022:
+            fail(f"Host ancestry component is not root-controlled: {current} mode={oct(stat.S_IMODE(info.st_mode))}")
+        if current.parent == current:
+            break
+        current = current.parent
+
+
 def prepare_gh_fixture() -> tuple[pathlib.Path, dict[str, pathlib.Path]]:
-    opt = pathlib.Path("/opt")
-    if not opt.is_dir() or opt.is_symlink():
-        fail("Hosted runner /opt is missing or unsafe")
+    lib = pathlib.Path("/var/lib")
+    require_safe_host_ancestry(lib)
     token = hashlib.sha256(os.urandom(16)).hexdigest()[:12]
-    fixture_root = opt / f"platform-e4c-gh-{token}"
+    fixture_root = lib / f"platform-e4c-gh-{token}"
     created = sudo(["mkdir", "-m", "0755", str(fixture_root)])
     if created.returncode != 0:
         fail(created.stderr.strip() or "Unable to create GitHub CLI fixture")
     owned = sudo(["chown", "root:root", str(fixture_root)])
-    if owned.returncode != 0:
-        fail(owned.stderr.strip() or "Unable to protect GitHub CLI fixture")
+    chmodded = sudo(["chmod", "0755", str(fixture_root)])
+    if owned.returncode != 0 or chmodded.returncode != 0:
+        fail("Unable to protect GitHub CLI fixture")
     for path in (
         fixture_root / "srv" / "platform",
         fixture_root / "var" / "lib",
         fixture_root / "etc" / "personal-ai-platform",
     ):
-        created_parent = sudo(["mkdir", "-p", "-m", "0755", str(path)])
-        owned_parent = sudo(["chown", "-R", "root:root", str(path)])
+        created_parent = sudo(["mkdir", "-p", str(path)])
+        owned_parent = sudo(["chown", "-R", "root:root", str(fixture_root / path.relative_to(fixture_root).parts[0])])
         if created_parent.returncode != 0 or owned_parent.returncode != 0:
             fail(f"Unable to create GitHub CLI fixture parent {path}")
+    sudo_python(
+        "\n".join(
+            [
+                "import os, pathlib, stat",
+                f"root = pathlib.Path({str(fixture_root)!r})",
+                "for current, dirs, _files in os.walk(root):",
+                "    os.chown(current, 0, 0)",
+                "    os.chmod(current, 0o755)",
+            ]
+        )
+    )
     source_dir = fixture_root / "source"
     marker_dir = fixture_root / "markers"
     sibling = fixture_root / "sibling"
