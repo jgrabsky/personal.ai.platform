@@ -37,6 +37,10 @@ REQUIRED_POSIX_TESTS = (
     "test_hygiene_boundary.HygieneBoundaryTest.test_symlink_outside_repository_is_rejected",
     "test_verification_infra.SystemdAndIacStaticTest.test_readiness_accepts_installed_current_symlink",
     "test_verification_infra.SystemdAndIacStaticTest.test_install_reuses_valid_revision_and_rejects_mismatch",
+    "test_signer_policy.SignerPolicySemanticsTest.test_symlink_policy_is_rejected_on_posix",
+    "test_signer_policy.SignerPolicySemanticsTest.test_fixture_policy_fails_closed_without_root_control_on_posix",
+    "test_provenance.TrustRootCacheTest.test_interrupted_replacement_preserves_previous_generation",
+    "test_provenance.TrustRootCacheTest.test_independent_acquisition_does_not_require_replay_or_signer_policy",
 )
 OFFLINE_SUITE_DEADLINE_S = 480
 DEPENDENCY_JOB_DEADLINE_S = 300

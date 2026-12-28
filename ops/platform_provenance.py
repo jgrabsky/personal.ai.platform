@@ -6,6 +6,7 @@ Successful provenance verification is not production authorization.
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -33,7 +34,14 @@ MAX_VERIFY_OUTPUT_BYTES = 1024 * 1024
 MAX_TRUST_ROOT_BYTES = 256 * 1024
 DEFAULT_TRUST_ROOT_MAX_AGE = timedelta(days=7)
 TRUST_ROOT_REFRESH_INTERVAL = timedelta(hours=24)
+TRUST_ROOT_FILENAME = "trusted_root.jsonl"
 TRUST_ROOT_META_FILENAME = "trusted_root.meta.json"
+TRUST_ROOT_PREV_FILENAME = "trusted_root.prev.jsonl"
+TRUST_ROOT_PREV_META_FILENAME = "trusted_root.meta.prev.json"
+TRUST_ROOT_NEXT_FILENAME = "trusted_root.next.jsonl"
+TRUST_ROOT_NEXT_META_FILENAME = "trusted_root.meta.next.json"
+TRUST_ROOT_LOCK_FILENAME = "trusted_root.lock"
+OPERATIONAL_TRUST_DIR = pathlib.Path("/var/lib/personal-ai-platform/verifier/trust")
 RUN_INVOCATION_RE = re.compile(
     r"^https://github\.com/(?P<repo>[^/]+/[^/]+)/actions/runs/(?P<run>[1-9][0-9]*)/attempts/(?P<attempt>[1-9][0-9]*)$"
 )
@@ -225,28 +233,56 @@ def _root_digest(path: pathlib.Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _pair_paths(cache_dir: pathlib.Path, generation: str) -> tuple[pathlib.Path, pathlib.Path]:
+    if generation == "current":
+        return cache_dir / TRUST_ROOT_FILENAME, cache_dir / TRUST_ROOT_META_FILENAME
+    if generation == "previous":
+        return cache_dir / TRUST_ROOT_PREV_FILENAME, cache_dir / TRUST_ROOT_PREV_META_FILENAME
+    if generation == "next":
+        return cache_dir / TRUST_ROOT_NEXT_FILENAME, cache_dir / TRUST_ROOT_NEXT_META_FILENAME
+    raise ProvenanceError("Trusted root cache generation is invalid")
+
+
+def _regular_file(path: pathlib.Path) -> bool:
+    return path.is_file() and not path.is_symlink()
+
+
+def _remove_file(path: pathlib.Path) -> None:
+    if path.is_symlink() or path.exists():
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+        else:
+            raise ProvenanceError("Trusted root cache generation is unsafe")
+
+
+def _atomic_write(path: pathlib.Path, payload: bytes) -> None:
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_bytes(payload)
+    temporary.replace(path)
+
+
 def write_trusted_root_metadata(
     cache_dir: pathlib.Path,
     *,
     retrieved_at: datetime,
     digest: str,
     source: str,
+    filename: str = TRUST_ROOT_META_FILENAME,
 ) -> None:
     payload = {
         "digest": digest,
         "retrieved_at": retrieved_at.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "source": source,
     }
-    (cache_dir / TRUST_ROOT_META_FILENAME).write_bytes(platform_candidate.canonical_json_bytes(payload))
+    _atomic_write(cache_dir / filename, platform_candidate.canonical_json_bytes(payload))
 
 
-def load_trusted_root_cache(
+def _inspect_generation(
     cache_dir: pathlib.Path,
-    clock: platform_authorization.TrustedClock,
+    generation: str,
 ) -> dict[str, Any]:
-    root_path = cache_dir / "trusted_root.jsonl"
-    meta_path = cache_dir / TRUST_ROOT_META_FILENAME
-    if not root_path.is_file() or root_path.is_symlink() or not meta_path.is_file() or meta_path.is_symlink():
+    root_path, meta_path = _pair_paths(cache_dir, generation)
+    if not _regular_file(root_path) or not _regular_file(meta_path):
         raise ProvenanceError("Trusted root cache is missing")
     try:
         metadata = json.loads(meta_path.read_text(encoding="utf-8"), object_pairs_hook=_reject_duplicate_keys)
@@ -263,7 +299,7 @@ def load_trusted_root_cache(
     validate_trusted_root(
         root_path,
         retrieved_at=retrieved_at,
-        clock=clock,
+        clock=platform_authorization.TrustedClock(now=retrieved_at, reliable=True),
         max_age=DEFAULT_TRUST_ROOT_MAX_AGE,
     )
     return {
@@ -271,7 +307,158 @@ def load_trusted_root_cache(
         "retrieved_at": retrieved_at,
         "digest": digest,
         "source": metadata["source"],
+        "generation": generation,
     }
+
+
+def _load_generation(
+    cache_dir: pathlib.Path,
+    clock: platform_authorization.TrustedClock,
+    generation: str,
+) -> dict[str, Any]:
+    inspected = _inspect_generation(cache_dir, generation)
+    validate_trusted_root(
+        pathlib.Path(inspected["path"]),
+        retrieved_at=inspected["retrieved_at"],
+        clock=clock,
+        max_age=DEFAULT_TRUST_ROOT_MAX_AGE,
+    )
+    return inspected
+
+
+def _copy_generation(cache_dir: pathlib.Path, source: str, destination: str) -> None:
+    source_root, source_meta = _pair_paths(cache_dir, source)
+    dest_root, dest_meta = _pair_paths(cache_dir, destination)
+    _atomic_write(dest_root, source_root.read_bytes())
+    _atomic_write(dest_meta, source_meta.read_bytes())
+
+
+def _install_generation(cache_dir: pathlib.Path, source: str, *, remove_source: bool) -> None:
+    _copy_generation(cache_dir, source, "current")
+    _inspect_generation(cache_dir, "current")
+    if remove_source and source != "current":
+        _clear_generation(cache_dir, source)
+
+
+def _generation_present(cache_dir: pathlib.Path, generation: str) -> bool:
+    for path in _pair_paths(cache_dir, generation):
+        if path.exists() or path.is_symlink():
+            return True
+    return False
+
+
+def _clear_generation(cache_dir: pathlib.Path, generation: str) -> None:
+    for path in _pair_paths(cache_dir, generation):
+        if path.exists() or path.is_symlink():
+            _remove_file(path)
+
+
+def recover_trusted_root_cache(
+    cache_dir: pathlib.Path,
+    clock: platform_authorization.TrustedClock,
+) -> dict[str, Any] | None:
+    try:
+        current = _inspect_generation(cache_dir, "current")
+    except (ProvenanceError, platform_authorization.AuthorizationError):
+        current = None
+    if current is not None:
+        if _generation_present(cache_dir, "next"):
+            _clear_generation(cache_dir, "next")
+        return current
+    previous: dict[str, Any] | None
+    try:
+        previous = _inspect_generation(cache_dir, "previous")
+    except (ProvenanceError, platform_authorization.AuthorizationError):
+        previous = None
+    if previous is not None:
+        _install_generation(cache_dir, "previous", remove_source=False)
+        restored = _inspect_generation(cache_dir, "current")
+        if _generation_present(cache_dir, "next"):
+            _clear_generation(cache_dir, "next")
+        return restored
+    next_generation: dict[str, Any] | None
+    try:
+        next_generation = _inspect_generation(cache_dir, "next")
+    except (ProvenanceError, platform_authorization.AuthorizationError):
+        next_generation = None
+    if next_generation is not None:
+        _install_generation(cache_dir, "next", remove_source=True)
+        return _inspect_generation(cache_dir, "current")
+    if _generation_present(cache_dir, "current") or _generation_present(cache_dir, "previous"):
+        raise ProvenanceError("Trusted root cache generation is incomplete")
+    return None
+
+
+def load_trusted_root_cache(
+    cache_dir: pathlib.Path,
+    clock: platform_authorization.TrustedClock,
+) -> dict[str, Any]:
+    recovered = recover_trusted_root_cache(cache_dir, clock)
+    if recovered is None:
+        raise ProvenanceError("Trusted root cache is missing")
+    loaded = _load_generation(cache_dir, clock, "current")
+    loaded["path"] = cache_dir / TRUST_ROOT_FILENAME
+    return loaded
+
+
+def _lock_path(cache_dir: pathlib.Path) -> pathlib.Path:
+    return cache_dir / TRUST_ROOT_LOCK_FILENAME
+
+
+def _pid_running(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+            if handle:
+                ctypes.windll.kernel32.CloseHandle(handle)
+                return True
+            return False
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def acquire_trusted_root_lock(cache_dir: pathlib.Path) -> int:
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = _lock_path(cache_dir)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except FileExistsError:
+        try:
+            recorded = lock_path.read_text(encoding="ascii").strip()
+            pid = int(recorded)
+        except (OSError, UnicodeDecodeError, ValueError):
+            raise ProvenanceError("Trusted root refresh is already in progress")
+        if _pid_running(pid):
+            raise ProvenanceError("Trusted root refresh is already in progress")
+        try:
+            lock_path.unlink()
+        except OSError as exc:
+            raise ProvenanceError("Trusted root refresh is already in progress") from exc
+        fd = os.open(lock_path, flags, 0o600)
+    os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+    os.fsync(fd)
+    return fd
+
+
+def release_trusted_root_lock(cache_dir: pathlib.Path, fd: int) -> None:
+    try:
+        os.close(fd)
+    finally:
+        lock_path = _lock_path(cache_dir)
+        if lock_path.exists() and not lock_path.is_symlink():
+            lock_path.unlink()
 
 
 def evaluate_trusted_root_cache(
@@ -295,29 +482,93 @@ def evaluate_trusted_root_cache(
         if cache is None:
             raise ProvenanceError("Trusted root cache is missing")
         return {**cache, "refresh": "due", "usable": True}
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    staging = cache_dir / "trusted_root.refresh.jsonl"
+    lock_fd = acquire_trusted_root_lock(cache_dir)
+    next_root, next_meta = _pair_paths(cache_dir, "next")
     try:
-        retrieved_at = fetch_trusted_root(staging, policy)
-        digest = _root_digest(staging)
-        staging.replace(cache_dir / "trusted_root.jsonl")
+        retrieved_at = fetch_trusted_root(next_root, policy)
+        digest = _root_digest(next_root)
         write_trusted_root_metadata(
             cache_dir,
             retrieved_at=retrieved_at,
             digest=digest,
             source="gh-attestation-trusted-root",
+            filename=TRUST_ROOT_NEXT_META_FILENAME,
         )
+        _load_generation(cache_dir, policy.clock, "next")
+        if cache is not None:
+            _copy_generation(cache_dir, "current", "previous")
+        _install_generation(cache_dir, "next", remove_source=True)
         loaded = load_trusted_root_cache(cache_dir, policy.clock)
         return {**loaded, "refresh": "replaced", "usable": True}
     except Exception as exc:
-        if staging.exists():
-            staging.unlink()
-        if cache is None:
+        for path in (next_root, next_meta, next_root.with_name(next_root.name + ".tmp")):
+            if path.exists() or path.is_symlink():
+                try:
+                    _remove_file(path)
+                except ProvenanceError:
+                    pass
+        try:
+            recovered = recover_trusted_root_cache(cache_dir, policy.clock)
+        except ProvenanceError:
+            recovered = None
+        retained = recovered if recovered is not None else cache
+        if retained is None:
             raise ProvenanceError("Trusted root refresh is unavailable") from exc
-        age = now - cache["retrieved_at"]
+        age = now - retained["retrieved_at"]
         if age >= DEFAULT_TRUST_ROOT_MAX_AGE:
             raise ProvenanceError("Trusted root material is stale") from exc
-        return {**cache, "refresh": "failed-cache-retained", "usable": True}
+        retained = dict(retained)
+        retained["path"] = cache_dir / TRUST_ROOT_FILENAME
+        validate_trusted_root(
+            pathlib.Path(retained["path"]),
+            retrieved_at=retained["retrieved_at"],
+            clock=policy.clock,
+            max_age=DEFAULT_TRUST_ROOT_MAX_AGE,
+        )
+        return {**retained, "refresh": "failed-cache-retained", "usable": True}
+    finally:
+        release_trusted_root_lock(cache_dir, lock_fd)
+
+
+def require_trust_directory(trust_dir: pathlib.Path, *, operational: bool) -> pathlib.Path:
+    if operational and trust_dir != OPERATIONAL_TRUST_DIR:
+        raise ProvenanceError("Operational trust directory is not the authorized location")
+    if trust_dir.is_symlink() or not trust_dir.is_dir():
+        raise ProvenanceError("Trust-root directory is missing or unsafe")
+    if os.name != "nt":
+        info = trust_dir.stat()
+        if info.st_mode & 0o022:
+            raise ProvenanceError("Trust-root directory is writable by group or other")
+    return trust_dir
+
+
+def acquire_operational_trust_roots(
+    trust_dir: pathlib.Path,
+    policy: LiveProvenancePolicy,
+    *,
+    operational: bool = False,
+) -> dict[str, Any]:
+    require_trust_directory(trust_dir, operational=operational)
+    if operational:
+        import platform_gh_integrity
+
+        try:
+            platform_gh_integrity.require_operational_gh(
+                policy.gh_executable,
+                policy.gh_pin or str(platform_gh_integrity.OPERATIONAL_PIN),
+            )
+        except platform_gh_integrity.GhIntegrityError as exc:
+            raise ProvenanceError(str(exc)) from exc
+        policy = LiveProvenancePolicy(
+            **{
+                **policy.__dict__,
+                "require_integrity": True,
+                "credential_free": True,
+                "isolated_gh_config_dir": policy.isolated_gh_config_dir or (trust_dir / "gh-config"),
+            }
+        )
+        pathlib.Path(policy.isolated_gh_config_dir).mkdir(parents=True, exist_ok=True)
+    return evaluate_trusted_root_cache(trust_dir, policy, refresh=True)
 
 
 def _parse_verify_output(payload: bytes) -> dict[str, Any]:
@@ -588,3 +839,105 @@ def verify_live_github_provenance(
         manifest_sha256=manifest_digest,
         subjects=("bundle", "manifest"),
     )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Authenticated operational trust-root acquisition")
+    parser.add_argument("--acquire-trust-roots", action="store_true")
+    parser.add_argument("--trust-dir")
+    parser.add_argument("--gh")
+    parser.add_argument("--gh-pin")
+    parser.add_argument("--operational", action="store_true")
+    parser.add_argument("--observe-clock", action="store_true")
+    parser.add_argument("--clock-status", choices=("reliable", "unreliable", "unknown"))
+    parser.add_argument("--timedatectl", default="/usr/bin/timedatectl")
+    parser.add_argument("--clock-observation")
+    return parser
+
+
+def acquire_trust_roots_from_cli(args: argparse.Namespace) -> dict[str, Any]:
+    if not args.trust_dir or not args.gh:
+        raise ProvenanceError("Trust-root acquisition requires a trust directory and GitHub CLI")
+    if args.operational and args.clock_status:
+        raise ProvenanceError("Operational trust-root acquisition cannot supply clock status")
+    import platform_clock
+
+    observation = pathlib.Path(args.clock_observation) if args.clock_observation else (
+        pathlib.Path(args.trust_dir) / platform_clock.OBSERVATION_FILENAME
+    )
+    if args.operational or args.observe_clock or not args.clock_status:
+        health = platform_clock.observe_clock_health(
+            observation_path=observation,
+            timedatectl=args.timedatectl,
+        )
+        if health.status != platform_clock.CLOCK_RELIABLE or health.now is None:
+            raise ProvenanceError("Trusted clock is unreliable")
+        clock = platform_authorization.TrustedClock(now=health.now, reliable=True)
+    else:
+        if args.clock_status != "reliable":
+            raise ProvenanceError("Trusted clock is unreliable")
+        clock = platform_authorization.TrustedClock(now=datetime.now(timezone.utc), reliable=True)
+    require_integrity = bool(args.operational)
+    gh_pin = None
+    if require_integrity:
+        import platform_gh_integrity
+
+        gh_pin = args.gh_pin or str(platform_gh_integrity.OPERATIONAL_PIN)
+        try:
+            gh_executable = platform_gh_integrity.require_operational_gh(args.gh, gh_pin)
+        except platform_gh_integrity.GhIntegrityError as exc:
+            raise ProvenanceError(str(exc)) from exc
+    else:
+        gh_executable = resolve_gh(args.gh)
+    policy = LiveProvenancePolicy(
+        gh_executable=gh_executable,
+        source_commit="0" * 40,
+        source_tree="0" * 40,
+        clock=clock,
+        credential_free=True,
+        isolated_gh_config_dir=pathlib.Path(args.trust_dir) / "gh-config",
+        require_integrity=require_integrity,
+        gh_pin=gh_pin,
+    )
+    return acquire_operational_trust_roots(
+        pathlib.Path(args.trust_dir),
+        policy,
+        operational=bool(args.operational),
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        if not args.acquire_trust_roots:
+            raise ProvenanceError("Trust-root acquisition action is required")
+        result = acquire_trust_roots_from_cli(args)
+        payload = {
+            "schema_version": 1,
+            "ready": True,
+            "refresh": result.get("refresh"),
+            "digest": result.get("digest"),
+            "retrieved_at": result["retrieved_at"].astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "source": result.get("source"),
+        }
+        print(json.dumps(payload, sort_keys=True, separators=(",", ":")))
+        return 0
+    except (ProvenanceError, platform_authorization.AuthorizationError) as exc:
+        payload = {
+            "schema_version": 1,
+            "ready": False,
+            "reasons": [platform_release_sanitize(str(exc))],
+        }
+        print(json.dumps(payload, sort_keys=True, separators=(",", ":")))
+        return 2
+
+
+def platform_release_sanitize(value: object) -> str:
+    import platform_release
+
+    return platform_release.sanitize_display(value)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

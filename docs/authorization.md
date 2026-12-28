@@ -13,7 +13,7 @@ This document describes the local authorization, verification and promotion-pref
 - AD-23: maximum authorization lifetime is seven days. Expiration prevents a new deployment. It does not invalidate an existing successful deployment or required recovery.
 - AD-24: promotion requires the candidate commit to be current `main`. A published valid authorization remains applicable after `main` advances.
 - AD-25: live provenance verification uses the official GitHub CLI. Trusted roots refresh every 24 hours and may be reused for at most seven days. Trust-root freshness is independent of the seven-day production approval lifetime.
-- AD-26: the host owns a systemd-triggered verification cycle every five minutes. Source definitions exist. The cycle is not installed yet.
+- AD-26: the host owns a systemd-triggered verification cycle every five minutes. Accepted host installation left the service inactive and the timer disabled.
 - AD-27: release discovery, verification and staging run unprivileged.
 - AD-28: privileged apply is a separately protected controller. It is not implemented yet.
 - AD-29: authoritative replay and deployment state remain independently protected.
@@ -21,10 +21,12 @@ This document describes the local authorization, verification and promotion-pref
 - AD-31: new verification requires an explicit trustworthy-clock check.
 - AD-32: verification-controller logic is qualified before systemd, IaC and host integration.
 - AD-33: operational host GitHub CLI execution uses only `/srv/platform/verifier/gh/gh` and the root-owned pin `/etc/personal-ai-platform/verifier/gh.sha256`. Readiness and invocation share one integrity contract. Workstation release tooling remains separate.
+- AD-34: production verification accepts one independently approved dedicated Ed25519 public key for principal `production-approver@personal.ai.platform` in namespace `production-approval@personal.ai.platform`. The logical principal is a verification parameter and is not embedded in signed approval content. Signed approval content continues to bind `signer_key_id`. Production signing and publication remain disabled.
+- AD-35: authenticated operational trust-root acquisition is possible without production replay state, candidate discovery, candidate retrieval, an operational verification cycle, timer activation or production authorization. Trust acquisition reuses AD-25 freshness policy and AD-33 executable integrity enforcement, remains credential-independent for public trust material, and does not establish production readiness by itself.
 
 Option B remains in force: a successful merge or push to `main` never authorizes production by itself.
 
-OPEN-01 is closed. Production approval remains independent OpenSSH Ed25519 SSHSIG in namespace `production-approval@personal.ai.platform`. The future operator workflow may select a qualified candidate, review a concise summary, deliberately approve and unlock the signing key, then automate later signing and publication. The dedicated key, encrypted offline recovery, host verification and existing signature contract stay unchanged. Production signing and publication remain disabled. No unsigned fallback is permitted.
+OPEN-01 is closed. Production approval remains independent OpenSSH Ed25519 SSHSIG in namespace `production-approval@personal.ai.platform`. The approved production principal is `production-approver@personal.ai.platform`. The future operator workflow may select a qualified candidate, review a concise summary, deliberately approve and unlock the signing key, then automate later signing and publication. The dedicated key, encrypted offline recovery, host verification and existing signature contract stay unchanged. Production signing and publication remain disabled. No unsigned fallback is permitted. Production public-key establishment is deferred. Absence of authorized public-key evidence is not a claim that a production key does not exist.
 
 OPEN-02 remains open. Production sequence allocation and durable issuance history are unresolved. This increment does not add a workstation ledger, host reservation mechanism or sequence reset.
 
@@ -64,6 +66,8 @@ Independently trusted policy, never taken from the candidate:
 
 - Expected repository, repository ID, channel, namespace and signer identity
 - Allowed-signers and revocation files
+- OpenSSH public-key fingerprint of the independently approved production public key, used only for operator confirmation
+- Application `signer_key_id`, the SHA-256 hex digest of the ASCII string `ssh-ed25519 <base64-key>`
 - Trusted workflow, source ref and push event
 - GitHub-hosted runner requirement
 - Seven-day lifetime and five-minute clock skew
@@ -78,7 +82,9 @@ Detached SSHSIG verification uses `ssh-keygen -Y verify` with an explicit identi
 
 Live provenance verification uses an explicitly selected official GitHub CLI executable. Operational host execution additionally requires the protected integrity pin and refuses PATH fallback. The adapter verifies the exact bundle and manifest, requires one shared SLSA provenance v1 statement covering both subjects, and reconciles authenticated certificate claims for repository, repository ID, signer workflow, source commit, source ref, event, runner, workflow run and attempt. Predicate contents are not treated as authenticated policy. Structural candidate validity, verified provenance, production authorization, publication eligibility and deployment eligibility remain separate. Successful provenance verification does not authorize production.
 
-Trust roots are supplied independently of candidate assets. `gh attestation trusted-root` retrieves public Sigstore and GitHub trust material through TUF. An exported `trusted_root.jsonl` file has no built-in freshness expiration, so local policy records retrieval time separately from cryptographic verification. A validated cache may be reused for 24 hours. After 24 hours a refresh is due. A successful authenticated refresh replaces the cache. A failed refresh preserves previously validated roots and may continue to use them until the seven-day maximum age. Missing, malformed, untrusted or expired roots block new trusted verification. File copies, modification timestamps and failed refresh attempts do not reset freshness. An unreliable clock fails closed. Candidate-supplied trust roots are rejected. Existing successful deployments remain operational if a later refresh fails.
+Trust roots are supplied independently of candidate assets. `gh attestation trusted-root` retrieves public Sigstore and GitHub trust material through TUF. An exported `trusted_root.jsonl` file has no built-in freshness expiration, so local policy records retrieval time separately from cryptographic verification. A validated cache may be reused for 24 hours. After 24 hours a refresh is due. A successful authenticated refresh replaces the cache as one recoverable generation. A failed refresh preserves previously validated roots and the original retrieval timestamp, and may continue to use them until the seven-day maximum age. Missing, malformed, untrusted, mixed, partial or expired roots block new trusted verification. File copies, modification timestamps and failed refresh attempts do not reset freshness. An unreliable clock fails closed. Candidate-supplied trust roots are rejected. Existing successful deployments remain operational if a later refresh fails.
+
+Independent operational trust-root acquisition uses `ops/platform_provenance.py --acquire-trust-roots` and `ansible/playbooks/acquire-verification-trust-roots.yml`. That path observes clock health, reuses the AD-25 cache contract and, for operational host execution, the AD-33 protected GitHub CLI. It does not load signer policy, replay state, candidate discovery or the verification timer. Live host trust-root acquisition remains a later authorized check.
 
 Credential-free portable verification is supported when a portable attestation, explicit trusted root and isolated GitHub CLI configuration are supplied. Hosted verification may use existing read authentication to fetch attestations. Network-assisted trust retrieval is distinct from verification with an already prepared trusted root.
 
@@ -172,7 +178,7 @@ Trusted inputs remain the allowed-signers file, signer identity, optional revoca
 
 ## Systemd and infrastructure definitions
 
-The verification-only service is `personal-ai-platform-verify.service`. The timer is `personal-ai-platform-verify.timer`. These definitions are source only. They are not installed, enabled or operational on the host.
+The verification-only service is `personal-ai-platform-verify.service`. The timer is `personal-ai-platform-verify.timer`. Accepted host installation left the service inactive and the timer disabled. Production deployment is not enabled.
 
 The timer starts one oneshot cycle about two minutes after boot and then every five minutes after the previous cycle becomes active. `Persistent=false` avoids a catch-up burst after downtime. systemd does not start a second copy of the same oneshot while a cycle is still running. If a cycle lasts longer than five minutes, the next timer elapse waits. The Python process does not sleep or poll. The controller still decides whether persisted backoff currently allows network activity.
 
@@ -206,13 +212,17 @@ A writable cache or staging directory is never an executable or policy search pa
 
 The protected pin contains exactly one lowercase SHA-256 digest and may end with a single newline. It is established only from independently verified distribution evidence supplied during authorized provisioning. Hashing whatever executable happens to be installed does not create trust. Archive digests and extracted executable digests are distinct. Operational invocation and production readiness require the authorized executable and pin locations and revalidate the pin immediately before GitHub CLI execution. Alternative matching resources are not accepted by those operational entry points. Shared integrity validation remains available to disposable native fixtures. A compromised root identity is outside the protection offered by a root-owned digest pin. The unprivileged verification identity cannot replace the executable or pin under the documented root-controlled layout.
 
-GitHub CLI provisioning is a separate playbook from verifier installation, activation, ordinary deployment, trust-root provisioning and signer-policy provisioning. Identical reapplication preserves existing bytes. Replacement and interrupted-state recovery require explicit authority. Live host provisioning remains a later authorized check.
+GitHub CLI provisioning is a separate playbook from verifier installation, activation, ordinary deployment, trust-root acquisition and signer-policy provisioning. Identical reapplication preserves existing bytes. Replacement and interrupted-state recovery require explicit authority. The accepted host GitHub CLI installation remains in force. This increment does not replace that protected executable.
 
-Production key generation, production signing, GitHub publication, immutable-release enablement, live host `gh` provisioning, persistent host trust-root provisioning, live systemd installation, notification and deployment apply remain later increments. Manual SSH recovery remains available. OPEN-02 remains open.
+Protected signer policy lives only at `/etc/personal-ai-platform/verifier/allowed_signers` and `/etc/personal-ai-platform/verifier/signer-identity`. Both files are root-owned `0644` regular files. The allowed-signers file contains exactly one line: the approved principal, `namespaces="production-approval@personal.ai.platform"` and one Ed25519 public key. The identity file contains exactly the approved principal. Operational readiness and operational verification require those authorized locations, root ownership, protected ancestry, semantic policy validation and service-identity readability without service-identity write authority. A transient `--signer-identity` override cannot replace the protected identity. Provisioning consumes an independently approved public-only key and OpenSSH fingerprint. Hashing or accepting whatever file happens to be present does not create trust. Identical reapplication preserves bytes, inode and modification times. Replacement and interrupted-state recovery require explicit authority. Source implements this mechanism. Live signer-policy provisioning and production public-key establishment remain later authorized checks.
+
+An OpenSSH fingerprint and an application `signer_key_id` are related but not interchangeable. The fingerprint is the operator-facing identity of public-key material, typically `SHA256:<base64>` from `ssh-keygen -lf` on a public-only key. The `signer_key_id` is the SHA-256 hex digest of the ASCII string `ssh-ed25519 <base64-key>`, implemented by `signer_key_id_from_public_key_line`, embedded in signed approval content and compared after successful SSHSIG verification. Neither value is derived from a private key.
+
+Production key generation, production signing, GitHub publication, immutable-release enablement, live signer-policy provisioning, live operational trust-root acquisition, replay-state initialization, timer activation, notification and deployment apply remain later increments. Manual SSH recovery remains available. OPEN-02 remains open.
 
 ## Future host polling contract
 
-Source now defines a host timer that can schedule one controller process every five minutes. That process must receive independently provisioned trust material and must not treat discovery cache as authorization. The timer is not installed by this increment.
+Source defines a host timer that can schedule one controller process every five minutes. That process must receive independently provisioned trust material and must not treat discovery cache as authorization. Accepted host installation left the timer disabled and inactive.
 
 Trusted persistent host state:
 

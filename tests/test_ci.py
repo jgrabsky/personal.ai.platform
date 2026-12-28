@@ -35,7 +35,7 @@ class CiContractTest(unittest.TestCase):
         self.assertIn("DEPENDENCY_CHECK", dependency)
 
     def test_required_posix_tests_are_declared(self) -> None:
-        self.assertEqual(len(ci_support.REQUIRED_POSIX_TESTS), 8)
+        self.assertEqual(len(ci_support.REQUIRED_POSIX_TESTS), 12)
         self.assertIn(
             "test_verification_infra.SystemdAndIacStaticTest.test_readiness_accepts_installed_current_symlink",
             ci_support.REQUIRED_POSIX_TESTS,
@@ -66,6 +66,18 @@ class CiContractTest(unittest.TestCase):
             "test_verification_infra.SystemdAndIacStaticTest.test_install_reuses_valid_revision_and_rejects_mismatch": ROOT
             / "tests"
             / "test_verification_infra.py",
+            "test_signer_policy.SignerPolicySemanticsTest.test_symlink_policy_is_rejected_on_posix": ROOT
+            / "tests"
+            / "test_signer_policy.py",
+            "test_signer_policy.SignerPolicySemanticsTest.test_fixture_policy_fails_closed_without_root_control_on_posix": ROOT
+            / "tests"
+            / "test_signer_policy.py",
+            "test_provenance.TrustRootCacheTest.test_interrupted_replacement_preserves_previous_generation": ROOT
+            / "tests"
+            / "test_provenance.py",
+            "test_provenance.TrustRootCacheTest.test_independent_acquisition_does_not_require_replay_or_signer_policy": ROOT
+            / "tests"
+            / "test_provenance.py",
         }
         for test_id, path in mapping.items():
             method = test_id.rsplit(".", 1)[-1]
@@ -95,6 +107,10 @@ class CiContractTest(unittest.TestCase):
         self.assertIn("native_ansible_filesystem_qualification=passed", (ROOT / "tests" / "run_infra.py").read_text(encoding="utf-8"))
         self.assertIn("qualify-verification-gh.yml", (ROOT / "tests" / "run_infra.py").read_text(encoding="utf-8"))
         self.assertIn("native_gh_integrity_qualification=passed", (ROOT / "tests" / "run_infra.py").read_text(encoding="utf-8"))
+        self.assertIn("qualify-verification-signer-policy.yml", (ROOT / "tests" / "run_infra.py").read_text(encoding="utf-8"))
+        self.assertIn("native_signer_policy_qualification=passed", (ROOT / "tests" / "run_infra.py").read_text(encoding="utf-8"))
+        self.assertIn("qualify-verification-trust-roots.yml", (ROOT / "tests" / "run_infra.py").read_text(encoding="utf-8"))
+        self.assertIn("native_trust_bootstrap_qualification=passed", (ROOT / "tests" / "run_infra.py").read_text(encoding="utf-8"))
         self.assertIn("persist-credentials: false", text)
         self.assertIn("fetch-depth: 0", text)
         self.assertIn("python tests/run_offline.py", text)

@@ -1,0 +1,54 @@
+---
+- name: Acquire authenticated operational trust roots without activation
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: true
+  vars_files:
+    - ../roles/platform_verify/defaults/main.yml
+  vars:
+    ansible_become: true
+    platform_verify_activate: false
+  pre_tasks:
+    - name: Confirm privilege escalation
+      ansible.builtin.command:
+        argv:
+          - id
+          - -u
+      register: platform_verify_become_uid
+      changed_when: false
+      check_mode: false
+
+    - name: Require root to start independent trust-root acquisition
+      ansible.builtin.assert:
+        that:
+          - platform_verify_become_uid.stdout == "0"
+        fail_msg: Privilege escalation did not take effect. Trust-root acquisition setup must run as root.
+  tasks:
+    - name: Acquire authenticated public trust roots
+      ansible.builtin.command:
+        argv:
+          - "{{ platform_verify_root }}/venv/bin/python"
+          - -I
+          - "{{ platform_verify_root }}/current/ops/platform_provenance.py"
+          - --acquire-trust-roots
+          - --operational
+          - --observe-clock
+          - --trust-dir
+          - "{{ platform_verify_trust_dir }}"
+          - --gh
+          - "{{ platform_verify_gh }}"
+          - --gh-pin
+          - "{{ platform_verify_gh_pin }}"
+          - --timedatectl
+          - "{{ platform_verify_timedatectl }}"
+      become: true
+      become_user: "{{ platform_verify_user }}"
+      register: platform_verify_trust_acquire
+      changed_when: platform_verify_trust_acquire.stdout is search('"refresh":"replaced"')
+      failed_when: platform_verify_trust_acquire.rc != 0
+      check_mode: false
+
+    - name: Report authenticated trust-root acquisition
+      ansible.builtin.debug:
+        var: platform_verify_trust_acquire.stdout
