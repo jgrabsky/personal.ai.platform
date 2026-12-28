@@ -545,13 +545,15 @@ class SystemdAndIacStaticTest(unittest.TestCase):
         self.assertEqual(defaults["platform_verify_user"], "platform-verify")
         self.assertEqual(defaults["platform_verify_on_unit_active_sec"], "5min")
         self.assertFalse(defaults["platform_verify_activate"])
-        self.assertEqual(defaults["platform_verify_gh_sha256"], "")
+        self.assertEqual(defaults["platform_verify_gh_pin"], "{{ platform_verify_policy_dir }}/gh.sha256")
+        self.assertNotIn("platform_verify_gh_sha256", defaults)
         self.assertEqual(defaults["platform_verify_root"], "/srv/platform/verifier")
         self.assertEqual(defaults["platform_verify_state_parent"], "/var/lib/personal-ai-platform")
         self.assertEqual(defaults["platform_verify_state_dir"], "{{ platform_verify_state_parent }}/verifier")
         self.assertEqual(defaults["platform_verify_policy_dir"], "/etc/personal-ai-platform/verifier")
         self.assertNotIn("/srv/platform/controller/venv", service)
         self.assertIn("{{ platform_verify_root }}/venv/bin/python -I", service)
+        self.assertIn("--gh-pin {{ platform_verify_gh_pin }}", service)
 
     def test_install_activation_and_ordinary_deploy_separation(self) -> None:
         install = INSTALL_TASKS.read_text(encoding="utf-8")
@@ -567,6 +569,8 @@ class SystemdAndIacStaticTest(unittest.TestCase):
         self.assertNotIn("Install verifier modules from the selected trusted revision", install)
         self.assertIn("Refuse operator-owned controller paths", install)
         self.assertIn("platform_verify.py", activate)
+        self.assertIn("--gh-pin", activate)
+        self.assertNotIn("--gh-sha256", activate)
         self.assertIn("enabled: true", activate)
         self.assertIn("Disable the verification timer when prerequisites are missing", activate)
         self.assertLess(
@@ -601,6 +605,9 @@ class SystemdAndIacStaticTest(unittest.TestCase):
             ROOT / "ansible" / "playbooks" / "activate-verification.yml",
             ROOT / "ansible" / "playbooks" / "disable-verification.yml",
             ROOT / "ansible" / "playbooks" / "qualify-verification-filesystem.yml",
+            ROOT / "ansible" / "playbooks" / "provision-verification-gh.yml",
+            ROOT / "ansible" / "playbooks" / "qualify-verification-gh.yml",
+            ROOT / "ansible" / "roles" / "platform_verify" / "tasks" / "provision_gh.yml",
             DEFAULTS,
             INSTALL_TASKS,
             ACTIVATE_TASKS,
@@ -655,11 +662,13 @@ class SystemdAndIacStaticTest(unittest.TestCase):
             trust.mkdir()
             work.mkdir()
             digest = platform_authorization.sha256_file(gh)
+            pin = root / "gh.sha256"
+            pin.write_bytes((digest + "\n").encode("ascii"))
             config = {
                 "source_root": str(source),
                 "python_executable": str(python),
                 "gh_executable": str(gh),
-                "gh_sha256": digest,
+                "gh_pin": str(pin),
                 "ssh_keygen": str(ssh_keygen),
                 "timedatectl": str(timedatectl),
                 "allowed_signers": str(allowed),
@@ -671,16 +680,20 @@ class SystemdAndIacStaticTest(unittest.TestCase):
             ready = platform_verify.evaluate_readiness(config)
             if os.name != "nt":
                 gh.chmod(0o755)
+                pin.chmod(0o644)
                 ready = platform_verify.evaluate_readiness(config)
-            self.assertTrue(ready["ready"], ready)
             self.assertTrue(ready["installation_ready"], ready)
             self.assertFalse(ready["deployment_ready"])
             self.assertFalse(ready["apply_authorized"])
+            if os.name == "nt":
+                self.assertTrue(ready["ready"], ready)
+            else:
+                self.assertFalse(ready["ready"], ready)
 
-            missing_pin = platform_verify.evaluate_readiness({**config, "gh_sha256": ""})
+            missing_pin = platform_verify.evaluate_readiness({**config, "gh_pin": str(root / "missing.sha256")})
             self.assertFalse(missing_pin["ready"])
             self.assertTrue(missing_pin["installation_ready"], missing_pin)
-            self.assertTrue(any("integrity pin is missing" in item for item in missing_pin["reasons"]))
+            self.assertTrue(any("missing" in item for item in missing_pin["reasons"]))
 
             missing_state = platform_verify.evaluate_readiness(
                 {**config, "state_file": str(root / "missing-state.json")}
@@ -746,12 +759,13 @@ class SystemdAndIacStaticTest(unittest.TestCase):
             work = root / "work"
             trust.mkdir()
             work.mkdir()
+            (root / "gh.sha256").write_bytes((platform_authorization.sha256_file(gh) + "\n").encode("ascii"))
             linked = platform_verify.evaluate_readiness(
                 {
                     "source_root": str(current),
                     "python_executable": str(python),
                     "gh_executable": str(gh),
-                    "gh_sha256": platform_authorization.sha256_file(gh),
+                    "gh_pin": str(root / "gh.sha256"),
                     "ssh_keygen": str(ssh_keygen),
                     "timedatectl": str(timedatectl),
                     "allowed_signers": str(allowed),
@@ -762,7 +776,7 @@ class SystemdAndIacStaticTest(unittest.TestCase):
                 }
             )
             self.assertTrue(linked["installation_ready"], linked)
-            self.assertTrue(linked["ready"], linked)
+            self.assertFalse(linked["ready"], linked)
 
     def test_controller_source_keeps_apply_boundary(self) -> None:
         source = (ROOT / "ops" / "platform_controller.py").read_text(encoding="utf-8")

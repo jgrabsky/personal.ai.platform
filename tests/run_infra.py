@@ -28,8 +28,10 @@ PLAYBOOKS = (
     "playbooks/install-verification.yml",
     "playbooks/activate-verification.yml",
     "playbooks/disable-verification.yml",
+    "playbooks/provision-verification-gh.yml",
 )
 FILESYSTEM_PLAYBOOK = "playbooks/qualify-verification-filesystem.yml"
+GH_PLAYBOOK = "playbooks/qualify-verification-gh.yml"
 FORBIDDEN_MUTABLE_PREFIXES = (
     "/usr",
     "/bin",
@@ -119,7 +121,7 @@ def qualify_ansible() -> None:
     env = os.environ.copy()
     env["ANSIBLE_CONFIG"] = str(ANSIBLE_DIR / "ansible.cfg")
     env["REVISION"] = "a" * 40
-    for playbook in (*PLAYBOOKS, FILESYSTEM_PLAYBOOK):
+    for playbook in (*PLAYBOOKS, FILESYSTEM_PLAYBOOK, GH_PLAYBOOK):
         result = run(
             ["ansible-playbook", "--syntax-check", playbook],
             cwd=ANSIBLE_DIR,
@@ -134,6 +136,11 @@ def qualify_ansible() -> None:
     install = (ANSIBLE_DIR / "playbooks" / "install-verification.yml").read_text(encoding="utf-8")
     if "platform_verify_activate: false" not in install:
         fail("Installation playbook does not keep activation disabled")
+    if "provision_gh.yml" in install or "provision-verification-gh.yml" in install:
+        fail("Installation playbook unexpectedly provisions GitHub CLI")
+    manage = (ANSIBLE_DIR / "playbooks" / "manage-platform.yml").read_text(encoding="utf-8")
+    if "provision-verification-gh.yml" in manage or "provision_gh.yml" in manage:
+        fail("Ordinary deployment unexpectedly provisions GitHub CLI")
     disable = (ANSIBLE_DIR / "roles" / "platform_verify" / "tasks" / "disable.yml").read_text(encoding="utf-8")
     if "enabled: false" not in disable:
         fail("Disablement does not stop the verification timer")
@@ -181,6 +188,7 @@ def qualify_units(defaults: dict[str, object], fixture_root: pathlib.Path) -> No
     values["platform_verify_signer_identity_file"] = str(fixture_root / "policy" / "signer-identity")
     values["platform_verify_state_file"] = str(fixture_root / "policy" / "authorization-state.json")
     values["platform_verify_gh"] = str(fixture_root / "verifier" / "gh" / "gh")
+    values["platform_verify_gh_pin"] = str(fixture_root / "policy" / "gh.sha256")
     service = render_template(SERVICE_TEMPLATE, values)
     timer = render_template(TIMER_TEMPLATE, values)
     for expected in (
@@ -188,6 +196,7 @@ def qualify_units(defaults: dict[str, object], fixture_root: pathlib.Path) -> No
         "User=platform-verify",
         "Group=platform-verify",
         "--operational",
+        "--gh-pin",
         "--timedatectl",
         "TimeoutStartSec=240",
         "SuccessExitStatus=2",
@@ -697,6 +706,356 @@ def qualify_filesystem() -> None:
     print("native_ansible_filesystem_qualification=passed")
 
 
+def cleanup_opt_fixture(fixture_root: pathlib.Path) -> None:
+    resolved = fixture_root.resolve()
+    if resolved.parent != pathlib.Path("/opt") or not resolved.name.startswith("platform-e4c-gh-"):
+        fail(f"Refusing to clean an unexpected GitHub CLI fixture path: {resolved}")
+    removed = sudo(["rm", "-rf", "--", str(resolved)])
+    if removed.returncode != 0 or resolved.exists():
+        fail(removed.stderr.strip() or f"Unable to clean disposable fixture {resolved}")
+
+
+def write_sentinel(path: pathlib.Path, marker: pathlib.Path, label: str) -> str:
+    path.write_text(
+        "#!/bin/sh\n"
+        f"printf '%s\\n' '{label}' >> '{marker}'\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+    return sha256_file(path)
+
+
+def gh_fixture_vars(
+    fixture_root: pathlib.Path,
+    *,
+    source: pathlib.Path,
+    digest: str,
+    replace: bool = False,
+    recover: bool = False,
+    prepare_directories: bool = True,
+    run_provision: bool = True,
+) -> dict[str, object]:
+    return {
+        "platform_verify_root": str(fixture_root / "srv" / "platform" / "verifier"),
+        "platform_verify_state_parent": str(fixture_root / "var" / "lib" / "personal-ai-platform"),
+        "platform_verify_policy_dir": str(fixture_root / "etc" / "personal-ai-platform" / "verifier"),
+        "platform_verify_gh": str(fixture_root / "srv" / "platform" / "verifier" / "gh" / "gh"),
+        "platform_verify_gh_pin": str(fixture_root / "etc" / "personal-ai-platform" / "verifier" / "gh.sha256"),
+        "platform_verify_revision": REVISION,
+        "platform_verify_source_root": str(ROOT),
+        "platform_verify_python": "/usr/bin/python3",
+        "platform_verify_activate": False,
+        "platform_verify_gh_qualify": True,
+        "platform_verify_gh_source": str(source),
+        "platform_verify_gh_approved_sha256": digest,
+        "platform_verify_gh_replace": replace,
+        "platform_verify_gh_recover": recover,
+        "platform_verify_gh_prepare_directories": prepare_directories,
+        "platform_verify_gh_run_provision": run_provision,
+        "platform_verify_gh_version": "synthetic",
+    }
+
+
+def apply_gh_tasks(
+    fixture_root: pathlib.Path,
+    values: dict[str, object],
+    *,
+    expect_success: bool,
+) -> tuple[subprocess.CompletedProcess[str], int | None]:
+    require_inside(fixture_root, fixture_root, "gh fixture root")
+    for key in (
+        "platform_verify_root",
+        "platform_verify_state_parent",
+        "platform_verify_policy_dir",
+        "platform_verify_gh",
+        "platform_verify_gh_pin",
+        "platform_verify_gh_source",
+    ):
+        require_inside(pathlib.Path(str(values[key])), fixture_root, key)
+    extra_handle = tempfile.NamedTemporaryFile("w", encoding="utf-8", prefix="platform-gh-vars-", suffix=".json", delete=False)
+    extra = pathlib.Path(extra_handle.name)
+    try:
+        extra_handle.write(json.dumps(values))
+        extra_handle.close()
+        env = os.environ.copy()
+        env["ANSIBLE_CONFIG"] = str(ANSIBLE_DIR / "ansible.cfg")
+        env["REVISION"] = REVISION
+        result = run(
+            ["ansible-playbook", "--become", "-e", f"@{extra}", GH_PLAYBOOK],
+            cwd=ANSIBLE_DIR,
+            env=env,
+            timeout=120,
+        )
+    finally:
+        extra.unlink(missing_ok=True)
+    output = (result.stdout or "") + (result.stderr or "")
+    if expect_success:
+        if result.returncode != 0:
+            fail(output.strip() or "GitHub CLI qualification playbook failed")
+        print(result.stdout.strip())
+        return result, parse_changed(result.stdout)
+    if result.returncode == 0:
+        fail("Unsafe GitHub CLI fixture was accepted")
+    print(output.strip())
+    return result, None
+
+
+def prepare_gh_fixture() -> tuple[pathlib.Path, dict[str, pathlib.Path]]:
+    opt = pathlib.Path("/opt")
+    if not opt.is_dir() or opt.is_symlink():
+        fail("Hosted runner /opt is missing or unsafe")
+    token = hashlib.sha256(os.urandom(16)).hexdigest()[:12]
+    fixture_root = opt / f"platform-e4c-gh-{token}"
+    created = sudo(["mkdir", "-m", "0755", str(fixture_root)])
+    if created.returncode != 0:
+        fail(created.stderr.strip() or "Unable to create GitHub CLI fixture")
+    owned = sudo(["chown", "root:root", str(fixture_root)])
+    if owned.returncode != 0:
+        fail(owned.stderr.strip() or "Unable to protect GitHub CLI fixture")
+    for path in (
+        fixture_root / "srv" / "platform",
+        fixture_root / "var" / "lib",
+        fixture_root / "etc" / "personal-ai-platform",
+    ):
+        created_parent = sudo(["mkdir", "-p", "-m", "0755", str(path)])
+        owned_parent = sudo(["chown", "-R", "root:root", str(path)])
+        if created_parent.returncode != 0 or owned_parent.returncode != 0:
+            fail(f"Unable to create GitHub CLI fixture parent {path}")
+    source_dir = fixture_root / "source"
+    marker_dir = fixture_root / "markers"
+    sibling = fixture_root / "sibling"
+    external = fixture_root / "external"
+    for path in (source_dir, marker_dir, sibling, external):
+        created_dir = sudo(["mkdir", "-m", "0755", str(path)])
+        owned_dir = sudo(["chown", "root:root", str(path)])
+        if created_dir.returncode != 0 or owned_dir.returncode != 0:
+            fail(f"Unable to create GitHub CLI fixture directory {path}")
+    source = source_dir / "gh"
+    replacement = source_dir / "gh-next"
+    marker = marker_dir / "invoked.txt"
+    sibling_file = sibling / "keep.txt"
+    external_target = external / "target"
+    sudo_python(
+        "\n".join(
+            [
+                "import os, pathlib",
+                f"source = pathlib.Path({str(source)!r})",
+                f"replacement = pathlib.Path({str(replacement)!r})",
+                f"marker = pathlib.Path({str(marker)!r})",
+                f"sibling = pathlib.Path({str(sibling_file)!r})",
+                f"external = pathlib.Path({str(external_target)!r})",
+                "source.write_text(\"#!/bin/sh\\nprintf '%s\\\\n' 'approved' >> '\" + str(marker) + \"'\\nexit 0\\n\", encoding='utf-8')",
+                "replacement.write_text(\"#!/bin/sh\\nprintf '%s\\\\n' 'replacement' >> '\" + str(marker) + \"'\\nexit 0\\n\", encoding='utf-8')",
+                "os.chmod(source, 0o755)",
+                "os.chmod(replacement, 0o755)",
+                "sibling.write_text('sibling-keep\\n', encoding='utf-8')",
+                "os.chmod(sibling, 0o644)",
+                "external.write_text('external-target\\n', encoding='utf-8')",
+                "os.chmod(external, 0o644)",
+                "marker.write_text('', encoding='utf-8')",
+                "os.chmod(marker, 0o666)",
+            ]
+        )
+    )
+    return fixture_root, {
+        "source": source,
+        "replacement": replacement,
+        "marker": marker,
+        "sibling": sibling_file,
+        "external": external_target,
+    }
+
+
+def invoke_as_service(executable: pathlib.Path, pin: pathlib.Path) -> subprocess.CompletedProcess[str]:
+    script = "\n".join(
+        [
+            "import pathlib, subprocess, sys",
+            "sys.path.insert(0, %r)" % str(ROOT / "ops"),
+            "import platform_gh_integrity",
+            "tool = platform_gh_integrity.require_protected_gh(%r, %r)" % (str(executable), str(pin)),
+            "completed = subprocess.run([tool], check=False)",
+            "raise SystemExit(completed.returncode)",
+        ]
+    )
+    return sudo(["-u", "platform-verify", "python3", "-c", script], timeout=30)
+
+
+def qualify_gh_integrity() -> None:
+    fixture_root, paths = prepare_gh_fixture()
+    try:
+        digest = sha256_file(paths["source"])
+        replacement_digest = sha256_file(paths["replacement"])
+        before_sibling = snapshot(paths["sibling"])
+        before_external = snapshot(paths["external"])
+        values = gh_fixture_vars(fixture_root, source=paths["source"], digest=digest)
+        first, first_changed = apply_gh_tasks(fixture_root, values, expect_success=True)
+        print(f"gh_provision_first_changed={first_changed}", flush=True)
+        if not first_changed:
+            fail("First GitHub CLI provisioning did not report required changes")
+        executable = pathlib.Path(str(values["platform_verify_gh"]))
+        pin = pathlib.Path(str(values["platform_verify_gh_pin"]))
+        exe_stat = snapshot_privileged(executable)
+        pin_stat = snapshot_privileged(pin)
+        print(f"gh_provision_executable={exe_stat}", flush=True)
+        print(f"gh_provision_pin={pin_stat}", flush=True)
+        if exe_stat["uid"] != 0 or exe_stat["gid"] != 0 or int(str(exe_stat["mode"]), 8) != 0o755:
+            fail(f"Provisioned GitHub CLI ownership or mode is unsafe: {exe_stat}")
+        if pin_stat["uid"] != 0 or pin_stat["gid"] != 0 or int(str(pin_stat["mode"]), 8) != 0o644:
+            fail(f"Provisioned GitHub CLI pin ownership or mode is unsafe: {pin_stat}")
+        invoked = invoke_as_service(executable, pin)
+        if invoked.returncode != 0:
+            fail(invoked.stderr.strip() or invoked.stdout.strip() or "Service identity could not execute the validated GitHub CLI")
+        if "approved" not in paths["marker"].read_text(encoding="utf-8"):
+            fail("Validated synthetic GitHub CLI was not invoked")
+        print("gh_service_identity_execute=passed")
+        for path, label in (
+            (executable, "executable"),
+            (pin, "pin"),
+            (executable.parent, "executable directory"),
+            (pin.parent, "pin directory"),
+        ):
+            writable = sudo(["-u", "platform-verify", "test", "-w", str(path)])
+            if writable.returncode == 0:
+                fail(f"Verification identity can modify the protected {label}")
+        print("gh_service_identity_write_denied=passed")
+        before_exe = snapshot_privileged(executable)
+        before_pin = snapshot_privileged(pin)
+        second, second_changed = apply_gh_tasks(
+            fixture_root,
+            gh_fixture_vars(
+                fixture_root,
+                source=paths["source"],
+                digest=digest,
+                prepare_directories=False,
+            ),
+            expect_success=True,
+        )
+        print(f"gh_provision_second_changed={second_changed}")
+        if second_changed != 0:
+            fail("Identical GitHub CLI reapplication was not idempotent")
+        require_unchanged(before_exe, snapshot_privileged(executable), "identical executable identity")
+        require_unchanged(before_pin, snapshot_privileged(pin), "identical pin identity")
+        print("gh_provision_idempotent=passed")
+
+        mutated = sudo(["cp", str(paths["replacement"]), str(executable)])
+        if mutated.returncode != 0:
+            fail(mutated.stderr.strip() or "Unable to mutate synthetic executable")
+        refused = invoke_as_service(executable, pin)
+        if refused.returncode == 0:
+            fail("Modified GitHub CLI executed after a previous successful validation")
+        print("gh_post_readiness_modification_blocked=passed")
+        restored = sudo(["cp", str(paths["source"]), str(executable)])
+        owned = sudo(["chown", "root:root", str(executable)])
+        chmodded = sudo(["chmod", "0755", str(executable)])
+        if restored.returncode != 0 or owned.returncode != 0 or chmodded.returncode != 0:
+            fail("Unable to restore the approved synthetic executable")
+
+        apply_gh_tasks(
+            fixture_root,
+            gh_fixture_vars(
+                fixture_root,
+                source=paths["replacement"],
+                digest=replacement_digest,
+                replace=True,
+                prepare_directories=False,
+            ),
+            expect_success=True,
+        )
+        replaced = invoke_as_service(executable, pin)
+        if replaced.returncode != 0 or "replacement" not in paths["marker"].read_text(encoding="utf-8"):
+            fail("Explicit synthetic GitHub CLI replacement failed")
+        print("gh_explicit_replacement=passed")
+
+        removed_pin = sudo(["rm", "-f", "--", str(pin)])
+        if removed_pin.returncode != 0:
+            fail("Unable to create interrupted pin state")
+        apply_gh_tasks(
+            fixture_root,
+            gh_fixture_vars(
+                fixture_root,
+                source=paths["replacement"],
+                digest=replacement_digest,
+                prepare_directories=False,
+            ),
+            expect_success=False,
+        )
+        blocked = invoke_as_service(executable, pin)
+        if blocked.returncode == 0:
+            fail("Interrupted GitHub CLI state executed")
+        print("gh_interrupted_state_blocked=passed")
+        apply_gh_tasks(
+            fixture_root,
+            gh_fixture_vars(
+                fixture_root,
+                source=paths["replacement"],
+                digest=replacement_digest,
+                recover=True,
+                prepare_directories=False,
+            ),
+            expect_success=True,
+        )
+        recovered = invoke_as_service(executable, pin)
+        if recovered.returncode != 0:
+            fail("Controlled GitHub CLI recovery failed")
+        print("gh_controlled_recovery=passed")
+
+        sudo(["rm", "-f", "--", str(executable)])
+        sudo(["ln", "-s", str(paths["external"]), str(executable)])
+        apply_gh_tasks(
+            fixture_root,
+            gh_fixture_vars(
+                fixture_root,
+                source=paths["replacement"],
+                digest=replacement_digest,
+                prepare_directories=False,
+            ),
+            expect_success=False,
+        )
+        require_unchanged(before_external, snapshot(paths["external"]), "external symlink target")
+        print("gh_executable_symlink_rejected=passed")
+        sudo(["rm", "-f", "--", str(executable)])
+        sudo(["cp", str(paths["replacement"]), str(executable)])
+        sudo(["chown", "root:root", str(executable)])
+        sudo(["chmod", "0755", str(executable)])
+
+        sudo(["rm", "-f", "--", str(pin)])
+        sudo(["ln", "-s", str(paths["external"]), str(pin)])
+        rejected_pin = invoke_as_service(executable, pin)
+        if rejected_pin.returncode == 0:
+            fail("Pin symlink was accepted")
+        require_unchanged(before_external, snapshot(paths["external"]), "external pin symlink target")
+        print("gh_pin_symlink_rejected=passed")
+        sudo(["rm", "-f", "--", str(pin)])
+        apply_gh_tasks(
+            fixture_root,
+            gh_fixture_vars(
+                fixture_root,
+                source=paths["replacement"],
+                digest=replacement_digest,
+                recover=True,
+                prepare_directories=False,
+            ),
+            expect_success=True,
+        )
+
+        sudo(["chown", "platform-verify:platform-verify", str(executable)])
+        unsafe_owner = invoke_as_service(executable, pin)
+        if unsafe_owner.returncode == 0:
+            fail("Unexpected GitHub CLI ownership was accepted")
+        print("gh_unsafe_ownership_rejected=passed")
+        sudo(["chown", "root:root", str(executable)])
+        sudo(["chmod", "0755", str(executable)])
+
+        require_unchanged(before_sibling, snapshot(paths["sibling"]), "sibling resource")
+        require_unchanged(before_external, snapshot(paths["external"]), "external resource")
+        print("gh_sibling_preservation=passed")
+        print("native_gh_integrity_qualification=passed")
+    finally:
+        cleanup_opt_fixture(fixture_root)
+    print("gh_fixture_cleanup=passed")
+
+
 def main() -> int:
     if os.name == "nt":
         fail("Native infrastructure qualification requires Linux")
@@ -723,6 +1082,7 @@ def main() -> int:
         qualify_units(defaults, fixture_root)
         qualify_python_layout(fixture_root)
     qualify_filesystem()
+    qualify_gh_integrity()
     print("native_infrastructure_qualification=passed")
     return 0
 

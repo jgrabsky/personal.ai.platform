@@ -93,6 +93,8 @@ class CiContractTest(unittest.TestCase):
         self.assertIn("python tests/run_infra.py", text)
         self.assertIn("qualify-verification-filesystem.yml", (ROOT / "tests" / "run_infra.py").read_text(encoding="utf-8"))
         self.assertIn("native_ansible_filesystem_qualification=passed", (ROOT / "tests" / "run_infra.py").read_text(encoding="utf-8"))
+        self.assertIn("qualify-verification-gh.yml", (ROOT / "tests" / "run_infra.py").read_text(encoding="utf-8"))
+        self.assertIn("native_gh_integrity_qualification=passed", (ROOT / "tests" / "run_infra.py").read_text(encoding="utf-8"))
         self.assertIn("persist-credentials: false", text)
         self.assertIn("fetch-depth: 0", text)
         self.assertIn("python tests/run_offline.py", text)
