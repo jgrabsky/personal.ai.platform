@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import hashlib
+import io
+import json
 import os
 import pathlib
 import stat
@@ -11,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from datetime import datetime, timezone
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -202,7 +205,7 @@ class OperationalEnforcementTest(unittest.TestCase):
                         ]
                     )
                     try:
-                        platform_gh_integrity.require_protected_gh(args.gh, args.gh_pin)
+                        platform_gh_integrity.require_operational_gh(args.gh, args.gh_pin)
                     except platform_gh_integrity.GhIntegrityError as exc:
                         raise platform_controller.ControllerError(str(exc)) from exc
                 self.assertFalse(marker.exists())
@@ -219,8 +222,153 @@ class OperationalEnforcementTest(unittest.TestCase):
         verify = (ROOT / "ops" / "platform_verify.py").read_text(encoding="utf-8")
         self.assertNotIn("--gh-sha256", verify)
         controller = (ROOT / "ops" / "platform_controller.py").read_text(encoding="utf-8")
-        self.assertIn("require_protected_gh", controller)
+        self.assertIn("require_operational_gh", controller)
         self.assertIn("require_integrity=require_integrity", controller)
+        verify = (ROOT / "ops" / "platform_verify.py").read_text(encoding="utf-8")
+        self.assertIn("require_authorized_operational_locations", verify)
+
+
+class OperationalLocationTest(unittest.TestCase):
+    def test_operational_selection_requires_authorized_locations(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="platform-gh-location-") as raw:
+            root = pathlib.Path(raw)
+            marker = root / "invoked.txt"
+            approved_gh = root / "approved-gh"
+            approved_pin = root / "approved.sha256"
+            alt_gh = root / "alt-gh"
+            alt_pin = root / "alt.sha256"
+            approved_gh.write_bytes(b"synthetic-approved-gh")
+            alt_gh.write_text("#!/bin/sh\necho invoked > '" + str(marker) + "'\n", encoding="utf-8")
+            if os.name != "nt":
+                approved_gh.chmod(0o755)
+                alt_gh.chmod(0o755)
+            _write_pin(approved_pin, _sha256(approved_gh))
+            _write_pin(alt_pin, _sha256(alt_gh))
+            matched_alt = platform_gh_integrity.evaluate_gh_integrity(alt_gh, alt_pin)
+            if os.name == "nt":
+                self.assertTrue(matched_alt["ready"], matched_alt)
+            with self.assertRaises(platform_gh_integrity.GhIntegrityError) as raised:
+                platform_gh_integrity.require_operational_gh(alt_gh, alt_pin)
+            self.assertIn("authorized locations", str(raised.exception))
+            with self.assertRaises(platform_gh_integrity.GhIntegrityError):
+                platform_gh_integrity.require_operational_gh(alt_gh, approved_pin)
+            with self.assertRaises(platform_gh_integrity.GhIntegrityError):
+                platform_gh_integrity.require_operational_gh(approved_gh, alt_pin)
+            with self.assertRaises(platform_gh_integrity.GhIntegrityError):
+                platform_gh_integrity.require_operational_gh(
+                    platform_gh_integrity.OPERATIONAL_GH,
+                    alt_pin,
+                )
+            parser = platform_controller.build_parser()
+            args = parser.parse_args(
+                [
+                    "--work-dir",
+                    str(root / "work"),
+                    "--state-file",
+                    str(root / "state.json"),
+                    "--trust-dir",
+                    str(root / "trust"),
+                    "--allowed-signers",
+                    str(root / "allowed"),
+                    "--signer-identity",
+                    "platform-test-signer",
+                    "--operational",
+                    "--gh",
+                    str(alt_gh),
+                    "--gh-pin",
+                    str(alt_pin),
+                ]
+            )
+            with self.assertRaises(platform_controller.ControllerError) as raised:
+                try:
+                    platform_gh_integrity.require_operational_gh(args.gh, args.gh_pin)
+                except platform_gh_integrity.GhIntegrityError as exc:
+                    raise platform_controller.ControllerError(str(exc)) from exc
+            self.assertIn("authorized locations", str(raised.exception))
+            self.assertFalse(marker.exists())
+            original = os.environ.get("PATH", "")
+            os.environ["PATH"] = str(root) + os.pathsep + original
+            try:
+                self.assertEqual(platform_provenance.resolve_gh(str(alt_gh)), str(alt_gh))
+            finally:
+                os.environ["PATH"] = original
+
+    def test_readiness_cli_rejects_alternative_locations(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="platform-gh-ready-loc-") as raw:
+            root = pathlib.Path(raw)
+            gh = root / "gh"
+            pin = root / "gh.sha256"
+            gh.write_bytes(b"synthetic-gh")
+            _write_pin(pin, _sha256(gh))
+            buffer_args = [
+                "--source-root",
+                str(root),
+                "--python-executable",
+                sys.executable,
+                "--gh",
+                str(gh),
+                "--gh-pin",
+                str(pin),
+                "--allowed-signers",
+                str(root / "allowed"),
+                "--signer-identity-file",
+                str(root / "identity"),
+                "--state-file",
+                str(root / "state.json"),
+                "--trust-dir",
+                str(root),
+                "--work-dir",
+                str(root),
+            ]
+            captured = io.StringIO()
+            with redirect_stdout(captured):
+                code = platform_verify.main(buffer_args)
+            payload = json.loads(captured.getvalue())
+            self.assertEqual(code, 2)
+            self.assertFalse(payload["ready"])
+            self.assertTrue(any("authorized locations" in item for item in payload["reasons"]))
+
+
+class ReplacementMatrixTest(unittest.TestCase):
+    def test_six_state_executable_pin_matrix(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="platform-gh-matrix-") as raw:
+            root = pathlib.Path(raw)
+            marker = root / "invoked.txt"
+            executable = root / "gh"
+            pin = root / "gh.sha256"
+            executable.write_bytes(b"executable-A")
+            digest_a = _sha256(executable)
+            digest_b = hashlib.sha256(b"executable-B").hexdigest()
+            _write_pin(pin, digest_a)
+            first = platform_gh_integrity.evaluate_gh_integrity(executable, pin)
+            if os.name == "nt":
+                self.assertTrue(first["ready"], first)
+            executable.write_bytes(b"executable-B")
+            policy = _policy(executable, pin, marker)
+            rejected = platform_gh_integrity.evaluate_gh_integrity(executable, pin)
+            self.assertFalse(rejected["ready"])
+            with self.assertRaises(platform_provenance.ProvenanceError):
+                platform_provenance.fetch_trusted_root(root / "trusted_root.jsonl", policy)
+            self.assertFalse(marker.exists())
+            executable.write_bytes(b"executable-A")
+            _write_pin(pin, digest_b)
+            rejected = platform_gh_integrity.evaluate_gh_integrity(executable, pin)
+            self.assertFalse(rejected["ready"])
+            executable.write_bytes(b"executable-B")
+            pin.unlink()
+            rejected = platform_gh_integrity.evaluate_gh_integrity(executable, pin)
+            self.assertFalse(rejected["ready"])
+            executable.unlink()
+            _write_pin(pin, digest_a)
+            rejected = platform_gh_integrity.evaluate_gh_integrity(executable, pin)
+            self.assertFalse(rejected["ready"])
+            executable.write_bytes(b"executable-B")
+            _write_pin(pin, digest_b)
+            last = platform_gh_integrity.evaluate_gh_integrity(executable, pin)
+            if os.name == "nt":
+                self.assertTrue(last["ready"], last)
+            elif first.get("ready"):
+                self.assertTrue(last["ready"], last)
 
 
 class ReadinessSeparationTest(unittest.TestCase):

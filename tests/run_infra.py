@@ -947,6 +947,22 @@ def qualify_gh_integrity() -> None:
         if "approved" not in paths["marker"].read_text(encoding="utf-8"):
             fail("Validated synthetic GitHub CLI was not invoked")
         print("gh_service_identity_execute=passed")
+        location_script = "\n".join(
+            [
+                "import sys",
+                "sys.path.insert(0, %r)" % str(fixture_root / "ops"),
+                "import platform_gh_integrity",
+                "try:",
+                "    platform_gh_integrity.require_operational_gh(%r, %r)" % (str(executable), str(pin)),
+                "except platform_gh_integrity.GhIntegrityError as exc:",
+                "    raise SystemExit(0 if 'authorized locations' in str(exc) else 2)",
+                "raise SystemExit(3)",
+            ]
+        )
+        location_locked = sudo(["-u", "platform-verify", "python3", "-I", "-c", location_script], timeout=30)
+        if location_locked.returncode != 0:
+            fail("Operational GitHub CLI selection accepted fixture locations")
+        print("gh_operational_location_lock=passed")
         for path, label in (
             (executable, "executable"),
             (pin, "pin"),
@@ -983,6 +999,101 @@ def qualify_gh_integrity() -> None:
         if refused.returncode == 0:
             fail("Modified GitHub CLI executed after a previous successful validation")
         print("gh_post_readiness_modification_blocked=passed")
+        marker_before = paths["marker"].read_text(encoding="utf-8")
+        apply_gh_tasks(
+            fixture_root,
+            gh_fixture_vars(
+                fixture_root,
+                source=paths["replacement"],
+                digest=replacement_digest,
+                prepare_directories=False,
+            ),
+            expect_success=False,
+        )
+        print("gh_interrupted_replacement_reapply_blocked=passed")
+        apply_gh_tasks(
+            fixture_root,
+            gh_fixture_vars(
+                fixture_root,
+                source=paths["replacement"],
+                digest=replacement_digest,
+                recover=True,
+                prepare_directories=False,
+            ),
+            expect_success=True,
+        )
+        recovered_replacement = invoke_as_service(executable, pin, fixture_root / "ops")
+        if recovered_replacement.returncode != 0 or "replacement" not in paths["marker"].read_text(encoding="utf-8"):
+            fail("Interrupted replacement recovery did not restore a matching executable and pin")
+        print("gh_interrupted_replacement_recovery=passed")
+        _recovered_again, recovered_changed = apply_gh_tasks(
+            fixture_root,
+            gh_fixture_vars(
+                fixture_root,
+                source=paths["replacement"],
+                digest=replacement_digest,
+                prepare_directories=False,
+            ),
+            expect_success=True,
+        )
+        print(f"gh_interrupted_replacement_second_changed={recovered_changed}")
+        if recovered_changed != 0:
+            fail("Identical GitHub CLI reapplication after recovery was not idempotent")
+        print("gh_interrupted_replacement_idempotent=passed")
+        restored = sudo(["cp", str(paths["source"]), str(executable)])
+        owned = sudo(["chown", "root:root", str(executable)])
+        chmodded = sudo(["chmod", "0755", str(executable)])
+        sudo_python(
+            "\n".join(
+                [
+                    "import os, pathlib",
+                    f"pin = pathlib.Path({str(pin)!r})",
+                    f"digest = {digest!r}",
+                    "pin.write_bytes((digest + '\\n').encode('ascii'))",
+                    "os.chown(pin, 0, 0)",
+                    "os.chmod(pin, 0o644)",
+                ]
+            )
+        )
+        if restored.returncode != 0 or owned.returncode != 0 or chmodded.returncode != 0:
+            fail("Unable to restore the approved synthetic executable")
+        sudo_python(
+            "\n".join(
+                [
+                    "import os, pathlib",
+                    f"pin = pathlib.Path({str(pin)!r})",
+                    f"digest = {replacement_digest!r}",
+                    "pin.write_bytes((digest + '\\n').encode('ascii'))",
+                    "os.chown(pin, 0, 0)",
+                    "os.chmod(pin, 0o644)",
+                ]
+            )
+        )
+        mismatched_pin = invoke_as_service(executable, pin, fixture_root / "ops")
+        if mismatched_pin.returncode == 0:
+            fail("Approved executable with an alternative pin executed")
+        if paths["marker"].read_text(encoding="utf-8") != marker_before + "replacement\n":
+            fail("Mismatched pin invoked an unexpected synthetic executable")
+        print("gh_stale_or_alternative_pin_blocked=passed")
+        sudo_python(
+            "\n".join(
+                [
+                    "import os, pathlib",
+                    f"pin = pathlib.Path({str(pin)!r})",
+                    f"digest = {digest!r}",
+                    "pin.write_bytes((digest + '\\n').encode('ascii'))",
+                    "os.chown(pin, 0, 0)",
+                    "os.chmod(pin, 0o644)",
+                ]
+            )
+        )
+        removed_exe = sudo(["rm", "-f", "--", str(executable)])
+        if removed_exe.returncode != 0:
+            fail("Unable to create a missing-executable state")
+        missing_exe = invoke_as_service(executable, pin, fixture_root / "ops")
+        if missing_exe.returncode == 0:
+            fail("Missing executable with an existing pin executed")
+        print("gh_missing_executable_blocked=passed")
         restored = sudo(["cp", str(paths["source"]), str(executable)])
         owned = sudo(["chown", "root:root", str(executable)])
         chmodded = sudo(["chmod", "0755", str(executable)])
