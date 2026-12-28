@@ -1528,7 +1528,7 @@ def qualify_trust_bootstrap() -> None:
             ),
             "platform_verify_gh": str(fixture_root / "gh" / "gh"),
             "platform_verify_python": "/usr/bin/python3",
-            "platform_verify_source_root": str(ROOT),
+            "platform_verify_source_root": str(fixture_root),
             "platform_verify_timedatectl": "/usr/bin/timedatectl",
             "platform_verify_activate": False,
             "platform_verify_trust_qualify": True,
