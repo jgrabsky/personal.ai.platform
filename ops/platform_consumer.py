@@ -20,7 +20,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping, Protocol
 
@@ -625,28 +625,15 @@ def verify_published_release(
     bundle = staging_dir / approval["bundle_filename"]
     manifest = staging_dir / approval["manifest_filename"]
     attestation = staging_dir / approval["attestation_filename"]
-    bound_policy = platform_provenance.LiveProvenancePolicy(
-        gh_executable=provenance_policy.gh_executable,
+    bound_policy = replace(
+        provenance_policy,
         source_commit=str(approval["source_commit"]),
         source_tree=str(approval["source_tree"]),
         clock=clock,
-        repository=provenance_policy.repository,
-        repository_id=provenance_policy.repository_id,
-        signer_workflow=provenance_policy.signer_workflow,
-        workflow_path=provenance_policy.workflow_path,
-        source_ref=provenance_policy.source_ref,
-        event_name=provenance_policy.event_name,
         workflow_run_id=str(approval["workflow_run_id"]),
         workflow_run_attempt=str(approval["workflow_run_attempt"]),
-        require_github_hosted_runner=provenance_policy.require_github_hosted_runner,
         portable_bundle_path=attestation,
-        trusted_root_path=provenance_policy.trusted_root_path,
-        trusted_root_retrieved_at=provenance_policy.trusted_root_retrieved_at,
-        max_trusted_root_age=provenance_policy.max_trusted_root_age,
         credential_free=True,
-        isolated_gh_config_dir=provenance_policy.isolated_gh_config_dir,
-        timeout_s=provenance_policy.timeout_s,
-        runner=provenance_policy.runner,
     )
     verifier = provenance_verifier or platform_authorization.verify_live_github_provenance
     provenance = verifier(bundle, manifest, attestation, bound_policy)

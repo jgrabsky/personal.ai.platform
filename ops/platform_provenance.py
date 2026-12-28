@@ -75,6 +75,8 @@ class LiveProvenancePolicy:
     isolated_gh_config_dir: pathlib.Path | None = None
     timeout_s: float = DEFAULT_GH_TIMEOUT_S
     runner: Runner | None = None
+    require_integrity: bool = False
+    gh_pin: str | None = None
 
 
 def resolve_gh(explicit: str | None = None) -> str:
@@ -85,6 +87,20 @@ def resolve_gh(explicit: str | None = None) -> str:
     if not path.is_file():
         raise ProvenanceError("Verification tool is unavailable")
     return str(path)
+
+
+def resolve_policy_gh(policy: LiveProvenancePolicy) -> str:
+    if policy.require_integrity:
+        import platform_gh_integrity
+
+        try:
+            return platform_gh_integrity.require_protected_gh(
+                policy.gh_executable,
+                policy.gh_pin or str(platform_gh_integrity.OPERATIONAL_PIN),
+            )
+        except platform_gh_integrity.GhIntegrityError as exc:
+            raise ProvenanceError(str(exc)) from exc
+    return resolve_gh(policy.gh_executable)
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -123,6 +139,10 @@ def _run_gh(
     policy: LiveProvenancePolicy,
 ) -> subprocess.CompletedProcess[bytes]:
     runner = policy.runner or subprocess.run
+    if policy.require_integrity:
+        tool = resolve_policy_gh(policy)
+        if not argv or argv[0] != tool:
+            argv = [tool, *argv[1:]]
     try:
         return runner(
             argv,
@@ -176,7 +196,7 @@ def fetch_trusted_root(
     destination: pathlib.Path,
     policy: LiveProvenancePolicy,
 ) -> datetime:
-    tool = resolve_gh(policy.gh_executable)
+    tool = resolve_policy_gh(policy)
     result = _run_gh([tool, "attestation", "trusted-root"], policy=policy)
     if result.returncode != 0:
         raise ProvenanceError("Trusted root refresh is unavailable")
@@ -388,7 +408,7 @@ def _verify_subject(
     artifact_path: pathlib.Path,
     policy: LiveProvenancePolicy,
 ) -> dict[str, Any]:
-    tool = resolve_gh(policy.gh_executable)
+    tool = resolve_policy_gh(policy)
     argv = [
         tool,
         "attestation",

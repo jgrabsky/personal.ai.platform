@@ -11,8 +11,8 @@
       - "{{ platform_verify_root }}/venv/bin/python"
       - --gh
       - "{{ platform_verify_gh }}"
-      - --gh-sha256
-      - "{{ platform_verify_gh_sha256 }}"
+      - --gh-pin
+      - "{{ platform_verify_gh_pin }}"
       - --ssh-keygen
       - "{{ platform_verify_ssh_keygen }}"
       - --timedatectl

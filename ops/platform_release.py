@@ -25,6 +25,8 @@ OPS_DIR = pathlib.Path(__file__).resolve().parent
 if str(OPS_DIR) not in sys.path:
     sys.path.insert(0, str(OPS_DIR))
 
+from dataclasses import replace
+
 import platform_authorization
 import platform_candidate
 import platform_promotion
@@ -638,14 +640,9 @@ def inspect_live_candidate(
         )
         if provenance_verifier is None:
             cache = platform_provenance.evaluate_trusted_root_cache(work_dir / "trust", policy)
-            policy = platform_provenance.LiveProvenancePolicy(
-                gh_executable=policy.gh_executable,
-                source_commit=policy.source_commit,
-                source_tree=policy.source_tree,
+            policy = replace(
+                policy,
                 clock=clock,
-                workflow_run_id=policy.workflow_run_id,
-                workflow_run_attempt=policy.workflow_run_attempt,
-                portable_bundle_path=candidate["attestation_path"],
                 trusted_root_path=cache["path"],
                 trusted_root_retrieved_at=cache["retrieved_at"],
             )

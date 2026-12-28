@@ -12,7 +12,7 @@ import argparse
 import json
 import pathlib
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping
 
@@ -23,6 +23,7 @@ if str(OPS_DIR) not in sys.path:
 import platform_authorization
 import platform_candidate
 import platform_consumer
+import platform_gh_integrity
 import platform_promotion
 import platform_provenance
 import platform_release
@@ -496,28 +497,15 @@ def revalidate_staged_material(
     bundle = staging_dir / str(approval["bundle_filename"])
     manifest = staging_dir / str(approval["manifest_filename"])
     attestation = staging_dir / str(approval["attestation_filename"])
-    bound_policy = platform_provenance.LiveProvenancePolicy(
-        gh_executable=provenance_policy.gh_executable,
+    bound_policy = replace(
+        provenance_policy,
         source_commit=str(approval["source_commit"]),
         source_tree=str(approval["source_tree"]),
         clock=clock,
-        repository=provenance_policy.repository,
-        repository_id=provenance_policy.repository_id,
-        signer_workflow=provenance_policy.signer_workflow,
-        workflow_path=provenance_policy.workflow_path,
-        source_ref=provenance_policy.source_ref,
-        event_name=provenance_policy.event_name,
         workflow_run_id=str(approval["workflow_run_id"]),
         workflow_run_attempt=str(approval["workflow_run_attempt"]),
-        require_github_hosted_runner=provenance_policy.require_github_hosted_runner,
         portable_bundle_path=attestation,
-        trusted_root_path=provenance_policy.trusted_root_path,
-        trusted_root_retrieved_at=provenance_policy.trusted_root_retrieved_at,
-        max_trusted_root_age=provenance_policy.max_trusted_root_age,
         credential_free=True,
-        isolated_gh_config_dir=provenance_policy.isolated_gh_config_dir,
-        timeout_s=provenance_policy.timeout_s,
-        runner=provenance_policy.runner,
     )
     verifier = provenance_verifier or platform_authorization.verify_live_github_provenance
     provenance = verifier(bundle, manifest, attestation, bound_policy)
@@ -656,28 +644,12 @@ def run_verification_cycle(
                 clock=clock,
             )
 
-        bound_provenance = platform_provenance.LiveProvenancePolicy(
-            gh_executable=provenance_policy.gh_executable,
-            source_commit=provenance_policy.source_commit,
-            source_tree=provenance_policy.source_tree,
+        bound_provenance = replace(
+            provenance_policy,
             clock=clock,
-            repository=provenance_policy.repository,
-            repository_id=provenance_policy.repository_id,
-            signer_workflow=provenance_policy.signer_workflow,
-            workflow_path=provenance_policy.workflow_path,
-            source_ref=provenance_policy.source_ref,
-            event_name=provenance_policy.event_name,
-            workflow_run_id=provenance_policy.workflow_run_id,
-            workflow_run_attempt=provenance_policy.workflow_run_attempt,
-            require_github_hosted_runner=provenance_policy.require_github_hosted_runner,
-            portable_bundle_path=provenance_policy.portable_bundle_path,
             trusted_root_path=trust_dir / "trusted_root.jsonl",
-            trusted_root_retrieved_at=provenance_policy.trusted_root_retrieved_at,
-            max_trusted_root_age=provenance_policy.max_trusted_root_age,
             credential_free=True,
             isolated_gh_config_dir=provenance_policy.isolated_gh_config_dir or (work_dir / "gh-config"),
-            timeout_s=provenance_policy.timeout_s,
-            runner=provenance_policy.runner,
         )
         pathlib.Path(bound_provenance.isolated_gh_config_dir).mkdir(parents=True, exist_ok=True)
         try:
@@ -690,24 +662,12 @@ def run_verification_cycle(
                 clock=clock,
                 request_count=counted(),
             )
-        bound_provenance = platform_provenance.LiveProvenancePolicy(
-            gh_executable=bound_provenance.gh_executable,
-            source_commit=bound_provenance.source_commit,
-            source_tree=bound_provenance.source_tree,
+        bound_provenance = replace(
+            bound_provenance,
             clock=clock,
-            repository=bound_provenance.repository,
-            repository_id=bound_provenance.repository_id,
-            signer_workflow=bound_provenance.signer_workflow,
-            workflow_path=bound_provenance.workflow_path,
-            source_ref=bound_provenance.source_ref,
-            event_name=bound_provenance.event_name,
-            require_github_hosted_runner=bound_provenance.require_github_hosted_runner,
             trusted_root_path=pathlib.Path(roots["path"]),
             trusted_root_retrieved_at=roots["retrieved_at"],
             credential_free=True,
-            isolated_gh_config_dir=bound_provenance.isolated_gh_config_dir,
-            timeout_s=bound_provenance.timeout_s,
-            runner=bound_provenance.runner,
         )
 
         revalidated = None
@@ -962,6 +922,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--signer-identity-file")
     parser.add_argument("--revoked-signers")
     parser.add_argument("--gh")
+    parser.add_argument("--gh-pin")
     parser.add_argument("--ssh-keygen")
     parser.add_argument("--clock-status", choices=CLOCK_STATUSES)
     parser.add_argument("--observe-clock", action="store_true")
@@ -1046,13 +1007,25 @@ def main(argv: list[str] | None = None) -> int:
             revoked_signers_path=pathlib.Path(args.revoked_signers) if args.revoked_signers else None,
             ssh_keygen=platform_authorization.resolve_ssh_keygen(args.ssh_keygen),
         )
+        require_integrity = bool(args.operational)
+        gh_pin = None
+        if require_integrity:
+            gh_pin = args.gh_pin or str(platform_gh_integrity.OPERATIONAL_PIN)
+            try:
+                gh_executable = platform_gh_integrity.require_operational_gh(args.gh, gh_pin)
+            except platform_gh_integrity.GhIntegrityError as exc:
+                raise ControllerError(str(exc)) from exc
+        else:
+            gh_executable = platform_provenance.resolve_gh(args.gh)
         provenance = platform_provenance.LiveProvenancePolicy(
-            gh_executable=platform_provenance.resolve_gh(args.gh),
+            gh_executable=gh_executable,
             source_commit="0" * 40,
             source_tree="0" * 40,
             clock=platform_authorization.TrustedClock(now=datetime.now(timezone.utc), reliable=False),
             credential_free=True,
             isolated_gh_config_dir=pathlib.Path(args.work_dir) / "gh-config",
+            require_integrity=require_integrity,
+            gh_pin=gh_pin,
         )
         result = run_verification_cycle(
             transport=platform_consumer.AnonymousGitHubTransport(),
@@ -1071,6 +1044,7 @@ def main(argv: list[str] | None = None) -> int:
         platform_promotion.PromotionError,
         platform_provenance.ProvenanceError,
         platform_candidate.CandidateError,
+        platform_gh_integrity.GhIntegrityError,
         OSError,
     ) as exc:
         result = _result(

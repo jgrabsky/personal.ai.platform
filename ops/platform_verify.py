@@ -25,6 +25,7 @@ if str(OPS_DIR) not in sys.path:
     sys.path.insert(0, str(OPS_DIR))
 
 import platform_authorization
+import platform_gh_integrity
 import platform_release
 
 
@@ -34,6 +35,7 @@ VERIFIER_MODULES = (
     "platform_clock.py",
     "platform_consumer.py",
     "platform_controller.py",
+    "platform_gh_integrity.py",
     "platform_lock.py",
     "platform_promotion.py",
     "platform_provenance.py",
@@ -272,7 +274,7 @@ def evaluate_readiness(config: Mapping[str, Any]) -> dict[str, Any]:
     state_file = pathlib.Path(str(config["state_file"]))
     trust_dir = pathlib.Path(str(config["trust_dir"]))
     work_dir = pathlib.Path(str(config["work_dir"]))
-    expected_gh_sha256 = str(config.get("gh_sha256") or "").strip().lower()
+    gh_pin = pathlib.Path(str(config.get("gh_pin") or platform_gh_integrity.OPERATIONAL_PIN))
 
     installation_reasons: list[str] = []
     source_dir = _require_directory(
@@ -307,25 +309,10 @@ def evaluate_readiness(config: Mapping[str, Any]) -> dict[str, Any]:
     installation_ready = not installation_reasons
     reasons.extend(installation_reasons)
 
-    gh_ready = _require_executable(gh_executable, "Official GitHub CLI", reasons)
-    gh_target = gh_executable.resolve() if gh_ready and gh_executable.exists() else gh_executable
-    if gh_ready:
-        if os.name != "nt":
-            gh_mode = _mode(gh_target)
-            if gh_mode is not None and gh_mode & 0o022:
-                reasons.append("Official GitHub CLI is writable by group or other")
-                gh_ready = False
-        if not expected_gh_sha256:
-            reasons.append("Official GitHub CLI integrity pin is missing")
-            gh_ready = False
-        elif len(expected_gh_sha256) != 64 or any(ch not in "0123456789abcdef" for ch in expected_gh_sha256):
-            reasons.append("Official GitHub CLI integrity pin is invalid")
-            gh_ready = False
-        else:
-            digest = platform_authorization.sha256_file(gh_target)
-            if digest != expected_gh_sha256:
-                reasons.append("Official GitHub CLI integrity does not match the approved pin")
-                gh_ready = False
+    gh_integrity = platform_gh_integrity.evaluate_gh_integrity(gh_executable, gh_pin)
+    gh_ready = bool(gh_integrity.get("ready"))
+    if not gh_ready:
+        reasons.extend(str(item) for item in gh_integrity.get("reasons") or ["Official GitHub CLI integrity is incomplete"])
 
     policy_ready = True
     if not _require_regular_file(allowed_signers, "Allowed signers policy", reasons):
@@ -569,7 +556,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--source-root", required=True)
     parser.add_argument("--python-executable")
     parser.add_argument("--gh")
-    parser.add_argument("--gh-sha256", default="")
+    parser.add_argument("--gh-pin", default=str(platform_gh_integrity.OPERATIONAL_PIN))
     parser.add_argument("--ssh-keygen", default="/usr/bin/ssh-keygen")
     parser.add_argument("--timedatectl", default="/usr/bin/timedatectl")
     parser.add_argument("--allowed-signers")
@@ -640,7 +627,7 @@ def main(argv: list[str] | None = None) -> int:
             "source_root": args.source_root,
             "python_executable": args.python_executable,
             "gh_executable": args.gh,
-            "gh_sha256": args.gh_sha256,
+            "gh_pin": args.gh_pin,
             "ssh_keygen": args.ssh_keygen,
             "timedatectl": args.timedatectl,
             "allowed_signers": args.allowed_signers,
@@ -651,6 +638,14 @@ def main(argv: list[str] | None = None) -> int:
             "work_dir": args.work_dir,
         }
     )
+    try:
+        platform_gh_integrity.require_authorized_operational_locations(args.gh, args.gh_pin)
+    except platform_gh_integrity.GhIntegrityError as exc:
+        reasons = [platform_gh_integrity.sanitize_reason(str(exc))]
+        reasons.extend(str(item) for item in result.get("reasons") or [])
+        result = dict(result)
+        result["ready"] = False
+        result["reasons"] = reasons
     print(json.dumps(result, sort_keys=True, separators=(",", ":")))
     return 0 if result["ready"] else 2
 
