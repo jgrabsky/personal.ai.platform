@@ -1,0 +1,22 @@
+---
+- name: Qualify protected GitHub CLI provisioning against a disposable fixture
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: true
+  vars:
+    ansible_become: true
+    platform_verify_activate: false
+    platform_verify_gh_qualify: true
+  tasks:
+    - name: Apply shared verifier directory tasks
+      ansible.builtin.import_role:
+        name: platform_verify
+        tasks_from: directories.yml
+      when: platform_verify_gh_prepare_directories | default(true) | bool
+
+    - name: Apply shared GitHub CLI provisioning tasks
+      ansible.builtin.import_role:
+        name: platform_verify
+        tasks_from: provision_gh.yml
+      when: platform_verify_gh_run_provision | default(true) | bool
