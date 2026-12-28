@@ -29,9 +29,13 @@ PLAYBOOKS = (
     "playbooks/activate-verification.yml",
     "playbooks/disable-verification.yml",
     "playbooks/provision-verification-gh.yml",
+    "playbooks/provision-verification-signer-policy.yml",
+    "playbooks/acquire-verification-trust-roots.yml",
 )
 FILESYSTEM_PLAYBOOK = "playbooks/qualify-verification-filesystem.yml"
 GH_PLAYBOOK = "playbooks/qualify-verification-gh.yml"
+SIGNER_PLAYBOOK = "playbooks/qualify-verification-signer-policy.yml"
+TRUST_PLAYBOOK = "playbooks/qualify-verification-trust-roots.yml"
 FORBIDDEN_MUTABLE_PREFIXES = (
     "/usr",
     "/bin",
@@ -121,7 +125,7 @@ def qualify_ansible() -> None:
     env = os.environ.copy()
     env["ANSIBLE_CONFIG"] = str(ANSIBLE_DIR / "ansible.cfg")
     env["REVISION"] = "a" * 40
-    for playbook in (*PLAYBOOKS, FILESYSTEM_PLAYBOOK, GH_PLAYBOOK):
+    for playbook in (*PLAYBOOKS, FILESYSTEM_PLAYBOOK, GH_PLAYBOOK, SIGNER_PLAYBOOK, TRUST_PLAYBOOK):
         result = run(
             ["ansible-playbook", "--syntax-check", playbook],
             cwd=ANSIBLE_DIR,
@@ -141,6 +145,12 @@ def qualify_ansible() -> None:
     manage = (ANSIBLE_DIR / "playbooks" / "manage-platform.yml").read_text(encoding="utf-8")
     if "provision-verification-gh.yml" in manage or "provision_gh.yml" in manage:
         fail("Ordinary deployment unexpectedly provisions GitHub CLI")
+    if "provision-verification-signer-policy.yml" in install or "provision_signer_policy.yml" in install:
+        fail("Installation playbook unexpectedly provisions signer policy")
+    if "acquire-verification-trust-roots.yml" in install:
+        fail("Installation playbook unexpectedly acquires trust roots")
+    if "provision-verification-signer-policy.yml" in manage or "acquire-verification-trust-roots.yml" in manage:
+        fail("Ordinary deployment unexpectedly provisions signer policy or trust roots")
     disable = (ANSIBLE_DIR / "roles" / "platform_verify" / "tasks" / "disable.yml").read_text(encoding="utf-8")
     if "enabled: false" not in disable:
         fail("Disablement does not stop the verification timer")
@@ -706,10 +716,10 @@ def qualify_filesystem() -> None:
     print("native_ansible_filesystem_qualification=passed")
 
 
-def cleanup_opt_fixture(fixture_root: pathlib.Path) -> None:
+def cleanup_opt_fixture(fixture_root: pathlib.Path, prefix: str = "platform-e4c-gh-") -> None:
     resolved = fixture_root.resolve()
-    if resolved.parent != pathlib.Path("/var/lib") or not resolved.name.startswith("platform-e4c-gh-"):
-        fail(f"Refusing to clean an unexpected GitHub CLI fixture path: {resolved}")
+    if resolved.parent != pathlib.Path("/var/lib") or not resolved.name.startswith(prefix):
+        fail(f"Refusing to clean an unexpected fixture path: {resolved}")
     removed = sudo(["rm", "-rf", "--", str(resolved)])
     if removed.returncode != 0 or resolved.exists():
         fail(removed.stderr.strip() or f"Unable to clean disposable fixture {resolved}")
@@ -1205,6 +1215,450 @@ def qualify_gh_integrity() -> None:
     print("gh_fixture_cleanup=passed")
 
 
+def inode_snapshot(path: pathlib.Path) -> dict[str, object]:
+    script = "\n".join(
+        [
+            "import json, pathlib, stat",
+            f"path = pathlib.Path({str(path)!r})",
+            "info = path.lstat()",
+            "print(json.dumps({'ino': info.st_ino, 'mtime_ns': info.st_mtime_ns, 'size': info.st_size, 'mode': oct(stat.S_IMODE(info.st_mode)), 'uid': info.st_uid, 'gid': info.st_gid}, sort_keys=True))",
+        ]
+    )
+    result = sudo(["python3", "-c", script])
+    if result.returncode != 0:
+        fail(result.stderr.strip() or f"Unable to inspect inode for {path}")
+    loaded = json.loads(result.stdout)
+    if not isinstance(loaded, dict):
+        fail(f"Inode snapshot of {path} was invalid")
+    return loaded
+
+
+def prepare_policy_fixture(prefix: str) -> pathlib.Path:
+    lib = pathlib.Path("/var/lib")
+    require_safe_host_ancestry(lib)
+    token = hashlib.sha256(os.urandom(16)).hexdigest()[:12]
+    fixture_root = lib / f"{prefix}{token}"
+    created = sudo(["mkdir", "-m", "0755", str(fixture_root)])
+    if created.returncode != 0:
+        fail(created.stderr.strip() or "Unable to create policy fixture")
+    owned = sudo(["chown", "root:root", str(fixture_root)])
+    chmodded = sudo(["chmod", "0755", str(fixture_root)])
+    if owned.returncode != 0 or chmodded.returncode != 0:
+        fail("Unable to protect policy fixture")
+    sudo_python(
+        "\n".join(
+            [
+                "import os, pathlib, shutil",
+                f"root = pathlib.Path({str(fixture_root)!r})",
+                f"source_ops = pathlib.Path({str(ROOT / 'ops')!r})",
+                "ops = root / 'ops'",
+                "ops.mkdir()",
+                "os.chown(ops, 0, 0)",
+                "os.chmod(ops, 0o755)",
+                "for path in source_ops.glob('*.py'):",
+                "    destination = ops / path.name",
+                "    shutil.copy2(path, destination)",
+                "    os.chown(destination, 0, 0)",
+                "    os.chmod(destination, 0o644)",
+                "for current, dirs, _files in os.walk(root):",
+                "    os.chown(current, 0, 0)",
+                "    os.chmod(current, 0o755)",
+            ]
+        )
+    )
+    return fixture_root
+
+
+def generate_fixture_public_key(directory: pathlib.Path, name: str) -> tuple[pathlib.Path, str]:
+    private = directory / name
+    public = directory / f"{name}.pub"
+    generated = sudo(
+        [
+            "ssh-keygen",
+            "-t",
+            "ed25519",
+            "-f",
+            str(private),
+            "-N",
+            "",
+            "-C",
+            "platform-fixture-only",
+            "-q",
+        ]
+    )
+    if generated.returncode != 0:
+        fail(generated.stderr.strip() or "Unable to generate a disposable fixture key")
+    fingerprint_result = sudo(["ssh-keygen", "-lf", str(public), "-E", "sha256"])
+    if fingerprint_result.returncode != 0:
+        fail(fingerprint_result.stderr.strip() or "Unable to fingerprint a disposable fixture key")
+    fingerprint = ""
+    for token in fingerprint_result.stdout.split():
+        if token.startswith("SHA256:"):
+            fingerprint = token
+            break
+    if not fingerprint:
+        fail("Disposable fixture fingerprint is missing")
+    removed = sudo(["rm", "-f", "--", str(private)])
+    if removed.returncode != 0:
+        fail("Unable to remove disposable fixture private key")
+    owned = sudo(["chown", "root:root", str(public)])
+    chmodded = sudo(["chmod", "0644", str(public)])
+    if owned.returncode != 0 or chmodded.returncode != 0:
+        fail("Unable to protect disposable fixture public key")
+    return public, fingerprint
+
+
+def signer_fixture_vars(
+    fixture_root: pathlib.Path,
+    *,
+    public_key: pathlib.Path,
+    fingerprint: str,
+    replace: bool = False,
+    recover: bool = False,
+    prepare_directories: bool = True,
+    run_provision: bool = True,
+) -> dict[str, object]:
+    return {
+        "platform_verify_root": str(fixture_root / "srv" / "platform" / "verifier"),
+        "platform_verify_state_parent": str(fixture_root / "var" / "lib" / "personal-ai-platform"),
+        "platform_verify_policy_dir": str(fixture_root / "etc" / "personal-ai-platform" / "verifier"),
+        "platform_verify_allowed_signers": str(
+            fixture_root / "etc" / "personal-ai-platform" / "verifier" / "allowed_signers"
+        ),
+        "platform_verify_signer_identity_file": str(
+            fixture_root / "etc" / "personal-ai-platform" / "verifier" / "signer-identity"
+        ),
+        "platform_verify_revision": REVISION,
+        "platform_verify_source_root": str(ROOT),
+        "platform_verify_python": "/usr/bin/python3",
+        "platform_verify_ssh_keygen": "/usr/bin/ssh-keygen",
+        "platform_verify_activate": False,
+        "platform_verify_signer_qualify": True,
+        "platform_verify_signer_public_key": str(public_key),
+        "platform_verify_signer_fingerprint": fingerprint,
+        "platform_verify_signer_replace": replace,
+        "platform_verify_signer_recover": recover,
+        "platform_verify_signer_prepare_directories": prepare_directories,
+        "platform_verify_signer_run_provision": run_provision,
+    }
+
+
+def apply_signer_tasks(
+    fixture_root: pathlib.Path,
+    values: dict[str, object],
+    *,
+    expect_success: bool,
+) -> tuple[subprocess.CompletedProcess[str], int | None]:
+    require_inside(fixture_root, fixture_root, "signer fixture root")
+    for key in (
+        "platform_verify_root",
+        "platform_verify_state_parent",
+        "platform_verify_policy_dir",
+        "platform_verify_allowed_signers",
+        "platform_verify_signer_identity_file",
+        "platform_verify_signer_public_key",
+    ):
+        require_inside(pathlib.Path(str(values[key])), fixture_root, key)
+    extra_handle = tempfile.NamedTemporaryFile(
+        "w", encoding="utf-8", prefix="platform-signer-vars-", suffix=".json", delete=False
+    )
+    extra = pathlib.Path(extra_handle.name)
+    try:
+        extra_handle.write(json.dumps(values))
+        extra_handle.close()
+        env = os.environ.copy()
+        env["ANSIBLE_CONFIG"] = str(ANSIBLE_DIR / "ansible.cfg")
+        env["REVISION"] = REVISION
+        result = run(
+            ["ansible-playbook", "--become", "-e", f"@{extra}", SIGNER_PLAYBOOK],
+            cwd=ANSIBLE_DIR,
+            env=env,
+            timeout=120,
+        )
+    finally:
+        extra.unlink(missing_ok=True)
+    output = (result.stdout or "") + (result.stderr or "")
+    if expect_success:
+        if result.returncode != 0:
+            fail(output.strip() or "Signer-policy qualification playbook failed")
+        print(result.stdout.strip())
+        return result, parse_changed(result.stdout)
+    if result.returncode == 0:
+        fail("Unsafe signer-policy fixture was accepted")
+    print(output.strip())
+    return result, None
+
+
+def qualify_signer_policy() -> None:
+    fixture_root = prepare_policy_fixture("platform-e4c-signer-")
+    try:
+        keys = fixture_root / "keys"
+        created = sudo(["mkdir", "-m", "0755", str(keys)])
+        owned = sudo(["chown", "root:root", str(keys)])
+        if created.returncode != 0 or owned.returncode != 0:
+            fail("Unable to create signer-policy key fixture")
+        public, fingerprint = generate_fixture_public_key(keys, "approved")
+        replacement, replacement_fingerprint = generate_fixture_public_key(keys, "replacement")
+        values = signer_fixture_vars(fixture_root, public_key=public, fingerprint=fingerprint)
+        first, first_changed = apply_signer_tasks(fixture_root, values, expect_success=True)
+        print(f"signer_provision_first_changed={first_changed}", flush=True)
+        if not first_changed:
+            fail("First signer-policy provisioning did not report required changes")
+        allowed = pathlib.Path(str(values["platform_verify_allowed_signers"]))
+        identity = pathlib.Path(str(values["platform_verify_signer_identity_file"]))
+        allowed_stat = snapshot_privileged(allowed)
+        identity_stat = snapshot_privileged(identity)
+        if allowed_stat["uid"] != 0 or allowed_stat["gid"] != 0 or int(str(allowed_stat["mode"]), 8) != 0o644:
+            fail(f"Provisioned allowed-signers ownership or mode is unsafe: {allowed_stat}")
+        if identity_stat["uid"] != 0 or identity_stat["gid"] != 0 or int(str(identity_stat["mode"]), 8) != 0o644:
+            fail(f"Provisioned signer-identity ownership or mode is unsafe: {identity_stat}")
+        readable = sudo(["-u", "platform-verify", "test", "-r", str(allowed)])
+        identity_readable = sudo(["-u", "platform-verify", "test", "-r", str(identity)])
+        if readable.returncode != 0 or identity_readable.returncode != 0:
+            fail("Verification identity cannot read protected signer policy")
+        print("signer_service_identity_read=passed")
+        for path, label in (
+            (allowed, "allowed_signers"),
+            (identity, "signer-identity"),
+            (allowed.parent, "policy directory"),
+        ):
+            writable = sudo(["-u", "platform-verify", "test", "-w", str(path)])
+            if writable.returncode == 0:
+                fail(f"Verification identity can modify the protected {label}")
+        print("signer_service_identity_write_denied=passed")
+        location_script = "\n".join(
+            [
+                "import sys",
+                "sys.path.insert(0, %r)" % str(fixture_root / "ops"),
+                "import platform_signer_policy",
+                "try:",
+                "    platform_signer_policy.require_operational_signer_policy(%r, %r)" % (str(allowed), str(identity)),
+                "except platform_signer_policy.SignerPolicyError as exc:",
+                "    raise SystemExit(0 if 'authorized locations' in str(exc) else 2)",
+                "raise SystemExit(3)",
+            ]
+        )
+        location_locked = sudo(["-u", "platform-verify", "python3", "-I", "-c", location_script], timeout=30)
+        if location_locked.returncode != 0:
+            fail("Operational signer-policy selection accepted fixture locations")
+        print("signer_operational_location_lock=passed")
+        before_allowed = inode_snapshot(allowed)
+        before_identity = inode_snapshot(identity)
+        second, second_changed = apply_signer_tasks(
+            fixture_root,
+            signer_fixture_vars(
+                fixture_root,
+                public_key=public,
+                fingerprint=fingerprint,
+                prepare_directories=False,
+            ),
+            expect_success=True,
+        )
+        print(f"signer_provision_second_changed={second_changed}")
+        if second_changed != 0:
+            fail("Identical signer-policy reapplication was not idempotent")
+        require_unchanged(before_allowed, inode_snapshot(allowed), "identical allowed-signers identity")
+        require_unchanged(before_identity, inode_snapshot(identity), "identical signer-identity identity")
+        print("signer_provision_idempotent=passed")
+        apply_signer_tasks(
+            fixture_root,
+            signer_fixture_vars(
+                fixture_root,
+                public_key=replacement,
+                fingerprint=replacement_fingerprint,
+                prepare_directories=False,
+            ),
+            expect_success=False,
+        )
+        print("signer_replacement_without_authority_blocked=passed")
+        apply_signer_tasks(
+            fixture_root,
+            signer_fixture_vars(
+                fixture_root,
+                public_key=replacement,
+                fingerprint=replacement_fingerprint,
+                replace=True,
+                prepare_directories=False,
+            ),
+            expect_success=True,
+        )
+        print("signer_explicit_replacement=passed")
+        staging = allowed.parent / ".allowed_signers.provision"
+        created_staging = sudo(["cp", str(allowed), str(staging)])
+        if created_staging.returncode != 0:
+            fail("Unable to create interrupted signer-policy staging")
+        apply_signer_tasks(
+            fixture_root,
+            signer_fixture_vars(
+                fixture_root,
+                public_key=replacement,
+                fingerprint=replacement_fingerprint,
+                prepare_directories=False,
+            ),
+            expect_success=False,
+        )
+        print("signer_interrupted_reapply_blocked=passed")
+        apply_signer_tasks(
+            fixture_root,
+            signer_fixture_vars(
+                fixture_root,
+                public_key=replacement,
+                fingerprint=replacement_fingerprint,
+                recover=True,
+                prepare_directories=False,
+            ),
+            expect_success=True,
+        )
+        print("signer_interrupted_recovery=passed")
+        print("native_signer_policy_qualification=passed")
+    finally:
+        cleanup_opt_fixture(fixture_root, "platform-e4c-signer-")
+    print("signer_fixture_cleanup=passed")
+
+
+def qualify_trust_bootstrap() -> None:
+    fixture_root = prepare_policy_fixture("platform-e4c-trust-")
+    try:
+        values = {
+            "platform_verify_root": str(fixture_root / "srv" / "platform" / "verifier"),
+            "platform_verify_state_parent": str(fixture_root / "var" / "lib" / "personal-ai-platform"),
+            "platform_verify_policy_dir": str(fixture_root / "etc" / "personal-ai-platform" / "verifier"),
+            "platform_verify_trust_dir": str(
+                fixture_root / "var" / "lib" / "personal-ai-platform" / "verifier" / "trust"
+            ),
+            "platform_verify_gh": str(fixture_root / "gh" / "gh"),
+            "platform_verify_python": "/usr/bin/python3",
+            "platform_verify_source_root": str(ROOT),
+            "platform_verify_timedatectl": "/usr/bin/timedatectl",
+            "platform_verify_activate": False,
+            "platform_verify_trust_qualify": True,
+        }
+        env = os.environ.copy()
+        env["ANSIBLE_CONFIG"] = str(ANSIBLE_DIR / "ansible.cfg")
+        env["REVISION"] = REVISION
+        trust_dir = pathlib.Path(str(values["platform_verify_trust_dir"]))
+        for path, owner, mode in (
+            (pathlib.Path(str(values["platform_verify_state_parent"])), "root:root", "0755"),
+            (pathlib.Path(str(values["platform_verify_root"])), "root:root", "0755"),
+            (pathlib.Path(str(values["platform_verify_policy_dir"])), "root:root", "0755"),
+            (trust_dir.parent, "platform-verify:platform-verify", "0750"),
+            (trust_dir, "platform-verify:platform-verify", "0750"),
+        ):
+            created_dir = sudo(["mkdir", "-p", str(path)])
+            owned_dir = sudo(["chown", owner, str(path)])
+            chmodded_dir = sudo(["chmod", mode, str(path)])
+            if created_dir.returncode != 0 or owned_dir.returncode != 0 or chmodded_dir.returncode != 0:
+                fail(f"Unable to create trust fixture directory {path}")
+        gh_dir = fixture_root / "gh"
+        created = sudo(["mkdir", "-m", "0755", str(gh_dir)])
+        owned = sudo(["chown", "root:root", str(gh_dir)])
+        if created.returncode != 0 or owned.returncode != 0:
+            fail("Unable to create trust-bootstrap GitHub CLI fixture")
+        gh = pathlib.Path(str(values["platform_verify_gh"]))
+        sudo_python(
+            "\n".join(
+                [
+                    "import os, pathlib",
+                    f"path = pathlib.Path({str(gh)!r})",
+                    "path.write_text(",
+                    "    '#!/bin/sh\\n'",
+                    "    'if [ \"$1\" = attestation ] && [ \"$2\" = trusted-root ]; then\\n'",
+                    "    '  printf \"%s\\\\n\" \"{\\\"mediaType\\\":\\\"application/vnd.dev.sigstore.trustedroot+json;version=0.1\\\"}\"\\n'",
+                    "    '  exit 0\\n'",
+                    "    'fi\\n'",
+                    "    'exit 1\\n',",
+                    "    encoding='utf-8',",
+                    ")",
+                    "os.chown(path, 0, 0)",
+                    "os.chmod(path, 0o755)",
+                ]
+            )
+        )
+        extra_handle = tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", prefix="platform-trust-vars-", suffix=".json", delete=False
+        )
+        extra = pathlib.Path(extra_handle.name)
+        extra_handle.write(json.dumps(values))
+        extra_handle.close()
+        acquired = run(
+            ["ansible-playbook", "--become", "-e", f"@{extra}", TRUST_PLAYBOOK],
+            cwd=ANSIBLE_DIR,
+            env=env,
+            timeout=120,
+        )
+        extra.unlink(missing_ok=True)
+        if acquired.returncode != 0:
+            fail((acquired.stdout or "") + (acquired.stderr or "") or "Trust-root qualification playbook failed")
+        print(acquired.stdout.strip())
+        trust_dir = pathlib.Path(str(values["platform_verify_trust_dir"]))
+        root_file = trust_dir / "trusted_root.jsonl"
+        meta_file = trust_dir / "trusted_root.meta.json"
+        present = sudo(["test", "-f", str(root_file)])
+        meta_present = sudo(["test", "-f", str(meta_file)])
+        if present.returncode != 0 or meta_present.returncode != 0:
+            fail("Independent trust-root acquisition did not write a complete generation")
+        meta = sudo(["cat", str(meta_file)])
+        if meta.returncode != 0 or "retrieved_at" not in meta.stdout:
+            fail("Independent trust-root acquisition did not record retrieval time")
+        original_meta = meta.stdout
+        print("trust_bootstrap_acquired=passed")
+        sudo_python(
+            "\n".join(
+                [
+                    "import os, pathlib",
+                    f"path = pathlib.Path({str(gh)!r})",
+                    "path.write_text('#!/bin/sh\\nexit 1\\n', encoding='utf-8')",
+                    "os.chown(path, 0, 0)",
+                    "os.chmod(path, 0o755)",
+                ]
+            )
+        )
+        extra_handle = tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", prefix="platform-trust-vars-", suffix=".json", delete=False
+        )
+        extra = pathlib.Path(extra_handle.name)
+        extra_handle.write(json.dumps(values))
+        extra_handle.close()
+        retained = run(
+            ["ansible-playbook", "--become", "-e", f"@{extra}", TRUST_PLAYBOOK],
+            cwd=ANSIBLE_DIR,
+            env=env,
+            timeout=120,
+        )
+        extra.unlink(missing_ok=True)
+        # Fresh cache is not due for 24h, so a failing gh should still succeed as not-due.
+        if retained.returncode != 0:
+            fail((retained.stdout or "") + (retained.stderr or "") or "Fresh trust cache was not reusable")
+        after = sudo(["cat", str(meta_file)])
+        if after.stdout != original_meta:
+            fail("Trust-cache reuse renewed retrieval time")
+        print("trust_bootstrap_reuse_preserves_timestamp=passed")
+        location_script = "\n".join(
+            [
+                "import sys",
+                "sys.path.insert(0, %r)" % str(fixture_root / "ops"),
+                "import platform_provenance",
+                "try:",
+                "    platform_provenance.require_trust_directory(platform_provenance.OPERATIONAL_TRUST_DIR, operational=True)",
+                "except Exception:",
+                "    pass",
+                "try:",
+                "    platform_provenance.require_trust_directory(%r, operational=True)" % str(trust_dir),
+                "except platform_provenance.ProvenanceError as exc:",
+                "    raise SystemExit(0 if 'authorized location' in str(exc) else 2)",
+                "raise SystemExit(3)",
+            ]
+        )
+        location_locked = sudo(["python3", "-I", "-c", location_script], timeout=30)
+        if location_locked.returncode != 0:
+            fail("Operational trust acquisition accepted a fixture trust directory")
+        print("trust_operational_location_lock=passed")
+        print("native_trust_bootstrap_qualification=passed")
+    finally:
+        cleanup_opt_fixture(fixture_root, "platform-e4c-trust-")
+    print("trust_fixture_cleanup=passed")
+
+
 def main() -> int:
     if os.name == "nt":
         fail("Native infrastructure qualification requires Linux")
@@ -1232,6 +1686,8 @@ def main() -> int:
         qualify_python_layout(fixture_root)
     qualify_filesystem()
     qualify_gh_integrity()
+    qualify_signer_policy()
+    qualify_trust_bootstrap()
     print("native_infrastructure_qualification=passed")
     return 0
 

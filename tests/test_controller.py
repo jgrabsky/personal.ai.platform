@@ -530,6 +530,12 @@ class ClockAndTrustTest(ControllerFixture):
         future = self._run(self._empty_transport(), work_dir=self.directory / "future-roots")
         self.assertEqual(future["outcome"], platform_controller.OUTCOME_DEFERRED)
 
+        previous = self.trust_dir / platform_provenance.TRUST_ROOT_PREV_FILENAME
+        previous_meta = self.trust_dir / platform_provenance.TRUST_ROOT_PREV_META_FILENAME
+        if previous.exists():
+            previous.unlink()
+        if previous_meta.exists():
+            previous_meta.unlink()
         (self.trust_dir / "trusted_root.jsonl").write_bytes(b"not-a-root\n")
         corrupt = self._run(self._empty_transport(), work_dir=self.directory / "corrupt-roots")
         self.assertEqual(corrupt["outcome"], platform_controller.OUTCOME_DEFERRED)

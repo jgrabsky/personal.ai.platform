@@ -1,0 +1,117 @@
+---
+- name: Require independently approved public signer material
+  ansible.builtin.assert:
+    that:
+      - platform_verify_signer_public_key is defined
+      - platform_verify_signer_public_key | length > 0
+      - platform_verify_signer_fingerprint is defined
+      - platform_verify_signer_fingerprint is match('^SHA256:[A-Za-z0-9+/]+$')
+    fail_msg: Signer-policy provisioning requires an independently approved public key and OpenSSH fingerprint.
+
+- name: Inspect verification service activity
+  ansible.builtin.command:
+    argv:
+      - systemctl
+      - is-active
+      - "{{ platform_verify_service_name }}"
+  register: platform_verify_signer_service_active
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: not (platform_verify_signer_qualify | bool)
+
+- name: Inspect verification timer enablement
+  ansible.builtin.command:
+    argv:
+      - systemctl
+      - is-enabled
+      - "{{ platform_verify_timer_name }}"
+  register: platform_verify_signer_timer_enabled
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: not (platform_verify_signer_qualify | bool)
+
+- name: Require inactive verification units before signer-policy provisioning
+  ansible.builtin.assert:
+    that:
+      - platform_verify_signer_service_active.stdout != "active"
+      - platform_verify_signer_timer_enabled.stdout not in ["enabled", "enabled-runtime"]
+    fail_msg: Signer-policy provisioning requires the verification service to be inactive and the timer disabled.
+  when: not (platform_verify_signer_qualify | bool)
+
+- name: Provision the protected production signer policy
+  ansible.builtin.command:
+    argv:
+      - "{{ platform_verify_python }}"
+      - "{{ platform_verify_source_root }}/ops/platform_signer_policy.py"
+      - --provision
+      - --public-key
+      - "{{ platform_verify_signer_public_key }}"
+      - --fingerprint
+      - "{{ platform_verify_signer_fingerprint }}"
+      - --allowed-signers
+      - "{{ platform_verify_allowed_signers }}"
+      - --signer-identity
+      - "{{ platform_verify_signer_identity_file }}"
+      - --ssh-keygen
+      - "{{ platform_verify_ssh_keygen }}"
+  register: platform_verify_signer_provision
+  changed_when: platform_verify_signer_provision.stdout is search('"changed":true')
+  failed_when: platform_verify_signer_provision.rc != 0
+  check_mode: false
+  when:
+    - not (platform_verify_signer_replace | bool)
+    - not (platform_verify_signer_recover | bool)
+
+- name: Replace the protected production signer policy
+  ansible.builtin.command:
+    argv:
+      - "{{ platform_verify_python }}"
+      - "{{ platform_verify_source_root }}/ops/platform_signer_policy.py"
+      - --provision
+      - --public-key
+      - "{{ platform_verify_signer_public_key }}"
+      - --fingerprint
+      - "{{ platform_verify_signer_fingerprint }}"
+      - --allowed-signers
+      - "{{ platform_verify_allowed_signers }}"
+      - --signer-identity
+      - "{{ platform_verify_signer_identity_file }}"
+      - --ssh-keygen
+      - "{{ platform_verify_ssh_keygen }}"
+      - --replace
+  register: platform_verify_signer_replace_result
+  changed_when: platform_verify_signer_replace_result.stdout is search('"changed":true')
+  failed_when: platform_verify_signer_replace_result.rc != 0
+  check_mode: false
+  when: platform_verify_signer_replace | bool
+
+- name: Recover interrupted protected signer-policy provisioning
+  ansible.builtin.command:
+    argv:
+      - "{{ platform_verify_python }}"
+      - "{{ platform_verify_source_root }}/ops/platform_signer_policy.py"
+      - --provision
+      - --public-key
+      - "{{ platform_verify_signer_public_key }}"
+      - --fingerprint
+      - "{{ platform_verify_signer_fingerprint }}"
+      - --allowed-signers
+      - "{{ platform_verify_allowed_signers }}"
+      - --signer-identity
+      - "{{ platform_verify_signer_identity_file }}"
+      - --ssh-keygen
+      - "{{ platform_verify_ssh_keygen }}"
+      - --recover
+  register: platform_verify_signer_recover_result
+  changed_when: platform_verify_signer_recover_result.stdout is search('"changed":true')
+  failed_when: platform_verify_signer_recover_result.rc != 0
+  check_mode: false
+  when:
+    - platform_verify_signer_recover | bool
+    - not (platform_verify_signer_replace | bool)
+
+- name: Report protected signer-policy provisioning
+  ansible.builtin.debug:
+    msg: "{{ platform_verify_signer_replace_result.stdout | default(platform_verify_signer_recover_result.stdout | default(platform_verify_signer_provision.stdout | default(''))) }}"

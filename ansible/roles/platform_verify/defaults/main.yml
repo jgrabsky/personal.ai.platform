@@ -17,6 +17,10 @@ platform_verify_gh_pin: "{{ platform_verify_policy_dir }}/gh.sha256"
 platform_verify_gh_replace: false
 platform_verify_gh_recover: false
 platform_verify_gh_qualify: false
+platform_verify_signer_replace: false
+platform_verify_signer_recover: false
+platform_verify_signer_qualify: false
+platform_verify_trust_qualify: false
 platform_verify_allowed_signers: "{{ platform_verify_policy_dir }}/allowed_signers"
 platform_verify_signer_identity_file: "{{ platform_verify_policy_dir }}/signer-identity"
 platform_verify_revoked_signers: "{{ platform_verify_policy_dir }}/revoked.krl"
@@ -39,4 +43,5 @@ platform_verify_modules:
   - platform_promotion.py
   - platform_provenance.py
   - platform_release.py
+  - platform_signer_policy.py
   - platform_verify.py

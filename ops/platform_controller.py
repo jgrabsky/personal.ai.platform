@@ -27,6 +27,7 @@ import platform_gh_integrity
 import platform_promotion
 import platform_provenance
 import platform_release
+import platform_signer_policy
 
 
 CONTROLLER_SCHEMA_VERSION = 1
@@ -999,9 +1000,23 @@ def main(argv: list[str] | None = None) -> int:
             mismatch = installed_selection_error()
             if mismatch:
                 raise ControllerError(mismatch)
+            if args.signer_identity:
+                raise ControllerError("Operational invocation cannot override signer identity")
+            if not args.signer_identity_file:
+                raise ControllerError("Operational invocation requires the protected signer identity file")
+            try:
+                policy = platform_signer_policy.require_operational_signer_policy(
+                    args.allowed_signers,
+                    args.signer_identity_file,
+                )
+            except platform_signer_policy.SignerPolicyError as exc:
+                raise ControllerError(str(exc)) from exc
+            signer_identity = str(policy["principal"])
+        else:
+            signer_identity = resolve_signer_identity(args)
         clock_health = resolve_cli_clock_health(args)
         trust = platform_authorization.TrustPolicy(
-            signer_identity=resolve_signer_identity(args),
+            signer_identity=signer_identity,
             namespace=platform_authorization.PRODUCTION_NAMESPACE,
             allowed_signers_path=pathlib.Path(args.allowed_signers),
             revoked_signers_path=pathlib.Path(args.revoked_signers) if args.revoked_signers else None,
@@ -1045,6 +1060,7 @@ def main(argv: list[str] | None = None) -> int:
         platform_provenance.ProvenanceError,
         platform_candidate.CandidateError,
         platform_gh_integrity.GhIntegrityError,
+        platform_signer_policy.SignerPolicyError,
         OSError,
     ) as exc:
         result = _result(
