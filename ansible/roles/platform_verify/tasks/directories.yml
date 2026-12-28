@@ -1,0 +1,62 @@
+---
+- name: Inspect the shared platform state parent
+  ansible.builtin.stat:
+    path: "{{ platform_verify_state_parent }}"
+    follow: false
+  register: platform_verify_state_parent_stat
+
+- name: Reject an unsafe shared platform state parent
+  ansible.builtin.assert:
+    that:
+      - >-
+        (not platform_verify_state_parent_stat.stat.exists) or (
+          platform_verify_state_parent_stat.stat.isdir
+          and not platform_verify_state_parent_stat.stat.islnk
+          and platform_verify_state_parent_stat.stat.uid == 0
+          and platform_verify_state_parent_stat.stat.gid == 0
+        )
+    fail_msg: Shared platform state parent is unsafe or is not root-controlled.
+
+- name: Create the shared platform state parent
+  ansible.builtin.file:
+    path: "{{ platform_verify_state_parent }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+    follow: false
+  when: not platform_verify_state_parent_stat.stat.exists
+
+- name: Require the expected shared platform state parent mode
+  ansible.builtin.file:
+    path: "{{ platform_verify_state_parent }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+    follow: false
+  when:
+    - platform_verify_state_parent_stat.stat.exists
+    - platform_verify_state_parent_stat.stat.isdir
+    - not platform_verify_state_parent_stat.stat.islnk
+    - platform_verify_state_parent_stat.stat.uid == 0
+    - platform_verify_state_parent_stat.stat.gid == 0
+
+- name: Create protected verifier directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner }}"
+    group: "{{ item.group }}"
+    mode: "{{ item.mode }}"
+    follow: false
+  loop:
+    - { path: "{{ platform_verify_root }}", owner: root, group: root, mode: "0755" }
+    - { path: "{{ platform_verify_root }}/revisions", owner: root, group: root, mode: "0755" }
+    - { path: "{{ platform_verify_root }}/venvs", owner: root, group: root, mode: "0755" }
+    - { path: "{{ platform_verify_root }}/gh", owner: root, group: root, mode: "0755" }
+    - { path: "{{ platform_verify_policy_dir }}", owner: root, group: root, mode: "0755" }
+    - { path: "{{ platform_verify_state_dir }}", owner: "{{ platform_verify_user }}", group: "{{ platform_verify_group }}", mode: "0750" }
+    - { path: "{{ platform_verify_work_dir }}", owner: "{{ platform_verify_user }}", group: "{{ platform_verify_group }}", mode: "0750" }
+    - { path: "{{ platform_verify_work_dir }}/tmp", owner: "{{ platform_verify_user }}", group: "{{ platform_verify_group }}", mode: "0750" }
+    - { path: "{{ platform_verify_trust_dir }}", owner: "{{ platform_verify_user }}", group: "{{ platform_verify_group }}", mode: "0750" }

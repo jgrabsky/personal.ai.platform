@@ -546,6 +546,10 @@ class SystemdAndIacStaticTest(unittest.TestCase):
         self.assertEqual(defaults["platform_verify_on_unit_active_sec"], "5min")
         self.assertFalse(defaults["platform_verify_activate"])
         self.assertEqual(defaults["platform_verify_gh_sha256"], "")
+        self.assertEqual(defaults["platform_verify_root"], "/srv/platform/verifier")
+        self.assertEqual(defaults["platform_verify_state_parent"], "/var/lib/personal-ai-platform")
+        self.assertEqual(defaults["platform_verify_state_dir"], "{{ platform_verify_state_parent }}/verifier")
+        self.assertEqual(defaults["platform_verify_policy_dir"], "/etc/personal-ai-platform/verifier")
         self.assertNotIn("/srv/platform/controller/venv", service)
         self.assertIn("{{ platform_verify_root }}/venv/bin/python -I", service)
 
@@ -573,17 +577,58 @@ class SystemdAndIacStaticTest(unittest.TestCase):
         self.assertNotIn("platform_verify", manage)
         self.assertNotIn("install-verification.yml", manage)
         self.assertIn("Refuse operator-owned controller paths", install)
+        directories = (ROOT / "ansible" / "roles" / "platform_verify" / "tasks" / "directories.yml").read_text(encoding="utf-8")
+        runtime = (ROOT / "ansible" / "roles" / "platform_verify" / "tasks" / "protect_runtime.yml").read_text(encoding="utf-8")
+        qualify = (ROOT / "ansible" / "playbooks" / "qualify-verification-filesystem.yml").read_text(encoding="utf-8")
+        self.assertIn("import_tasks: directories.yml", install)
+        self.assertIn("import_tasks: protect_runtime.yml", install)
+        self.assertLess(install.index("import_tasks: directories.yml"), install.index("--install-revision"))
+        self.assertLess(install.index("--install-revision"), install.index("import_tasks: protect_runtime.yml"))
+        self.assertIn("platform_verify_state_parent", directories)
+        self.assertLess(directories.index("platform_verify_state_parent"), directories.index("platform_verify_state_dir"))
+        self.assertNotIn("recurse:", directories)
+        self.assertNotIn("recurse:", runtime)
+        self.assertNotIn("recurse: true", install)
+        self.assertIn("follow: false", directories)
+        self.assertIn("follow: false", runtime)
+        self.assertIn("--check-runtime-protection", runtime)
+        self.assertIn("tasks_from: directories.yml", qualify)
+        self.assertIn("tasks_from: protect_runtime.yml", qualify)
+        self.assertNotIn("install-verification.yml", qualify)
+        self.assertNotIn("systemd", qualify)
         for path in [
             ROOT / "ansible" / "playbooks" / "install-verification.yml",
             ROOT / "ansible" / "playbooks" / "activate-verification.yml",
             ROOT / "ansible" / "playbooks" / "disable-verification.yml",
+            ROOT / "ansible" / "playbooks" / "qualify-verification-filesystem.yml",
             DEFAULTS,
             INSTALL_TASKS,
             ACTIVATE_TASKS,
             DISABLE_TASKS,
+            ROOT / "ansible" / "roles" / "platform_verify" / "tasks" / "directories.yml",
+            ROOT / "ansible" / "roles" / "platform_verify" / "tasks" / "protect_runtime.yml",
         ]:
             loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
             self.assertIsNotNone(loaded, path.name)
+
+    def test_runtime_protection_fails_closed_for_missing_runtime(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="platform-runtime-protect-") as raw:
+            missing = platform_verify.evaluate_runtime_protection(pathlib.Path(raw), "a" * 40)
+            self.assertFalse(missing["ready"])
+            self.assertTrue(any("missing or unsafe" in item for item in missing["reasons"]))
+
+    def test_runtime_protection_rejects_unprivileged_runtime_owner(self) -> None:
+        if os.name == "nt":
+            self.skipTest("POSIX ownership is required for runtime protection acceptance")
+        with tempfile.TemporaryDirectory(prefix="platform-runtime-owner-") as raw:
+            runtime = pathlib.Path(raw) / "venvs" / ("a" * 40)
+            (runtime / "bin").mkdir(parents=True)
+            ordinary = runtime / "ordinary.txt"
+            ordinary.write_text("data\n", encoding="utf-8")
+            ordinary.chmod(0o644)
+            rejected = platform_verify.evaluate_runtime_protection(pathlib.Path(raw), "a" * 40)
+            self.assertFalse(rejected["ready"])
+            self.assertTrue(any("root-controlled" in item for item in rejected["reasons"]))
 
     def test_readiness_fails_closed_without_production_bootstrap(self) -> None:
         with tempfile.TemporaryDirectory(prefix="platform-ready-") as raw:

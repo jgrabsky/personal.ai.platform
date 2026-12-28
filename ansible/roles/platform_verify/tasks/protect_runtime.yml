@@ -1,0 +1,37 @@
+---
+- name: Inspect the installed verifier runtime
+  ansible.builtin.stat:
+    path: "{{ platform_verify_root }}/venvs/{{ platform_verify_revision }}"
+    follow: false
+  register: platform_verify_runtime_stat
+
+- name: Require a usable installed verifier runtime directory
+  ansible.builtin.assert:
+    that:
+      - platform_verify_runtime_stat.stat.exists
+      - platform_verify_runtime_stat.stat.isdir
+      - not platform_verify_runtime_stat.stat.islnk
+    fail_msg: Installed verifier runtime is missing or unsafe.
+
+- name: Protect the installed verifier runtime directory
+  ansible.builtin.file:
+    path: "{{ platform_verify_root }}/venvs/{{ platform_verify_revision }}"
+    owner: root
+    group: root
+    mode: "0755"
+    follow: false
+
+- name: Require confined verifier runtime protection
+  ansible.builtin.command:
+    argv:
+      - "{{ platform_verify_python }}"
+      - "{{ platform_verify_source_root }}/ops/platform_verify.py"
+      - --check-runtime-protection
+      - --source-root
+      - "{{ platform_verify_source_root }}"
+      - --verifier-root
+      - "{{ platform_verify_root }}"
+      - --revision
+      - "{{ platform_verify_revision }}"
+  changed_when: false
+  check_mode: false

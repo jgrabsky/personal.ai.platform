@@ -160,6 +160,80 @@ def _mode(path: pathlib.Path) -> int | None:
         return None
 
 
+def _lstat(path: pathlib.Path) -> os.stat_result | None:
+    try:
+        return path.lstat()
+    except OSError:
+        return None
+
+
+def _require_root_controlled(path: pathlib.Path, label: str, reasons: list[str], *, directory: bool) -> None:
+    info = _lstat(path)
+    if info is None:
+        reasons.append(f"{label} is missing or unsafe")
+        return
+    if stat.S_ISLNK(info.st_mode):
+        if os.name != "nt" and (info.st_uid != 0 or info.st_gid != 0):
+            reasons.append(f"{label} is not root-controlled")
+        return
+    if directory and not stat.S_ISDIR(info.st_mode):
+        reasons.append(f"{label} is missing or unsafe")
+        return
+    if not directory and not stat.S_ISREG(info.st_mode):
+        reasons.append(f"{label} is missing or unsafe")
+        return
+    mode = stat.S_IMODE(info.st_mode)
+    if mode & 0o022:
+        reasons.append(f"{label} is writable by group or other")
+    if directory and not mode & 0o100:
+        reasons.append(f"{label} is not executable")
+    if os.name != "nt" and (info.st_uid != 0 or info.st_gid != 0):
+        reasons.append(f"{label} is not root-controlled")
+
+
+def evaluate_runtime_protection(verifier_root: pathlib.Path, revision: str) -> dict[str, Any]:
+    reasons: list[str] = []
+    if not REVISION_RE.fullmatch(revision):
+        reasons.append("Revision must be an approved full 40-character Git commit SHA")
+        return {
+            "schema_version": 1,
+            "ready": False,
+            "revision": revision,
+            "reasons": [sanitize_reason(item) for item in reasons],
+        }
+    runtime = verifier_root / "venvs" / revision
+    if runtime.is_symlink() or not runtime.is_dir():
+        reasons.append("Verifier runtime is missing or unsafe")
+    else:
+        _require_root_controlled(runtime, "Verifier runtime", reasons, directory=True)
+        for dirpath, dirnames, filenames in os.walk(runtime, followlinks=False):
+            current = pathlib.Path(dirpath)
+            for name in [*dirnames, *filenames]:
+                path = current / name
+                relative = path.relative_to(runtime).as_posix()
+                info = _lstat(path)
+                if info is None:
+                    reasons.append(f"Verifier runtime path {relative} is missing or unsafe")
+                    continue
+                if stat.S_ISLNK(info.st_mode):
+                    _require_root_controlled(path, f"Verifier runtime path {relative}", reasons, directory=False)
+                    continue
+                if stat.S_ISDIR(info.st_mode):
+                    _require_root_controlled(path, f"Verifier runtime path {relative}", reasons, directory=True)
+                    continue
+                if stat.S_ISREG(info.st_mode):
+                    _require_root_controlled(path, f"Verifier runtime path {relative}", reasons, directory=False)
+                    continue
+                reasons.append(f"Verifier runtime path {relative} is missing or unsafe")
+    ready = not reasons
+    return {
+        "schema_version": 1,
+        "ready": ready,
+        "revision": revision,
+        "reasons": [sanitize_reason(item) for item in reasons],
+    }
+
+
 def evaluate_source_revision(source_root: pathlib.Path, revision: str) -> dict[str, Any]:
     reasons: list[str] = []
     try:
@@ -488,6 +562,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Verification service readiness")
     parser.add_argument("--check-source", action="store_true")
     parser.add_argument("--check-selection", action="store_true")
+    parser.add_argument("--check-runtime-protection", action="store_true")
     parser.add_argument("--install-revision", action="store_true")
     parser.add_argument("--revision")
     parser.add_argument("--verifier-root")
@@ -518,6 +593,12 @@ def main(argv: list[str] | None = None) -> int:
         if not args.verifier_root:
             raise SystemExit("Verifier root is required")
         result = evaluate_selection(pathlib.Path(args.verifier_root))
+        print(json.dumps(result, sort_keys=True, separators=(",", ":")))
+        return 0 if result["ready"] else 2
+    if args.check_runtime_protection:
+        if not args.revision or not args.verifier_root:
+            raise SystemExit("Verifier runtime protection requires revision and root")
+        result = evaluate_runtime_protection(pathlib.Path(args.verifier_root), args.revision)
         print(json.dumps(result, sort_keys=True, separators=(",", ":")))
         return 0 if result["ready"] else 2
     if args.install_revision:
