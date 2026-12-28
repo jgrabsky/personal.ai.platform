@@ -264,6 +264,25 @@ def require_protected_gh(
     return str(result["executable"])
 
 
+def require_authorized_operational_locations(
+    executable: str | pathlib.Path,
+    pin: str | pathlib.Path | None = None,
+) -> tuple[pathlib.Path, pathlib.Path]:
+    executable_path = pathlib.Path(executable)
+    pin_path = pathlib.Path(pin) if pin else OPERATIONAL_PIN
+    if executable_path != OPERATIONAL_GH or pin_path != OPERATIONAL_PIN:
+        _fail("Operational GitHub CLI resources are not the authorized locations")
+    return executable_path, pin_path
+
+
+def require_operational_gh(
+    executable: str | pathlib.Path,
+    pin: str | pathlib.Path | None = None,
+) -> str:
+    executable_path, pin_path = require_authorized_operational_locations(executable, pin)
+    return require_protected_gh(executable_path, pin_path)
+
+
 def evaluate_gh_integrity(
     executable: str | pathlib.Path,
     pin: str | pathlib.Path,

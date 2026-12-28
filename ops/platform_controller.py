@@ -1012,7 +1012,7 @@ def main(argv: list[str] | None = None) -> int:
         if require_integrity:
             gh_pin = args.gh_pin or str(platform_gh_integrity.OPERATIONAL_PIN)
             try:
-                gh_executable = platform_gh_integrity.require_protected_gh(args.gh, gh_pin)
+                gh_executable = platform_gh_integrity.require_operational_gh(args.gh, gh_pin)
             except platform_gh_integrity.GhIntegrityError as exc:
                 raise ControllerError(str(exc)) from exc
         else:

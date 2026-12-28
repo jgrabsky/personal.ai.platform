@@ -638,6 +638,14 @@ def main(argv: list[str] | None = None) -> int:
             "work_dir": args.work_dir,
         }
     )
+    try:
+        platform_gh_integrity.require_authorized_operational_locations(args.gh, args.gh_pin)
+    except platform_gh_integrity.GhIntegrityError as exc:
+        reasons = [platform_gh_integrity.sanitize_reason(str(exc))]
+        reasons.extend(str(item) for item in result.get("reasons") or [])
+        result = dict(result)
+        result["ready"] = False
+        result["reasons"] = reasons
     print(json.dumps(result, sort_keys=True, separators=(",", ":")))
     return 0 if result["ready"] else 2
 
