@@ -1555,25 +1555,28 @@ def qualify_trust_bootstrap() -> None:
         if created.returncode != 0 or owned.returncode != 0:
             fail("Unable to create trust-bootstrap GitHub CLI fixture")
         gh = pathlib.Path(str(values["platform_verify_gh"]))
+        gh_script = (
+            "#!/bin/sh\n"
+            "if [ \"$1\" = attestation ] && [ \"$2\" = trusted-root ]; then\n"
+            "  printf '%s\\n' '{\"mediaType\":\"application/vnd.dev.sigstore.trustedroot+json;version=0.1\"}'\n"
+            "  exit 0\n"
+            "fi\n"
+            "exit 1\n"
+        )
         sudo_python(
             "\n".join(
                 [
                     "import os, pathlib",
                     f"path = pathlib.Path({str(gh)!r})",
-                    "path.write_text(",
-                    "    '#!/bin/sh\\n'",
-                    "    'if [ \"$1\" = attestation ] && [ \"$2\" = trusted-root ]; then\\n'",
-                    "    '  printf \"%s\\\\n\" \"{\\\"mediaType\\\":\\\"application/vnd.dev.sigstore.trustedroot+json;version=0.1\\\"}\"\\n'",
-                    "    '  exit 0\\n'",
-                    "    'fi\\n'",
-                    "    'exit 1\\n',",
-                    "    encoding='utf-8',",
-                    ")",
+                    f"path.write_text({gh_script!r}, encoding='utf-8')",
                     "os.chown(path, 0, 0)",
                     "os.chmod(path, 0o755)",
+                    f"config = pathlib.Path({str(pathlib.Path(str(values['platform_verify_trust_dir'])) / 'gh-config')!r})",
+                    "config.mkdir(exist_ok=True)",
                 ]
             )
         )
+        sudo(["chown", "platform-verify:platform-verify", str(pathlib.Path(str(values["platform_verify_trust_dir"])) / "gh-config")])
         extra_handle = tempfile.NamedTemporaryFile(
             "w", encoding="utf-8", prefix="platform-trust-vars-", suffix=".json", delete=False
         )
