@@ -13,7 +13,10 @@ platform_verify_python: /usr/bin/python3
 platform_verify_ssh_keygen: /usr/bin/ssh-keygen
 platform_verify_timedatectl: /usr/bin/timedatectl
 platform_verify_gh: "{{ platform_verify_root }}/gh/gh"
-platform_verify_gh_sha256: ""
+platform_verify_gh_pin: "{{ platform_verify_policy_dir }}/gh.sha256"
+platform_verify_gh_replace: false
+platform_verify_gh_recover: false
+platform_verify_gh_qualify: false
 platform_verify_allowed_signers: "{{ platform_verify_policy_dir }}/allowed_signers"
 platform_verify_signer_identity_file: "{{ platform_verify_policy_dir }}/signer-identity"
 platform_verify_revoked_signers: "{{ platform_verify_policy_dir }}/revoked.krl"
@@ -31,6 +34,7 @@ platform_verify_modules:
   - platform_clock.py
   - platform_consumer.py
   - platform_controller.py
+  - platform_gh_integrity.py
   - platform_lock.py
   - platform_promotion.py
   - platform_provenance.py
