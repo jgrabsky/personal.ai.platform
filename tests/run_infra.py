@@ -31,11 +31,13 @@ PLAYBOOKS = (
     "playbooks/provision-verification-gh.yml",
     "playbooks/provision-verification-signer-policy.yml",
     "playbooks/acquire-verification-trust-roots.yml",
+    "playbooks/bootstrap-verification-state.yml",
 )
 FILESYSTEM_PLAYBOOK = "playbooks/qualify-verification-filesystem.yml"
 GH_PLAYBOOK = "playbooks/qualify-verification-gh.yml"
 SIGNER_PLAYBOOK = "playbooks/qualify-verification-signer-policy.yml"
 TRUST_PLAYBOOK = "playbooks/qualify-verification-trust-roots.yml"
+REPLAY_PLAYBOOK = "playbooks/qualify-verification-replay-state.yml"
 FORBIDDEN_MUTABLE_PREFIXES = (
     "/usr",
     "/bin",
@@ -125,7 +127,7 @@ def qualify_ansible() -> None:
     env = os.environ.copy()
     env["ANSIBLE_CONFIG"] = str(ANSIBLE_DIR / "ansible.cfg")
     env["REVISION"] = "a" * 40
-    for playbook in (*PLAYBOOKS, FILESYSTEM_PLAYBOOK, GH_PLAYBOOK, SIGNER_PLAYBOOK, TRUST_PLAYBOOK):
+    for playbook in (*PLAYBOOKS, FILESYSTEM_PLAYBOOK, GH_PLAYBOOK, SIGNER_PLAYBOOK, TRUST_PLAYBOOK, REPLAY_PLAYBOOK):
         result = run(
             ["ansible-playbook", "--syntax-check", playbook],
             cwd=ANSIBLE_DIR,
@@ -149,6 +151,18 @@ def qualify_ansible() -> None:
         fail("Installation playbook unexpectedly provisions signer policy")
     if "acquire-verification-trust-roots.yml" in install:
         fail("Installation playbook unexpectedly acquires trust roots")
+    if "bootstrap-verification-state.yml" in install or "bootstrap_replay_state.yml" in install:
+        fail("Installation playbook unexpectedly bootstraps replay state")
+    if "bootstrap-verification-state.yml" in manage or "bootstrap_replay_state.yml" in manage:
+        fail("Ordinary deployment unexpectedly bootstraps replay state")
+    operational_bootstrap = (ANSIBLE_DIR / "playbooks" / "bootstrap-verification-state.yml").read_text(encoding="utf-8")
+    operational_tasks = (ANSIBLE_DIR / "roles" / "platform_verify" / "tasks" / "bootstrap_replay_state.yml").read_text(
+        encoding="utf-8"
+    )
+    if "bootstrap_replay_state_qualify.yml" in operational_bootstrap or "bootstrap_replay_state(" in operational_tasks:
+        fail("Operational replay-state playbook unexpectedly includes fixture bootstrap tasks")
+    if "--bootstrap" not in operational_tasks:
+        fail("Operational replay-state tasks do not invoke the operational CLI")
     if "provision-verification-signer-policy.yml" in manage or "acquire-verification-trust-roots.yml" in manage:
         fail("Ordinary deployment unexpectedly provisions signer policy or trust roots")
     disable = (ANSIBLE_DIR / "roles" / "platform_verify" / "tasks" / "disable.yml").read_text(encoding="utf-8")
@@ -1662,6 +1676,609 @@ def qualify_trust_bootstrap() -> None:
     print("trust_fixture_cleanup=passed")
 
 
+def replay_fixture_vars(fixture_root: pathlib.Path) -> dict[str, object]:
+    policy = fixture_root / "etc" / "personal-ai-platform" / "verifier"
+    return {
+        "platform_verify_root": str(fixture_root / "srv" / "platform" / "verifier"),
+        "platform_verify_state_parent": str(fixture_root / "var" / "lib" / "personal-ai-platform"),
+        "platform_verify_policy_dir": str(policy),
+        "platform_verify_state_file": str(policy / "authorization-state.json"),
+        "platform_verify_initialized_file": str(policy / "authorization-initialized"),
+        "platform_verify_revision": REVISION,
+        "platform_verify_source_root": str(fixture_root),
+        "platform_verify_python": "/usr/bin/python3",
+        "platform_verify_activate": False,
+    }
+
+
+def apply_replay_tasks(fixture_root: pathlib.Path, *, expect_success: bool) -> tuple[str, int]:
+    extra_handle = tempfile.NamedTemporaryFile(
+        "w", encoding="utf-8", prefix="platform-replay-vars-", suffix=".json", delete=False
+    )
+    extra = pathlib.Path(extra_handle.name)
+    extra_handle.write(json.dumps(replay_fixture_vars(fixture_root)))
+    extra_handle.close()
+    env = os.environ.copy()
+    env["ANSIBLE_CONFIG"] = str(ANSIBLE_DIR / "ansible.cfg")
+    env["REVISION"] = REVISION
+    result = run(
+        ["ansible-playbook", "--become", "-e", f"@{extra}", REPLAY_PLAYBOOK],
+        cwd=ANSIBLE_DIR,
+        env=env,
+        timeout=120,
+    )
+    extra.unlink(missing_ok=True)
+    output = (result.stdout or "") + (result.stderr or "")
+    if expect_success and result.returncode != 0:
+        fail(output or "Replay-state qualification playbook failed")
+    if not expect_success and result.returncode == 0:
+        fail(output or "Replay-state qualification playbook unexpectedly succeeded")
+    changed = parse_changed(result.stdout) if result.returncode == 0 else -1
+    return output, changed
+
+
+def prepare_replay_fixture() -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
+    fixture_root = prepare_policy_fixture("platform-e4c-replay-")
+    policy = fixture_root / "etc" / "personal-ai-platform" / "verifier"
+    for path in (
+        fixture_root / "etc",
+        fixture_root / "etc" / "personal-ai-platform",
+        policy,
+    ):
+        created = sudo(["mkdir", "-p", str(path)])
+        owned = sudo(["chown", "root:root", str(path)])
+        chmodded = sudo(["chmod", "0755", str(path)])
+        if created.returncode != 0 or owned.returncode != 0 or chmodded.returncode != 0:
+            fail(f"Unable to create replay fixture directory {path}")
+    sibling = policy / "keep.txt"
+    sudo_python(
+        "\n".join(
+            [
+                "import os, pathlib",
+                f"path = pathlib.Path({str(sibling)!r})",
+                "path.write_text('sibling\\n', encoding='utf-8')",
+                "os.chown(path, 0, 0)",
+                "os.chmod(path, 0o644)",
+            ]
+        )
+    )
+    return fixture_root, policy / "authorization-state.json", policy / "authorization-initialized"
+
+
+def qualify_replay_state() -> None:
+    fixture_root, state, marker = prepare_replay_fixture()
+    try:
+        sibling = state.parent / "keep.txt"
+        before_sibling = inode_snapshot(sibling)
+        first_output, first_changed = apply_replay_tasks(fixture_root, expect_success=True)
+        print(first_output.strip())
+        print(f"replay_bootstrap_first_changed={first_changed}")
+        if first_changed < 1:
+            fail("Initial replay-state bootstrap did not report a change")
+        state_info = inode_snapshot(state)
+        marker_info = inode_snapshot(marker)
+        if state_info["uid"] != 0 or state_info["gid"] != 0 or int(str(state_info["mode"]), 8) != 0o644:
+            fail(f"Bootstrapped replay state is not root:root 0644: {state_info}")
+        if marker_info["uid"] != 0 or marker_info["gid"] != 0 or int(str(marker_info["mode"]), 8) != 0o644:
+            fail(f"Initialization record is not root:root 0644: {marker_info}")
+        payload = sudo(["cat", str(state)])
+        sys.path.insert(0, str(ROOT / "ops"))
+        import platform_promotion
+        import platform_replay_state
+
+        loaded = platform_promotion.load_state_bytes(payload.stdout.encode("utf-8"))
+        if (
+            not loaded.initialized
+            or loaded.highest_accepted_sequence != 0
+            or loaded.pending is not None
+            or loaded.currently_deployed is not None
+            or loaded.last_known_good is not None
+            or loaded.completed_approval_ids
+        ):
+            fail("Bootstrapped replay state does not match the accepted empty history")
+        print("replay_bootstrap_schema=passed")
+        parent_info = inode_snapshot(state.parent)
+        if parent_info["uid"] != 0 or parent_info["gid"] != 0 or int(str(parent_info["mode"]), 8) != 0o755:
+            fail(f"Replay-state ancestry is not root:root 0755: {parent_info}")
+        print("replay_protected_ancestry=passed")
+        readable = sudo(["-u", "platform-verify", "cat", str(state)])
+        if readable.returncode != 0:
+            fail("Synthetic platform-verify identity cannot read replay state")
+        load_script = "\n".join(
+            [
+                "import sys",
+                "sys.path.insert(0, %r)" % str(fixture_root / "ops"),
+                "import platform_replay_state",
+                "platform_replay_state.validate_protected_replay_state(%r, require_initialized_record=True, initialized_file=%r)"
+                % (str(state), str(marker)),
+            ]
+        )
+        loaded_as_service = sudo(["-u", "platform-verify", "python3", "-I", "-c", load_script])
+        if loaded_as_service.returncode != 0:
+            fail(loaded_as_service.stderr.strip() or "Service identity cannot load protected replay state")
+        for action in (
+            ["-u", "platform-verify", "test", "-w", str(state)],
+            ["-u", "platform-verify", "test", "-w", str(state.parent)],
+            ["-u", "platform-verify", "rm", "-f", "--", str(state)],
+            ["-u", "platform-verify", "mv", "--", str(state), str(state) + ".moved"],
+        ):
+            denied = sudo(action)
+            if denied.returncode == 0:
+                fail("Synthetic platform-verify identity can modify authoritative replay state")
+        if sudo(["test", "-f", str(state)]).returncode != 0:
+            fail("Service-identity mutation attempt removed authoritative replay state")
+        ready_script = "\n".join(
+            [
+                "import sys",
+                "sys.path.insert(0, %r)" % str(fixture_root / "ops"),
+                "import platform_replay_state",
+                "result = platform_replay_state.evaluate_replay_state(%r)" % str(state),
+                "raise SystemExit(0 if result.get('ready') else 2)",
+            ]
+        )
+        ready = sudo(["python3", "-I", "-c", ready_script])
+        if ready.returncode != 0:
+            fail(ready.stderr.strip() or "Protected replay-state readiness rejected valid initial state")
+        print("replay_service_read_write_boundary=passed")
+        before_state = inode_snapshot(state)
+        before_marker = inode_snapshot(marker)
+        before_bytes = sudo(["cat", str(state)]).stdout
+        second_output, second_changed = apply_replay_tasks(fixture_root, expect_success=True)
+        print(second_output.strip())
+        print(f"replay_bootstrap_second_changed={second_changed}")
+        if second_changed != 0:
+            fail("Identical replay-state bootstrap was not idempotent")
+        require_unchanged(before_state, inode_snapshot(state), "identical replay-state identity")
+        require_unchanged(before_marker, inode_snapshot(marker), "identical initialization-record identity")
+        if sudo(["cat", str(state)]).stdout != before_bytes:
+            fail("Identical replay-state bootstrap rewrote state bytes")
+        print("replay_bootstrap_reapplication=passed")
+
+        nonzero = platform_promotion.serialize_state(
+            platform_promotion.TrustedAuthorizationState(
+                schema_version=1,
+                initialized=True,
+                highest_accepted_sequence=4,
+                pending=platform_promotion.ReleasePointer(
+                    sequence=4,
+                    approval_id="a" * 32,
+                    bundle_sha256="b" * 64,
+                    source_commit="c" * 40,
+                    release_tag="prod-4",
+                ),
+                currently_deployed=platform_promotion.ReleasePointer(
+                    sequence=1,
+                    approval_id="d" * 32,
+                    bundle_sha256="e" * 64,
+                    source_commit="f" * 40,
+                    release_tag="prod-1",
+                ),
+                last_known_good=platform_promotion.ReleasePointer(
+                    sequence=1,
+                    approval_id="d" * 32,
+                    bundle_sha256="e" * 64,
+                    source_commit="f" * 40,
+                    release_tag="prod-1",
+                ),
+                completed_approval_ids=("d" * 32,),
+            )
+        )
+        sudo_python(
+            "\n".join(
+                [
+                    "import os, pathlib",
+                    f"path = pathlib.Path({str(state)!r})",
+                    f"path.write_bytes({nonzero!r})",
+                    "os.chown(path, 0, 0)",
+                    "os.chmod(path, 0o644)",
+                ]
+            )
+        )
+        preserved = inode_snapshot(state)
+        preserved_bytes = sudo(["cat", str(state)]).stdout
+        apply_replay_tasks(fixture_root, expect_success=True)
+        require_unchanged(preserved, inode_snapshot(state), "nonzero replay-state identity")
+        if sudo(["cat", str(state)]).stdout != preserved_bytes:
+            fail("Existing nonzero replay state was rewritten")
+        print("replay_nonzero_preservation=passed")
+
+        sudo_python(
+            "\n".join(
+                [
+                    "import os, pathlib",
+                    f"path = pathlib.Path({str(state)!r})",
+                    "path.write_bytes(b'{')",
+                    "os.chown(path, 0, 0)",
+                    "os.chmod(path, 0o644)",
+                ]
+            )
+        )
+        corrupt_before = sudo(["cat", str(state)]).stdout
+        apply_replay_tasks(fixture_root, expect_success=False)
+        if sudo(["cat", str(state)]).stdout != corrupt_before:
+            fail("Malformed replay state was replaced")
+        print("replay_corrupt_refusal=passed")
+
+        unsupported = platform_promotion.serialize_state(platform_promotion.bootstrap_state()).replace(
+            b'"schema_version": 1',
+            b'"schema_version": 2',
+        )
+        sudo_python(
+            "\n".join(
+                [
+                    "import os, pathlib",
+                    f"path = pathlib.Path({str(state)!r})",
+                    f"path.write_bytes({unsupported!r})",
+                    "os.chown(path, 0, 0)",
+                    "os.chmod(path, 0o644)",
+                ]
+            )
+        )
+        unsupported_before = sudo(["cat", str(state)]).stdout
+        apply_replay_tasks(fixture_root, expect_success=False)
+        if sudo(["cat", str(state)]).stdout != unsupported_before:
+            fail("Unsupported replay-state schema was replaced")
+        print("replay_unsupported_schema_refusal=passed")
+
+        sudo_python(
+            "\n".join(
+                [
+                    "import os, pathlib",
+                    f"path = pathlib.Path({str(state)!r})",
+                    f"path.write_bytes({platform_promotion.serialize_state(platform_promotion.bootstrap_state())!r})",
+                    "os.chown(path, 0, 0)",
+                    "os.chmod(path, 0o600)",
+                ]
+            )
+        )
+        unsafe_ready = sudo(["python3", "-I", "-c", ready_script])
+        if unsafe_ready.returncode == 0:
+            fail("Protected replay-state readiness accepted unsafe state permissions")
+        apply_replay_tasks(fixture_root, expect_success=False)
+        print("replay_unsafe_mode_refusal=passed")
+
+        sudo(["chmod", "0644", str(state)])
+        sudo(["chown", "platform-verify:platform-verify", str(state)])
+        apply_replay_tasks(fixture_root, expect_success=False)
+        print("replay_unsafe_owner_refusal=passed")
+        sudo(["chown", "root:root", str(state)])
+
+        external = fixture_root / "external-state.json"
+        sudo_python(
+            "\n".join(
+                [
+                    "import os, pathlib",
+                    f"path = pathlib.Path({str(external)!r})",
+                    "path.write_text('external-sentinel\\n', encoding='utf-8')",
+                    "os.chown(path, 0, 0)",
+                    "os.chmod(path, 0o644)",
+                ]
+            )
+        )
+        sudo(["rm", "-f", "--", str(state)])
+        linked = sudo(["ln", "-s", str(external), str(state)])
+        if linked.returncode != 0:
+            fail("Unable to create replay-state symlink fixture")
+        apply_replay_tasks(fixture_root, expect_success=False)
+        if sudo(["cat", str(external)]).stdout != "external-sentinel\n":
+            fail("Replay-state symlink rejection modified the external target")
+        print("replay_symlink_refusal=passed")
+        sudo(["rm", "-f", "--", str(state)])
+
+        real_policy = state.parent.with_name("verifier.real")
+        moved = sudo(["mv", "--", str(state.parent), str(real_policy)])
+        linked_parent = sudo(["ln", "-s", str(real_policy), str(state.parent)])
+        if moved.returncode != 0 or linked_parent.returncode != 0:
+            fail("Unable to create replay-state parent symlink fixture")
+        apply_replay_tasks(fixture_root, expect_success=False)
+        print("replay_parent_symlink_refusal=passed")
+        sudo(["rm", "-f", "--", str(state.parent)])
+        restored_parent = sudo(["mv", "--", str(real_policy), str(state.parent)])
+        if restored_parent.returncode != 0:
+            fail("Unable to restore replay-state parent directory")
+
+        sudo(["rm", "-f", "--", str(marker)])
+        apply_replay_tasks(fixture_root, expect_success=True)
+        sudo(["rm", "-f", "--", str(marker)])
+        inconsistent_output, _inconsistent_changed = apply_replay_tasks(fixture_root, expect_success=False)
+        if "inconsistent" not in inconsistent_output:
+            fail(inconsistent_output or "Missing initialization record was not classified as inconsistent")
+        print("replay_inconsistent_evidence_blocked=passed")
+        sudo_python(
+            "\n".join(
+                [
+                    "import os, pathlib",
+                    f"path = pathlib.Path({str(marker)!r})",
+                    f"path.write_bytes({platform_replay_state.initialized_record_bytes()!r})",
+                    "os.chown(path, 0, 0)",
+                    "os.chmod(path, 0o644)",
+                ]
+            )
+        )
+        sudo(["rm", "-f", "--", str(state)])
+        lost_output, _lost_changed = apply_replay_tasks(fixture_root, expect_success=False)
+        if "missing after prior initialization" not in lost_output:
+            fail(lost_output or "State loss after prior initialization was not classified")
+        if sudo(["test", "-e", str(state)]).returncode == 0:
+            fail("State-loss bootstrap recreated authoritative replay state")
+        print("replay_state_loss_blocked=passed")
+
+        sudo(["rm", "-f", "--", str(marker)])
+        staging = state.parent / ".authorization-state.publish"
+        sudo_python(
+            "\n".join(
+                [
+                    "import os, pathlib",
+                    f"path = pathlib.Path({str(staging)!r})",
+                    "path.write_bytes(b'{')",
+                    "os.chown(path, 0, 0)",
+                    "os.chmod(path, 0o600)",
+                ]
+            )
+        )
+        apply_replay_tasks(fixture_root, expect_success=False)
+        if sudo(["test", "-e", str(state)]).returncode == 0:
+            fail("Interrupted staging published partial replay state")
+        print("replay_interrupted_staging_blocked=passed")
+        sudo(["rm", "-f", "--", str(staging)])
+        terminated = sudo(
+            [
+                "python3",
+                "-c",
+                "import os, pathlib, sys; path = pathlib.Path(%r); fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600); os.write(fd, b'{'); os.close(fd); sys.exit(1)"
+                % str(staging),
+            ]
+        )
+        if terminated.returncode == 0:
+            fail("Interrupted staging helper unexpectedly succeeded")
+        apply_replay_tasks(fixture_root, expect_success=False)
+        if sudo(["test", "-e", str(state)]).returncode == 0:
+            fail("Process-terminated staging published authoritative replay state")
+        print("replay_interrupted_process_blocked=passed")
+        sudo(["rm", "-f", "--", str(staging)])
+
+        concurrent = []
+        script = "\n".join(
+            [
+                "import json, sys",
+                "sys.path.insert(0, %r)" % str(fixture_root / "ops"),
+                "import platform_replay_state",
+                "result = platform_replay_state.bootstrap_replay_state(state_file=%r, initialized_file=%r)"
+                % (str(state), str(marker)),
+                "print(json.dumps(result, sort_keys=True, separators=(',', ':')))",
+            ]
+        )
+        processes = [
+            subprocess.Popen(
+                ["sudo", "-n", "python3", "-c", script],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for _ in range(3)
+        ]
+        successes = 0
+        for process in processes:
+            stdout, stderr = process.communicate(timeout=30)
+            concurrent.append((process.returncode, stdout, stderr))
+            if process.returncode == 0:
+                successes += 1
+        if successes < 1:
+            fail(f"Concurrent replay-state bootstrap published no state: {concurrent}")
+        if sudo(["test", "-f", str(state)]).returncode != 0 or sudo(["test", "-f", str(marker)]).returncode != 0:
+            fail("Concurrent replay-state bootstrap did not leave a complete generation")
+        final_payload = sudo(["cat", str(state)]).stdout.encode("utf-8")
+        platform_promotion.load_state_bytes(final_payload)
+        print("replay_concurrent_bootstrap=passed")
+        loaded_script = "\n".join(
+            [
+                "import sys",
+                "sys.path.insert(0, %r)" % str(fixture_root / "ops"),
+                "import platform_replay_state",
+                "platform_replay_state.validate_protected_replay_state(%r, require_initialized_record=True, initialized_file=%r)"
+                % (str(state), str(marker)),
+            ]
+        )
+        loaded_ok = sudo(["python3", "-I", "-c", loaded_script])
+        if loaded_ok.returncode != 0:
+            fail(loaded_ok.stderr.strip() or "Protected replay-state loading rejected a complete generation")
+        print("replay_protected_loading=passed")
+
+        location_script = "\n".join(
+            [
+                "import sys",
+                "sys.path.insert(0, %r)" % str(fixture_root / "ops"),
+                "import platform_replay_state",
+                "try:",
+                "    platform_replay_state.require_operational_replay_state(%r)" % str(state),
+                "except platform_replay_state.ReplayStateError as exc:",
+                "    raise SystemExit(0 if 'authorized location' in str(exc) else 2)",
+                "raise SystemExit(3)",
+            ]
+        )
+        location_locked = sudo(["python3", "-I", "-c", location_script], timeout=30)
+        if location_locked.returncode != 0:
+            fail("Operational replay-state loading accepted a fixture destination")
+        print("replay_operational_location_lock=passed")
+        require_unchanged(before_sibling, inode_snapshot(sibling), "replay sibling")
+        print("replay_sibling_preservation=passed")
+        print("native_replay_state_qualification=passed")
+    finally:
+        cleanup_opt_fixture(fixture_root, "platform-e4c-replay-")
+    print("replay_fixture_cleanup=passed")
+
+
+def require_host_operational_replay_absent() -> None:
+    path = pathlib.Path("/etc/personal-ai-platform")
+    if path.exists() or path.is_symlink():
+        fail("Host operational replay path is unexpectedly present")
+
+
+def apply_operational_replay_playbook(*, extra: dict[str, object] | None, expect_success: bool) -> str:
+    extra_path = None
+    argv = ["ansible-playbook", "--become", "playbooks/bootstrap-verification-state.yml"]
+    if extra is not None:
+        extra_handle = tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", prefix="platform-replay-operational-vars-", suffix=".json", delete=False
+        )
+        extra_path = pathlib.Path(extra_handle.name)
+        extra_handle.write(json.dumps(extra))
+        extra_handle.close()
+        argv.extend(["-e", f"@{extra_path}"])
+    env = os.environ.copy()
+    env["ANSIBLE_CONFIG"] = str(ANSIBLE_DIR / "ansible.cfg")
+    env["REVISION"] = REVISION
+    result = run(argv, cwd=ANSIBLE_DIR, env=env, timeout=120)
+    if extra_path is not None:
+        extra_path.unlink(missing_ok=True)
+    output = (result.stdout or "") + (result.stderr or "")
+    if expect_success and result.returncode != 0:
+        fail(output or "Operational replay-state playbook failed")
+    if not expect_success and result.returncode == 0:
+        fail(output or "Operational replay-state playbook unexpectedly succeeded")
+    return output
+
+
+def qualify_operational_replay_wrapper() -> None:
+    require_host_operational_replay_absent()
+    redirected = apply_operational_replay_playbook(
+        extra={
+            "platform_verify_state_file": "/tmp/authorization-state.json",
+            "platform_verify_initialized_file": "/tmp/authorization-initialized",
+        },
+        expect_success=False,
+    )
+    if "authorized destinations" not in redirected:
+        fail(redirected or "Operational playbook accepted a redirected destination")
+    if pathlib.Path("/tmp/authorization-state.json").exists() or pathlib.Path("/tmp/authorization-initialized").exists():
+        fail("Redirected operational bootstrap created an alternate destination")
+    require_host_operational_replay_absent()
+    print("replay_operational_destination_lock=passed")
+
+    missing_parent = apply_operational_replay_playbook(extra=None, expect_success=False)
+    if "Inspect verification service activity" not in missing_parent:
+        fail(missing_parent or "Operational playbook did not inspect verification service activity")
+    if "Inspect verification timer enablement" not in missing_parent:
+        fail(missing_parent or "Operational playbook did not inspect verification timer enablement")
+    require_host_operational_replay_absent()
+    print("replay_operational_playbook_fail_closed=passed")
+
+    fixture_root = prepare_policy_fixture("platform-e4c-replay-op-")
+    try:
+        chroot = fixture_root / "chroot"
+        script = fixture_root / "qualify-operational-wrapper.sh"
+        script_text = "\n".join(
+            [
+                "#!/bin/bash",
+                "set -euo pipefail",
+                f"chroot={chroot}",
+                'mount --bind /usr "$chroot/usr"',
+                'mount --bind /bin "$chroot/bin"',
+                'mount --bind /lib "$chroot/lib"',
+                'if [ -d /lib64 ]; then mount --bind /lib64 "$chroot/lib64"; fi',
+                'mount -t proc proc "$chroot/proc"',
+                'mount --bind /dev "$chroot/dev"',
+                f'mount --bind {ROOT} "$chroot/src"',
+                'chroot "$chroot" /usr/bin/python3 /src/ops/platform_replay_state.py --bootstrap',
+                'chroot "$chroot" /usr/bin/python3 /src/ops/platform_replay_state.py --bootstrap',
+                'chroot "$chroot" /usr/bin/python3 -I -c "import sys; sys.path.insert(0, \'/src/ops\'); import platform_replay_state; platform_replay_state.require_operational_replay_state(platform_replay_state.OPERATIONAL_STATE_FILE)"',
+                "",
+            ]
+        )
+        sudo_python(
+            "\n".join(
+                [
+                    "import os, pathlib",
+                    f"chroot = pathlib.Path({str(chroot)!r})",
+                    "for relative in ('usr', 'bin', 'lib', 'lib64', 'proc', 'sys', 'dev', 'src', 'etc/personal-ai-platform/verifier'):",
+                    "    (chroot / relative).mkdir(parents=True, exist_ok=True)",
+                    "for current, _dirs, _files in os.walk(chroot):",
+                    "    os.chown(current, 0, 0)",
+                    "    os.chmod(current, 0o755)",
+                    f"script = pathlib.Path({str(script)!r})",
+                    f"script.write_text({script_text!r}, encoding='utf-8')",
+                    "os.chown(script, 0, 0)",
+                    "os.chmod(script, 0o755)",
+                ]
+            )
+        )
+        isolated = sudo(
+            ["unshare", "--mount", "--propagation", "private", "bash", str(script)],
+            timeout=60,
+        )
+        if isolated.returncode != 0:
+            fail(isolated.stderr.strip() or isolated.stdout.strip() or "Isolated operational replay wrapper failed")
+        first, second = isolated.stdout.strip().splitlines()[:2]
+        first_payload = json.loads(first)
+        second_payload = json.loads(second)
+        if first_payload.get("action") != "initialized" or first_payload.get("changed") is not True:
+            fail(f"Isolated operational bootstrap did not initialize: {first}")
+        if second_payload.get("action") != "unchanged" or second_payload.get("changed") is not False:
+            fail(f"Isolated operational reapplication was not unchanged: {second}")
+        print("replay_operational_cli_chroot=passed")
+    finally:
+        cleanup_opt_fixture(fixture_root, "platform-e4c-replay-op-")
+    require_host_operational_replay_absent()
+    print("native_operational_replay_wrapper_qualification=passed")
+
+
+def qualify_selector_idempotency() -> None:
+    sys.path.insert(0, str(ROOT / "ops"))
+    import platform_verify
+
+    with tempfile.TemporaryDirectory(prefix="platform-selector-") as raw:
+        repo = pathlib.Path(raw) / "repo"
+        repo.mkdir()
+        run(["git", "init"], cwd=repo)
+        run(["git", "config", "user.email", "qualify@example.invalid"], cwd=repo)
+        run(["git", "config", "user.name", "qualify"], cwd=repo)
+        ops = repo / "ops"
+        ops.mkdir()
+        for name in platform_verify.VERIFIER_MODULES:
+            shutil.copy2(ROOT / "ops" / name, ops / name)
+        run(["git", "add", "--", "ops"], cwd=repo)
+        committed = run(["git", "commit", "-m", "selector fixture"], cwd=repo)
+        if committed.returncode != 0:
+            fail(committed.stderr.strip() or "Unable to commit selector fixture")
+        revision = run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+        verifier = pathlib.Path(raw) / "verifier"
+        verifier.mkdir()
+        first = platform_verify.install_revision(
+            verifier_root=verifier,
+            source_root=repo,
+            revision=revision,
+            python_executable=pathlib.Path("/usr/bin/python3"),
+        )
+        if not first["ready"] or first["reused"]:
+            fail(json.dumps(first, sort_keys=True))
+        current = verifier / "current"
+        venv = verifier / "venv"
+        before_current = current.lstat()
+        before_venv = venv.lstat()
+        before_revision = (verifier / "revisions" / revision).lstat()
+        before_runtime = (verifier / "venvs" / revision).lstat()
+        second = platform_verify.install_revision(
+            verifier_root=verifier,
+            source_root=repo,
+            revision=revision,
+            python_executable=pathlib.Path("/usr/bin/python3"),
+        )
+        if not second["reused"]:
+            fail("Identical selector reapplication did not reuse the installed revision")
+        after_current = current.lstat()
+        after_venv = venv.lstat()
+        if after_current.st_ino != before_current.st_ino or after_current.st_mtime_ns != before_current.st_mtime_ns:
+            fail("Identical reapplication rewrote the current selector")
+        if after_venv.st_ino != before_venv.st_ino or after_venv.st_mtime_ns != before_venv.st_mtime_ns:
+            fail("Identical reapplication rewrote the venv selector")
+        if (verifier / "revisions" / revision).lstat().st_ino != before_revision.st_ino:
+            fail("Identical reapplication replaced the revision directory")
+        if (verifier / "venvs" / revision).lstat().st_ino != before_runtime.st_ino:
+            fail("Identical reapplication replaced the runtime directory")
+        print("selector_inode_mtime_preserved=passed")
+        print("native_selector_idempotency_qualification=passed")
+
+
 def main() -> int:
     if os.name == "nt":
         fail("Native infrastructure qualification requires Linux")
@@ -1691,6 +2308,9 @@ def main() -> int:
     qualify_gh_integrity()
     qualify_signer_policy()
     qualify_trust_bootstrap()
+    qualify_replay_state()
+    qualify_operational_replay_wrapper()
+    qualify_selector_idempotency()
     print("native_infrastructure_qualification=passed")
     return 0
 

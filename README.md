@@ -4,7 +4,7 @@ Public reference implementation for a local AI server. The platform host operate
 
 **Start with [architecture](docs/architecture.md) and [operations](docs/operate.md).** Ubuntu installation and storage configuration were completed and verified on 22 December 2026. Do not repeat that installation or redesign the storage layout.
 
-Local and hosted checks are described in [continuous integration](docs/ci.md). CI success is not production authorization. After a successful trusted `main` CI run, the same workflow may stage a verified Git bundle candidate. Candidate retention is not production authorization. Independent signed authorization, read-only release inspection, anonymous consumer verification, the verification-only controller, protected signer-policy provisioning and independent trust-root acquisition are described in [authorization](docs/authorization.md).
+Local and hosted checks are described in [continuous integration](docs/ci.md). CI success is not production authorization. After a successful trusted `main` CI run, the same workflow may stage a verified Git bundle candidate. Candidate retention is not production authorization. Independent signed authorization, read-only release inspection, anonymous consumer verification, the verification-only controller, protected signer-policy provisioning, independent trust-root acquisition and create-once replay-state bootstrap are described in [authorization](docs/authorization.md).
 
 ## Work in order
 

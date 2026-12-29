@@ -875,6 +875,10 @@ class SystemdAndIacStaticTest(unittest.TestCase):
             self.assertTrue(first["ready"], first)
             self.assertFalse(first["reused"])
             self.assertFalse(first["timer_enabled"])
+            current = verifier / "current"
+            venv = verifier / "venv"
+            before_current = current.lstat()
+            before_venv = venv.lstat()
             second = platform_verify.install_revision(
                 verifier_root=verifier,
                 source_root=repo,
@@ -882,6 +886,15 @@ class SystemdAndIacStaticTest(unittest.TestCase):
                 python_executable=pathlib.Path(sys.executable),
             )
             self.assertTrue(second["reused"], second)
+            after_current = current.lstat()
+            after_venv = venv.lstat()
+            self.assertEqual(after_current.st_ino, before_current.st_ino)
+            self.assertEqual(after_current.st_mtime_ns, before_current.st_mtime_ns)
+            self.assertEqual(after_venv.st_ino, before_venv.st_ino)
+            self.assertEqual(after_venv.st_mtime_ns, before_venv.st_mtime_ns)
+            self.assertEqual(os.readlink(current), os.readlink(current))
+            self.assertTrue(current.is_symlink())
+            self.assertTrue(venv.is_symlink())
             original = (verifier / "revisions" / revision / "ops" / "platform_verify.py").read_bytes()
             (verifier / "revisions" / revision / "ops" / "platform_verify.py").write_text("print('changed')\n", encoding="utf-8")
             with self.assertRaises(platform_verify.VerifierInstallError):

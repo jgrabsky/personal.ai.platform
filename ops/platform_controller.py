@@ -27,6 +27,7 @@ import platform_gh_integrity
 import platform_promotion
 import platform_provenance
 import platform_release
+import platform_replay_state
 import platform_signer_policy
 
 
@@ -425,7 +426,16 @@ def persist_rate_limit_backoff(
     return eligible
 
 
-def load_authoritative_state(path: pathlib.Path) -> platform_promotion.TrustedAuthorizationState:
+def load_authoritative_state(
+    path: pathlib.Path,
+    *,
+    operational: bool = False,
+) -> platform_promotion.TrustedAuthorizationState:
+    if operational:
+        try:
+            return platform_replay_state.require_operational_replay_state(path)["state"]
+        except platform_replay_state.ReplayStateError as exc:
+            raise ControllerError(str(exc)) from exc
     if not path.exists():
         raise ControllerError("Trusted authorization state is missing")
     try:
@@ -434,7 +444,12 @@ def load_authoritative_state(path: pathlib.Path) -> platform_promotion.TrustedAu
         raise ControllerError(str(exc)) from exc
 
 
-def snapshot_authoritative_state(path: pathlib.Path) -> bytes:
+def snapshot_authoritative_state(path: pathlib.Path, *, operational: bool = False) -> bytes:
+    if operational:
+        try:
+            return platform_replay_state.require_operational_replay_state(path)["payload"]
+        except platform_replay_state.ReplayStateError as exc:
+            raise ControllerError(str(exc)) from exc
     _require_regular_file(path, "Trusted authorization state")
     return path.read_bytes()
 
@@ -571,6 +586,7 @@ def run_verification_cycle(
     trust_dir: pathlib.Path,
     refresh_roots: bool = False,
     provenance_verifier: Callable[..., Any] | None = None,
+    operational: bool = False,
 ) -> dict[str, Any]:
     cache_path = work_dir / CACHE_FILENAME
     staging_root = work_dir / STAGING_DIRNAME
@@ -635,8 +651,8 @@ def run_verification_cycle(
             )
 
         try:
-            state_before = snapshot_authoritative_state(state_file)
-            state = load_authoritative_state(state_file)
+            state_before = snapshot_authoritative_state(state_file, operational=operational)
+            state = load_authoritative_state(state_file, operational=operational)
         except ControllerError as exc:
             persist(cache)
             return _result(
@@ -743,7 +759,7 @@ def run_verification_cycle(
             }
         )
 
-        if snapshot_authoritative_state(state_file) != state_before:
+        if snapshot_authoritative_state(state_file, operational=operational) != state_before:
             raise ControllerError("Authoritative authorization state changed during verification")
 
         outcome = str(cycle.get("outcome") or "")
@@ -1011,6 +1027,10 @@ def main(argv: list[str] | None = None) -> int:
                 )
             except platform_signer_policy.SignerPolicyError as exc:
                 raise ControllerError(str(exc)) from exc
+            try:
+                platform_replay_state.require_authorized_operational_location(args.state_file)
+            except platform_replay_state.ReplayStateError as exc:
+                raise ControllerError(str(exc)) from exc
             signer_identity = str(policy["principal"])
         else:
             signer_identity = resolve_signer_identity(args)
@@ -1051,6 +1071,7 @@ def main(argv: list[str] | None = None) -> int:
             provenance_policy=provenance,
             trust_dir=pathlib.Path(args.trust_dir),
             refresh_roots=operational_refresh_roots(args),
+            operational=bool(args.operational),
         )
     except (
         ControllerError,
@@ -1060,6 +1081,7 @@ def main(argv: list[str] | None = None) -> int:
         platform_provenance.ProvenanceError,
         platform_candidate.CandidateError,
         platform_gh_integrity.GhIntegrityError,
+        platform_replay_state.ReplayStateError,
         platform_signer_policy.SignerPolicyError,
         OSError,
     ) as exc:
