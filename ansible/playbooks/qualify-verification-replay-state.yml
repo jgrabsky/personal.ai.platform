@@ -1,0 +1,13 @@
+- name: Qualify protected replay-state bootstrap against a disposable fixture
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: true
+  vars:
+    ansible_become: true
+    platform_verify_activate: false
+  tasks:
+    - name: Apply fixture replay-state bootstrap tasks
+      ansible.builtin.import_role:
+        name: platform_verify
+        tasks_from: bootstrap_replay_state_qualify.yml

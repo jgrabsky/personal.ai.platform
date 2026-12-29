@@ -1,0 +1,62 @@
+- name: Inspect verification service activity
+  ansible.builtin.command:
+    argv:
+      - systemctl
+      - is-active
+      - "{{ platform_verify_service_name }}"
+  register: platform_verify_replay_service_active
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Inspect verification timer enablement
+  ansible.builtin.command:
+    argv:
+      - systemctl
+      - is-enabled
+      - "{{ platform_verify_timer_name }}"
+  register: platform_verify_replay_timer_enabled
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Inspect verification timer activity
+  ansible.builtin.command:
+    argv:
+      - systemctl
+      - is-active
+      - "{{ platform_verify_timer_name }}"
+  register: platform_verify_replay_timer_active
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Require inactive verification units before replay-state bootstrap
+  ansible.builtin.assert:
+    that:
+      - platform_verify_replay_service_active.stdout != "active"
+      - platform_verify_replay_timer_enabled.stdout not in ["enabled", "enabled-runtime"]
+      - platform_verify_replay_timer_active.stdout != "active"
+    fail_msg: Replay-state bootstrap requires the verification service to be inactive and the timer disabled and inactive.
+
+- name: Require the authorized operational replay-state destination
+  ansible.builtin.assert:
+    that:
+      - platform_verify_state_file == "/etc/personal-ai-platform/verifier/authorization-state.json"
+      - platform_verify_initialized_file == "/etc/personal-ai-platform/verifier/authorization-initialized"
+    fail_msg: Operational replay-state bootstrap accepts only the authorized destinations.
+
+- name: Bootstrap the protected operational replay state
+  ansible.builtin.command:
+    argv:
+      - "{{ platform_verify_python }}"
+      - "{{ platform_verify_source_root }}/ops/platform_replay_state.py"
+      - --bootstrap
+  register: platform_verify_replay_bootstrap
+  changed_when: platform_verify_replay_bootstrap.stdout is search('"changed":true')
+  failed_when: platform_verify_replay_bootstrap.rc != 0
+  check_mode: false
+
+- name: Report protected replay-state bootstrap
+  ansible.builtin.debug:
+    msg: "{{ platform_verify_replay_bootstrap.stdout | default('') }}"

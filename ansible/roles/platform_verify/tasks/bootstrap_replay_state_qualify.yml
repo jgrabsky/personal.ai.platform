@@ -1,0 +1,23 @@
+- name: Bootstrap disposable fixture replay state
+  ansible.builtin.command:
+    argv:
+      - "{{ platform_verify_python }}"
+      - -c
+      - |
+        import json
+        import sys
+        sys.path.insert(0, {{ (platform_verify_source_root ~ "/ops") | to_json }})
+        import platform_replay_state
+        result = platform_replay_state.bootstrap_replay_state(
+            state_file={{ platform_verify_state_file | to_json }},
+            initialized_file={{ platform_verify_initialized_file | to_json }},
+        )
+        print(json.dumps(result, sort_keys=True, separators=(",", ":")))
+  register: platform_verify_replay_bootstrap_qualify
+  changed_when: platform_verify_replay_bootstrap_qualify.stdout is search('"changed":true')
+  failed_when: platform_verify_replay_bootstrap_qualify.rc != 0
+  check_mode: false
+
+- name: Report fixture replay-state bootstrap
+  ansible.builtin.debug:
+    msg: "{{ platform_verify_replay_bootstrap_qualify.stdout | default('') }}"

@@ -25,6 +25,7 @@ platform_verify_allowed_signers: "{{ platform_verify_policy_dir }}/allowed_signe
 platform_verify_signer_identity_file: "{{ platform_verify_policy_dir }}/signer-identity"
 platform_verify_revoked_signers: "{{ platform_verify_policy_dir }}/revoked.krl"
 platform_verify_state_file: "{{ platform_verify_policy_dir }}/authorization-state.json"
+platform_verify_initialized_file: "{{ platform_verify_policy_dir }}/authorization-initialized"
 platform_verify_service_name: personal-ai-platform-verify.service
 platform_verify_timer_name: personal-ai-platform-verify.timer
 platform_verify_unit_dir: /etc/systemd/system
@@ -43,5 +44,6 @@ platform_verify_modules:
   - platform_promotion.py
   - platform_provenance.py
   - platform_release.py
+  - platform_replay_state.py
   - platform_signer_policy.py
   - platform_verify.py
