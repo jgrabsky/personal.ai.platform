@@ -375,6 +375,7 @@ class ReadinessSeparationTest(unittest.TestCase):
     def test_installation_module_list_includes_integrity_module(self) -> None:
         self.assertIn("platform_gh_integrity.py", platform_verify.VERIFIER_MODULES)
         self.assertIn("platform_signer_policy.py", platform_verify.VERIFIER_MODULES)
+        self.assertIn("platform_replay_state.py", platform_verify.VERIFIER_MODULES)
         defaults = (ROOT / "ansible" / "roles" / "platform_verify" / "defaults" / "main.yml").read_text(encoding="utf-8")
         self.assertIn("platform_gh_integrity.py", defaults)
         self.assertIn("platform_signer_policy.py", defaults)

@@ -41,6 +41,8 @@ REQUIRED_POSIX_TESTS = (
     "test_signer_policy.SignerPolicySemanticsTest.test_fixture_policy_fails_closed_without_root_control_on_posix",
     "test_provenance.TrustRootCacheTest.test_interrupted_replacement_preserves_previous_generation",
     "test_provenance.TrustRootCacheTest.test_independent_acquisition_does_not_require_replay_or_signer_policy",
+    "test_replay_state.ReplayStateProtectionTest.test_symlink_and_missing_state_fail_closed",
+    "test_replay_state.ReplayStateProtectionTest.test_fixture_state_fails_closed_without_root_control_on_posix",
 )
 OFFLINE_SUITE_DEADLINE_S = 480
 DEPENDENCY_JOB_DEADLINE_S = 300
