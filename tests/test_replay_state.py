@@ -91,6 +91,15 @@ class ReplayStateSchemaTest(unittest.TestCase):
         self.assertNotIn("--force", bootstrap)
         self.assertNotIn("--reset", bootstrap)
         self.assertNotIn("--replace", bootstrap)
+        publish = bootstrap.split("def _publish_create_once", 1)[1].split("def _existing_valid_state", 1)[0]
+        self.assertLess(publish.index("os.fsync(fd)"), publish.index("os.fchmod(fd, mode)"))
+        self.assertLess(publish.index("os.fchmod(fd, mode)"), publish.index("os.fchown(fd, 0, 0)"))
+        self.assertLess(publish.index("os.fchown(fd, 0, 0)"), publish.rindex("os.fsync(fd)"))
+        self.assertLess(publish.rindex("os.fsync(fd)"), publish.index("os.link(staging, destination)"))
+        link_at = publish.index("os.link(staging, destination)")
+        cleanup_at = publish.index("staging.unlink()", link_at)
+        self.assertLess(link_at, cleanup_at)
+        self.assertLess(cleanup_at, publish.index("_fsync_directory(destination.parent)"))
         with tempfile.TemporaryDirectory(prefix="platform-replay-helper-") as raw:
             path = pathlib.Path(raw) / "authorization-state.json"
             platform_promotion.write_state_atomic(path, platform_promotion.bootstrap_state())
@@ -133,6 +142,9 @@ class ReplayStateProtectionTest(unittest.TestCase):
         self.assertNotIn("qualify", destinations)
         self.assertNotIn("force", destinations)
         self.assertNotIn("reset", destinations)
+        with self.assertRaises(SystemExit) as raised:
+            platform_replay_state.main(["--bootstrap", "--state-file", "/tmp/authorization-state.json"])
+        self.assertEqual(raised.exception.code, 2)
 
     def test_symlink_and_missing_state_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory(prefix="platform-replay-") as raw:
@@ -187,6 +199,23 @@ class ReplayStateIntegrationTest(unittest.TestCase):
         self.assertIn("bootstrap_replay_state.yml", bootstrap)
         self.assertNotIn("bootstrap_replay_state_qualify.yml", bootstrap)
         self.assertNotIn("platform_verify_replay_qualify", bootstrap)
+        operational_tasks = (
+            ROOT / "ansible" / "roles" / "platform_verify" / "tasks" / "bootstrap_replay_state.yml"
+        ).read_text(encoding="utf-8")
+        qualify_tasks = (
+            ROOT / "ansible" / "roles" / "platform_verify" / "tasks" / "bootstrap_replay_state_qualify.yml"
+        ).read_text(encoding="utf-8")
+        self.assertIn("systemctl", operational_tasks)
+        self.assertIn("is-active", operational_tasks)
+        self.assertIn("is-enabled", operational_tasks)
+        self.assertIn("/etc/personal-ai-platform/verifier/authorization-state.json", operational_tasks)
+        self.assertIn("/etc/personal-ai-platform/verifier/authorization-initialized", operational_tasks)
+        self.assertIn("--bootstrap", operational_tasks)
+        self.assertIn("platform_replay_state.py", operational_tasks)
+        self.assertNotIn("bootstrap_replay_state(", operational_tasks)
+        self.assertNotIn("platform_verify_state_file | to_json", operational_tasks)
+        self.assertIn("bootstrap_replay_state(", qualify_tasks)
+        self.assertNotIn("--bootstrap", qualify_tasks)
         self.assertNotIn("bootstrap=True", controller)
         self.assertNotIn("bootstrap_replay_state", controller)
         self.assertNotIn("bootstrap_operational_replay_state", verify)

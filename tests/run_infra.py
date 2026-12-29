@@ -155,6 +155,14 @@ def qualify_ansible() -> None:
         fail("Installation playbook unexpectedly bootstraps replay state")
     if "bootstrap-verification-state.yml" in manage or "bootstrap_replay_state.yml" in manage:
         fail("Ordinary deployment unexpectedly bootstraps replay state")
+    operational_bootstrap = (ANSIBLE_DIR / "playbooks" / "bootstrap-verification-state.yml").read_text(encoding="utf-8")
+    operational_tasks = (ANSIBLE_DIR / "roles" / "platform_verify" / "tasks" / "bootstrap_replay_state.yml").read_text(
+        encoding="utf-8"
+    )
+    if "bootstrap_replay_state_qualify.yml" in operational_bootstrap or "bootstrap_replay_state(" in operational_tasks:
+        fail("Operational replay-state playbook unexpectedly includes fixture bootstrap tasks")
+    if "--bootstrap" not in operational_tasks:
+        fail("Operational replay-state tasks do not invoke the operational CLI")
     if "provision-verification-signer-policy.yml" in manage or "acquire-verification-trust-roots.yml" in manage:
         fail("Ordinary deployment unexpectedly provisions signer policy or trust roots")
     disable = (ANSIBLE_DIR / "roles" / "platform_verify" / "tasks" / "disable.yml").read_text(encoding="utf-8")
@@ -2100,6 +2108,120 @@ def qualify_replay_state() -> None:
     print("replay_fixture_cleanup=passed")
 
 
+def require_host_operational_replay_absent() -> None:
+    path = pathlib.Path("/etc/personal-ai-platform")
+    if path.exists() or path.is_symlink():
+        fail("Host operational replay path is unexpectedly present")
+
+
+def apply_operational_replay_playbook(*, extra: dict[str, object] | None, expect_success: bool) -> str:
+    extra_path = None
+    argv = ["ansible-playbook", "--become", "playbooks/bootstrap-verification-state.yml"]
+    if extra is not None:
+        extra_handle = tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", prefix="platform-replay-operational-vars-", suffix=".json", delete=False
+        )
+        extra_path = pathlib.Path(extra_handle.name)
+        extra_handle.write(json.dumps(extra))
+        extra_handle.close()
+        argv.extend(["-e", f"@{extra_path}"])
+    env = os.environ.copy()
+    env["ANSIBLE_CONFIG"] = str(ANSIBLE_DIR / "ansible.cfg")
+    env["REVISION"] = REVISION
+    result = run(argv, cwd=ANSIBLE_DIR, env=env, timeout=120)
+    if extra_path is not None:
+        extra_path.unlink(missing_ok=True)
+    output = (result.stdout or "") + (result.stderr or "")
+    if expect_success and result.returncode != 0:
+        fail(output or "Operational replay-state playbook failed")
+    if not expect_success and result.returncode == 0:
+        fail(output or "Operational replay-state playbook unexpectedly succeeded")
+    return output
+
+
+def qualify_operational_replay_wrapper() -> None:
+    require_host_operational_replay_absent()
+    redirected = apply_operational_replay_playbook(
+        extra={
+            "platform_verify_state_file": "/tmp/authorization-state.json",
+            "platform_verify_initialized_file": "/tmp/authorization-initialized",
+        },
+        expect_success=False,
+    )
+    if "authorized destinations" not in redirected:
+        fail(redirected or "Operational playbook accepted a redirected destination")
+    if pathlib.Path("/tmp/authorization-state.json").exists() or pathlib.Path("/tmp/authorization-initialized").exists():
+        fail("Redirected operational bootstrap created an alternate destination")
+    require_host_operational_replay_absent()
+    print("replay_operational_destination_lock=passed")
+
+    missing_parent = apply_operational_replay_playbook(extra=None, expect_success=False)
+    if "Inspect verification service activity" not in missing_parent:
+        fail(missing_parent or "Operational playbook did not inspect verification service activity")
+    if "Inspect verification timer enablement" not in missing_parent:
+        fail(missing_parent or "Operational playbook did not inspect verification timer enablement")
+    require_host_operational_replay_absent()
+    print("replay_operational_playbook_fail_closed=passed")
+
+    fixture_root = prepare_policy_fixture("platform-e4c-replay-op-")
+    try:
+        chroot = fixture_root / "chroot"
+        script = fixture_root / "qualify-operational-wrapper.sh"
+        script_text = "\n".join(
+            [
+                "#!/bin/bash",
+                "set -euo pipefail",
+                f"chroot={chroot}",
+                'mount --bind /usr "$chroot/usr"',
+                'mount --bind /bin "$chroot/bin"',
+                'mount --bind /lib "$chroot/lib"',
+                'if [ -d /lib64 ]; then mount --bind /lib64 "$chroot/lib64"; fi',
+                'mount -t proc proc "$chroot/proc"',
+                'mount --bind /dev "$chroot/dev"',
+                f'mount --bind {ROOT} "$chroot/src"',
+                'chroot "$chroot" /usr/bin/python3 /src/ops/platform_replay_state.py --bootstrap',
+                'chroot "$chroot" /usr/bin/python3 /src/ops/platform_replay_state.py --bootstrap',
+                'chroot "$chroot" /usr/bin/python3 -I -c "import sys; sys.path.insert(0, \'/src/ops\'); import platform_replay_state; platform_replay_state.require_operational_replay_state(platform_replay_state.OPERATIONAL_STATE_FILE)"',
+                "",
+            ]
+        )
+        sudo_python(
+            "\n".join(
+                [
+                    "import os, pathlib",
+                    f"chroot = pathlib.Path({str(chroot)!r})",
+                    "for relative in ('usr', 'bin', 'lib', 'lib64', 'proc', 'sys', 'dev', 'src', 'etc/personal-ai-platform/verifier'):",
+                    "    (chroot / relative).mkdir(parents=True, exist_ok=True)",
+                    "for current, _dirs, _files in os.walk(chroot):",
+                    "    os.chown(current, 0, 0)",
+                    "    os.chmod(current, 0o755)",
+                    f"script = pathlib.Path({str(script)!r})",
+                    f"script.write_text({script_text!r}, encoding='utf-8')",
+                    "os.chown(script, 0, 0)",
+                    "os.chmod(script, 0o755)",
+                ]
+            )
+        )
+        isolated = sudo(
+            ["unshare", "--mount", "--propagation", "private", "bash", str(script)],
+            timeout=60,
+        )
+        if isolated.returncode != 0:
+            fail(isolated.stderr.strip() or isolated.stdout.strip() or "Isolated operational replay wrapper failed")
+        first, second = isolated.stdout.strip().splitlines()[:2]
+        first_payload = json.loads(first)
+        second_payload = json.loads(second)
+        if first_payload.get("action") != "initialized" or first_payload.get("changed") is not True:
+            fail(f"Isolated operational bootstrap did not initialize: {first}")
+        if second_payload.get("action") != "unchanged" or second_payload.get("changed") is not False:
+            fail(f"Isolated operational reapplication was not unchanged: {second}")
+        print("replay_operational_cli_chroot=passed")
+    finally:
+        cleanup_opt_fixture(fixture_root, "platform-e4c-replay-op-")
+    require_host_operational_replay_absent()
+    print("native_operational_replay_wrapper_qualification=passed")
+
+
 def qualify_selector_idempotency() -> None:
     sys.path.insert(0, str(ROOT / "ops"))
     import platform_verify
@@ -2187,6 +2309,7 @@ def main() -> int:
     qualify_signer_policy()
     qualify_trust_bootstrap()
     qualify_replay_state()
+    qualify_operational_replay_wrapper()
     qualify_selector_idempotency()
     print("native_infrastructure_qualification=passed")
     return 0
