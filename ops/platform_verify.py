@@ -27,6 +27,7 @@ if str(OPS_DIR) not in sys.path:
 import platform_authorization
 import platform_gh_integrity
 import platform_release
+import platform_replay_state
 import platform_signer_policy
 
 
@@ -41,6 +42,7 @@ VERIFIER_MODULES = (
     "platform_promotion.py",
     "platform_provenance.py",
     "platform_release.py",
+    "platform_replay_state.py",
     "platform_signer_policy.py",
     "platform_verify.py",
 )
@@ -325,18 +327,26 @@ def evaluate_readiness(config: Mapping[str, Any]) -> dict[str, Any]:
         if not _require_regular_file(pathlib.Path(str(revoked)), "Revocation policy", reasons):
             policy_ready = False
 
-    state_ready = _require_regular_file(state_file, "Authoritative replay state", reasons)
-    if state_ready:
-        try:
-            import platform_promotion
+    if state_file == platform_replay_state.OPERATIONAL_STATE_FILE:
+        protected = platform_replay_state.evaluate_replay_state(state_file)
+        state_ready = bool(protected.get("ready"))
+        if not state_ready:
+            reasons.extend(
+                str(item) for item in protected.get("reasons") or ["Authoritative replay state is missing or unsafe"]
+            )
+    else:
+        state_ready = _require_regular_file(state_file, "Authoritative replay state", reasons)
+        if state_ready:
+            try:
+                import platform_promotion
 
-            state = platform_promotion.load_state_file(state_file, bootstrap=False)
-            if not state.initialized:
-                reasons.append("Authoritative replay state is uninitialized")
+                state = platform_promotion.load_state_file(state_file, bootstrap=False)
+                if not state.initialized:
+                    reasons.append("Authoritative replay state is uninitialized")
+                    state_ready = False
+            except Exception:
+                reasons.append("Authoritative replay state is missing or invalid")
                 state_ready = False
-        except Exception:
-            reasons.append("Authoritative replay state is missing or invalid")
-            state_ready = False
 
     ready = installation_ready and gh_ready and policy_ready and state_ready and not reasons
     if not ready and not reasons:
@@ -453,6 +463,15 @@ def select_revision(verifier_root: pathlib.Path, revision: str) -> dict[str, Any
     previous_venv = os.readlink(venv) if venv.is_symlink() else None
     if (current.exists() and not current.is_symlink()) or (venv.exists() and not venv.is_symlink()):
         raise VerifierInstallError("Verifier selectors must be symbolic links")
+    selected = evaluate_selection(verifier_root)
+    if (
+        selected["ready"]
+        and selected.get("source_revision") == revision
+        and selected.get("runtime_revision") == revision
+        and _read_selection_target(current) == source.resolve()
+        and _read_selection_target(venv) == runtime.resolve()
+    ):
+        return selected
     try:
         _replace_symlink(current, source)
         _replace_symlink(venv, runtime)
@@ -530,11 +549,31 @@ def install_revision(
             raise VerifierInstallError("Installed verifier modules do not match the approved source")
     if not runtime_ready and not live:
         _ensure_runtime(runtime_root, python_executable)
+    current = verifier_root / "current"
+    venv = verifier_root / "venv"
+    before_current = current.lstat() if current.is_symlink() else None
+    before_venv = venv.lstat() if venv.is_symlink() else None
+    before_current_target = os.readlink(current) if current.is_symlink() else None
+    before_venv_target = os.readlink(venv) if venv.is_symlink() else None
     selection = select_revision(verifier_root, revision)
+    after_current = current.lstat() if current.is_symlink() else None
+    after_venv = venv.lstat() if venv.is_symlink() else None
+    selectors_unchanged = (
+        before_current is not None
+        and before_venv is not None
+        and after_current is not None
+        and after_venv is not None
+        and before_current.st_ino == after_current.st_ino
+        and before_current.st_mtime_ns == after_current.st_mtime_ns
+        and before_venv.st_ino == after_venv.st_ino
+        and before_venv.st_mtime_ns == after_venv.st_mtime_ns
+        and before_current_target == os.readlink(current)
+        and before_venv_target == os.readlink(venv)
+    )
     return {
         "schema_version": 1,
         "ready": True,
-        "reused": reused,
+        "reused": reused and selectors_unchanged,
         "revision": revision,
         "selection": selection,
         "timer_enabled": False,
@@ -646,6 +685,10 @@ def main(argv: list[str] | None = None) -> int:
         )
     except platform_signer_policy.SignerPolicyError as exc:
         location_reasons.append(platform_signer_policy.sanitize_reason(str(exc)))
+    try:
+        platform_replay_state.require_authorized_operational_location(args.state_file)
+    except platform_replay_state.ReplayStateError as exc:
+        location_reasons.append(platform_replay_state.sanitize_reason(str(exc)))
     if location_reasons:
         reasons = location_reasons
         reasons.extend(str(item) for item in result.get("reasons") or [])
