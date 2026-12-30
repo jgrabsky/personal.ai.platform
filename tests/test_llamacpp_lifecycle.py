@@ -928,7 +928,7 @@ class PlaybookContractTest(unittest.TestCase):
         manage = (ROOT / "ansible" / "roles" / "llamacpp" / "tasks" / "main.yml").read_text(encoding="utf-8")
         self.assertNotIn("Use placeholder ROCm library directories in check mode", manage)
         self.assertIn("Record discovered private ROCm library directories", manage)
-        deploy = (ROOT / "ops" / "Invoke-PlatformDeploy.ps1").read_text(encoding="utf-8")
+        deploy = (ROOT / "ops" / "platform_push_host.py").read_text(encoding="utf-8")
         self.assertIn("manage-platform.yml", deploy)
         lock = (ROOT / "ansible" / "playbooks" / "acquire-mutation-lock.yml").read_text(encoding="utf-8")
         self.assertIn("when: not ansible_check_mode", lock)

@@ -221,7 +221,7 @@ class ArchitectureAndRecoveryTest(unittest.TestCase):
         self.assertIn("Conflicts=llamacpp.service", ollama)
 
     def test_ordinary_deploy_installs_runtime_without_qualifying(self) -> None:
-        deploy = (ROOT / "ops" / "Invoke-PlatformDeploy.ps1").read_text(encoding="utf-8")
+        deploy = (ROOT / "ops" / "platform_push_host.py").read_text(encoding="utf-8")
         self.assertIn("manage-platform.yml", deploy)
         self.assertIn("validate-llamacpp.yml", deploy)
         self.assertNotIn("qualify-llamacpp-hip.yml", deploy)
