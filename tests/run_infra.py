@@ -2291,6 +2291,32 @@ def qualify_selector_idempotency() -> None:
         print("native_selector_idempotency_qualification=passed")
 
 
+def qualify_push_deploy() -> None:
+    import pwd
+
+    require_safe_host_ancestry(pathlib.Path("/var/lib"))
+    fixture = pathlib.Path(f"/var/lib/platform-push-{os.urandom(6).hex()}")
+    driver = fixture / "driver"
+    try:
+        for argv in (["install", "-d", "-m", "0755", str(fixture), str(driver)],
+                     ["cp", "-r", str(ROOT / "ops") + "/.", str(driver)],
+                     ["cp", str(ROOT / "tests" / "native_push_deploy.py"), str(driver)],
+                     ["chown", "-R", "root:root", str(driver)]):
+            result = sudo(argv)
+            if result.returncode != 0:
+                fail(result.stderr)
+        result = sudo([sys.executable, "-I", "-B", str(driver / "native_push_deploy.py"), "main", str(fixture),
+                       pwd.getpwuid(os.getuid()).pw_name, str(pathlib.Path(sys.executable).parent), str(ROOT)],
+                      timeout=600)
+        print(result.stdout[-6000:])
+        if result.returncode != 0 or "native_push_deploy_qualification=passed" not in result.stdout:
+            print(sudo(["journalctl", "-u", f"{fixture.name}-job", "--no-pager", "-n", "150"]).stdout)
+            fail(result.stderr or "Native push deployment qualification failed")
+    finally:
+        sudo(["systemctl", "stop", f"{fixture.name}-job"])
+        sudo(["rm", "-rf", "--one-file-system", str(fixture)])
+
+
 def main() -> int:
     if os.name == "nt":
         fail("Native infrastructure qualification requires Linux")
@@ -2323,6 +2349,7 @@ def main() -> int:
     qualify_replay_state()
     qualify_operational_replay_wrapper()
     qualify_selector_idempotency()
+    qualify_push_deploy()
     print("native_infrastructure_qualification=passed")
     return 0
 

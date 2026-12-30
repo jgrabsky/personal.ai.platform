@@ -42,7 +42,7 @@ Offline bundle deployment:
 bash ops/bootstrap-controller.sh --offline --bundle /path/to/platform.bundle <approved-40-character-git-commit>
 ```
 
-A retained CI candidate bundle is compatible with this offline bootstrap path. Using that bundle still requires independent production authorization of the exact commit. Candidate generation, artifact retention and attestation do not authorize deployment.
+A retained CI candidate bundle is compatible with this offline bootstrap path. Using that bundle still requires explicit operator authorization of the exact commit. Candidate generation, artifact retention and attestation do not authorize deployment.
 
 Explicit recovery:
 
@@ -98,7 +98,7 @@ New and recovery bootstraps copy `ansible/inventory/localhost.example.yml` only 
 
 Ordinary Ollama validation checks the HTTP service, the ROCm profile, ROCm GPU discovery and retained Vulkan prerequisites. It does not acquire models, switch to Vulkan or run inference.
 
-Privileged playbooks must prompt for the sudo password with `--ask-become-pass`. Do not rely on a previous `sudo -v` timestamp.
+Privileged playbooks must prompt for the sudo password with `--ask-become-pass`. Do not rely on a previous `sudo -v` timestamp. The only approved exception is the single deployment command below, where one fresh interactive sudo authentication starts a bounded transient job.
 
 The selected controller revision is the `venv` symlink target. The applied platform revision is `managed/active-revision` and is recorded only after Ollama and llama.cpp management and validation succeed. Ordinary deployment preserves an already-correct inference-profile marker and reports a change only when that marker is written. Ansible play recaps are cumulative when several playbooks run in one invocation.
 
@@ -172,15 +172,30 @@ If `/srv/platform` is unavailable, bootstrap with `--recovery` and keep using th
 
 ## Single deployment command
 
-From an authorized Windows client, after bootstrap and the reviewed private baseline exist:
+Run from a clean checkout of accepted `main`, after bootstrap, the reviewed private baseline and an initial applied revision exist:
 
 ```
-.\ops\Invoke-PlatformDeploy.ps1 -Revision <approved-40-character-git-commit> -Target <user@platform-host>
+.\ops\Invoke-PlatformDeploy.ps1                  # deploy current qualified main
+.\ops\Invoke-PlatformDeploy.ps1 -Revision <sha>  # require that main equals <sha>
+.\ops\Invoke-PlatformDeploy.ps1 -Check           # eligibility, preflight and dry run; changes nothing
+.\ops\Invoke-PlatformDeploy.ps1 -Status          # read-only, unprivileged, works without GitHub
+.\ops\Invoke-PlatformDeploy.ps1 -Rollback        # return to the previous good revision, works without GitHub
 ```
 
-The command uses OpenSSH with a remote TTY. It does not install Ansible or WSL on the client. Use `-Check` for check-mode validation. Privileged Ollama and llama.cpp tasks prompt for the interactive Ansible become password.
+Pass `-Target <user@platform-host>` or store `{"target": "<user@platform-host>"}` in `~/.config/personal-ai-platform/deploy.json`. `PLATFORM_DEPLOY_CONFIG` may name another file outside the repository. The client needs Python, Git, OpenSSH and an authenticated GitHub CLI.
 
-This SSH path remains the current deployment and recovery method. Independent signed production authorization is defined in [authorization](authorization.md). Read-only release inspection uses `python ops/platform_release.py inspect`. Anonymous consumer discovery uses `python ops/platform_consumer.py --discover-only`. One verification-only cycle uses `python ops/platform_controller.py`. Source definitions for the verification-only systemd timer are in `ansible/playbooks/install-verification.yml`, `ansible/playbooks/activate-verification.yml` and `ansible/playbooks/disable-verification.yml`. GitHub CLI provisioning is a separate playbook, `ansible/playbooks/provision-verification-gh.yml`. Signer-policy provisioning is `ansible/playbooks/provision-verification-signer-policy.yml`. Independent trust-root acquisition is `ansible/playbooks/acquire-verification-trust-roots.yml`. Authoritative replay-state bootstrap is `ansible/playbooks/bootstrap-verification-state.yml`. Those playbooks are not part of ordinary deployment. Installation does not acquire GitHub CLI, signer policy, trust roots or replay state. Live replay-state initialization, timer activation and automated apply are not authorized by this source increment. Manual recovery remains available.
+The command verifies the CI candidate and its provenance, rechecks `main`, and uploads to a private directory under `~/.platform-deploy-staging`. After you confirm, one sudo authentication starts the transient `platform-deploy` unit. The job continues if SSH disconnects and is limited to about 2 hours 10 minutes. Logs are in `journalctl -u platform-deploy`. State, history and verified sources live in `/var/lib/personal-ai-platform/deployment`.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Success, or already at the revision |
+| 2 | Refused; the platform was not changed |
+| 3 | Failed; the last good revision was reapplied and validated |
+| 4 | Operator action required; run `-Status` |
+
+Refusals before apply trigger no recovery. A failure during apply, health validation or recording gets one attempt to reapply the last good revision. This is not atomic: packages, accounts and models remain. After a failed recovery, reboot or killed job, the next deployment or `-Rollback` asks whether to resume or roll back. If GitHub is unavailable, only `-Rollback` is available. A manual deployment that changes `active-revision` after history exists makes the command refuse until the records are reconciled.
+
+The manual commands above remain available for recovery. The retained signed-release design is described in [authorization](authorization.md). Read-only release inspection uses `python ops/platform_release.py inspect`. Anonymous consumer discovery uses `python ops/platform_consumer.py --discover-only`. One verification-only cycle uses `python ops/platform_controller.py`. Source definitions for the verification-only systemd timer are in `ansible/playbooks/install-verification.yml`, `ansible/playbooks/activate-verification.yml` and `ansible/playbooks/disable-verification.yml`. GitHub CLI provisioning is a separate playbook, `ansible/playbooks/provision-verification-gh.yml`. Signer-policy provisioning is `ansible/playbooks/provision-verification-signer-policy.yml`. Independent trust-root acquisition is `ansible/playbooks/acquire-verification-trust-roots.yml`. Authoritative replay-state bootstrap is `ansible/playbooks/bootstrap-verification-state.yml`. Those playbooks are not part of ordinary deployment. Installation does not acquire GitHub CLI, signer policy, trust roots or replay state. Live replay-state initialization, timer activation and automated apply are not authorized by this source increment. Manual recovery remains available.
 
 A future authorized GitHub CLI provisioning run supplies an independently verified executable, its approved SHA-256 digest and an optional version label for operator records. The playbook validates the source bytes, promotes them onto the protected path and writes `/etc/personal-ai-platform/verifier/gh.sha256`. It does not download upstream material, modify system `PATH` or execute the unverified source. Verification units must be inactive and the timer disabled. Operational controller invocation and production readiness accept only `/srv/platform/verifier/gh/gh` and `/etc/personal-ai-platform/verifier/gh.sha256`. Identical reapplication preserves the existing executable and pin. Replacement requires `platform_verify_gh_replace=true`. Interrupted states fail closed until `platform_verify_gh_recover=true` classifies the remaining resources against the approved digest. Do not derive a new pin by hashing an unexpected installed executable.
 

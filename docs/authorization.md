@@ -1,5 +1,7 @@
 # Independent production authorization
 
+> **Historical status.** AD-37 through AD-41 in [architecture](architecture.md) now govern production delivery. Where they conflict, AD-38 supersedes the signed-authorization and sequence requirements (AD-19, AD-21, AD-23), the separate apply controller (AD-28), E5 and the "no unsigned fallback" rule below. OPEN-02 is retired as superseded. The text below is kept because it still describes the retained verifier. Signing material, signer policy, replay state and the operating timer are preserved unmodified.
+
 CI success, candidate retention and GitHub attestation do not authorize production deployment. Production apply requires a separately signed authorization of the exact tested bytes.
 
 This document describes the local authorization, verification and promotion-preflight foundation. It does not provision production keys, publish releases or deploy the host.

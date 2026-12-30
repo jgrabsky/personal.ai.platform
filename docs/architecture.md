@@ -22,14 +22,56 @@ Current operational capability remains operator-initiated:
 - Deployment uses an explicitly approved full Git commit SHA and a clean isolated checkout of that revision.
 - Manual recovery remains available from an approved checkout or Git bundle.
 
-Approved future direction, not yet implemented on the host:
+## Delivery architecture
 
-- Production authorization is an independent signed approval of exact tested bytes. See [authorization](authorization.md). Read-only release inspection and dry-run publication planning do not authorize publication.
-- Production releases will be immutable GitHub Releases.
-- The platform host will retrieve published releases anonymously and poll on a host-owned five-minute schedule. See AD-26 through AD-36 in [authorization](authorization.md).
-- Discovery, verification and staging are unprivileged. Privileged apply remains a separately protected later controller.
-- Verification-only systemd units are installed on the host and remain inactive. Host apply, recovery automation, timer activation and notification remain later increments.
-- A successful merge, CI run, candidate artifact or attestation still does not authorize production.
+The approved production delivery architecture is **Operator-Initiated Push Deployment with Host-Local Ansible**, accepted in 03C-05-ADR-01. It replaces the earlier "Option B — Approved Continuous Delivery" design. A successful merge, CI run, candidate artifact or attestation still does not authorize production.
+
+- AD-37: DEV-initiated push deployment uses the existing PowerShell launcher, verified SSH and the existing GEEKOM host-local Ansible runtime.
+- AD-38: Explicit operator confirmation plus interactive SSH and sudo authentication authorizes a production deployment. Normal deployment is forward-only; downgrade requires explicit rollback.
+- AD-39: The deployment input is the existing CI-generated candidate, bound to an exact commit and tree, with protected CI eligibility and DEV-side provenance verification.
+- AD-40: Deployment runs as a bounded host-local transient job with durable history, deployment-wide mutation exclusion, health validation and controlled recovery.
+- AD-41: Continuous polling is retired reversibly, only after successful acceptance of the replacement and under separate authorization.
+
+### Disposition of earlier decisions
+
+AD-01 through AD-14 come from the 03C-05B authorization record. AD-19 through AD-36 are defined in [authorization](authorization.md).
+
+| Decision | Subject | Disposition |
+|---|---|---|
+| AD-01 | Publish reviewed source before production deployment | Retained |
+| AD-02 | GitHub-hosted Actions for CI | Retained |
+| AD-03 | Independent signed authorization of an exact release | Superseded by AD-38 |
+| AD-04 | Immutable GitHub Releases | No longer required for delivery |
+| AD-05 | Anonymous outbound HTTPS retrieval from GEEKOM | No longer required for delivery |
+| AD-06 | Host-owned systemd deployment service | Amended by AD-40: transient job |
+| AD-07 | Five-minute deployment polling | No longer required for delivery |
+| AD-08 | Defer deployment during busy or uncertain inference | Amended: the deployment refuses immediately |
+| AD-09 | Automated recovery of verified reversible changes | Amended by AD-40: one bounded reapplication |
+| AD-10 | Private email notification and local deployment history | Amended: local history and direct reporting |
+| AD-11 | Protected main branch with required CI checks | Retained |
+| AD-12 | Native Cursor Bugbot review with explicit manual fallback | Retained |
+| AD-13 | No additional spending initially | Retained |
+| AD-14 | Reusable deployment conventions in this repository | Retained |
+| AD-15 | Wording unavailable | Unknown |
+| AD-16 to AD-18 | Wording unavailable; PR #2 implemented them as candidate generation | Candidate generation retained under AD-39 |
+| AD-19, AD-21, AD-23 | Signed authorization, sequence, approval lifetime | Superseded by AD-38 where they conflict |
+| AD-20 | Signing-key custody | Retained |
+| AD-22, AD-26 | Immutable releases, five-minute timer | No longer required for delivery |
+| AD-24 | Current main at promotion | Amended: checked before the deployment session starts |
+| AD-25 | Provenance and trust freshness | Amended by AD-39: verified on demand on DEV |
+| AD-27, AD-30, AD-31, AD-33, AD-35 | Verifier operation | Continue to govern the retained verifier while it operates |
+| AD-28 | Separate privileged apply controller | Superseded with E5 |
+| AD-29 | Protected deployment state | Amended by AD-40: root-controlled deployment record |
+| AD-32 | Qualify logic before host integration | Retained in principle |
+| AD-34, AD-36 | Signer policy and replay state | Preserved unmodified |
+
+AD-38 also supersedes the OPEN-01 "no unsigned fallback" rule where it conflicts with AD-37 through AD-41. OPEN-02 is retired as superseded by AD-38. E5-OBS-01 and 05G-OBS-01 do not apply to this architecture. E4-OBS-03 and E4C-04-OBS-02 apply to staging. The E4 workstream is closed and E4C-DEF-04 is accepted. Signing material is preserved, and the operating verification timer stays in place until separately authorized retirement.
+
+### Trust and residual risk
+
+The host orchestrator, `ops/platform_push_host.py`, is read from the committed launcher checkout on accepted `main` and pinned by SHA-256 in root-controlled storage. It is never loaded from the candidate. Privileged playbooks run from root-controlled checkouts. The controller virtual environment and private baseline remain operator-owned, as before.
+
+The operator holds general sudo authority. These controls guard against mistakes and accidental substitution. They do not contain a compromised DEV or a malicious administrator.
 
 ## Scope
 
@@ -115,7 +157,7 @@ The controller needs read access to the approved commit. It does not need Git wr
 - If the repository is private, copy a Git bundle or an existing checkout from an authorized client, or use a server-local read-only deploy key.
 - Offline bundle deployment is explicit. Fetch failures are not ignored.
 - After successful trusted `main` CI, the repository may stage a self-contained Git bundle and manifest as a release candidate. Staging, digest verification and GitHub-native attestation do not authorize production execution.
-- Production execution requires independently verified provenance and a separately signed authorization of those exact bytes.
+- Production execution requires provenance verified on DEV and explicit operator authorization under AD-38.
 - Do not embed credentials in this repository.
 
 ## Controller packages

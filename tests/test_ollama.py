@@ -241,7 +241,7 @@ class GpuFallbackTest(unittest.TestCase):
         self.assertNotIn("notify: Reload systemd and restart ollama", role)
 
     def test_ordinary_deploy_does_not_qualify_or_acquire_models(self) -> None:
-        deploy = (ROOT / "ops" / "Invoke-PlatformDeploy.ps1").read_text(encoding="utf-8")
+        deploy = (ROOT / "ops" / "platform_push_host.py").read_text(encoding="utf-8")
         self.assertNotIn("qualify-ollama-rocm.yml", deploy)
         self.assertNotIn("qualify-ollama-vulkan.yml", deploy)
         self.assertNotIn("enable-ollama-vulkan.yml", deploy)
@@ -255,12 +255,14 @@ class GpuFallbackTest(unittest.TestCase):
         self.assertIn("ollama_active_profile: ollama-rocm", manage)
 
     def test_deploy_uses_interactive_become_password_and_records_applied_revision_last(self) -> None:
-        deploy = (ROOT / "ops" / "Invoke-PlatformDeploy.ps1").read_text(encoding="utf-8")
-        self.assertIn("ssh -t -o StrictHostKeyChecking=yes", deploy)
-        self.assertIn("--become --ask-become-pass", deploy)
+        deploy = (ROOT / "ops" / "platform_push_host.py").read_text(encoding="utf-8")
+        client = (ROOT / "ops" / "platform_push.py").read_text(encoding="utf-8")
+        self.assertIn('["ssh", "-t" if interactive else "-T", *SSH_OPTIONS', client)
+        self.assertIn('"-o", "StrictHostKeyChecking=yes"', client)
+        self.assertIn('["sudo", "-k", "--"', deploy)
         self.assertNotIn("sudo -v", deploy)
         self.assertIn("Interactive TTY is required for privileged deployment.", deploy)
-        self.assertLess(deploy.index("playbooks/validate-ollama.yml"), deploy.index("playbooks/manage-controller.yml"))
+        self.assertLess(deploy.index("host.health(source, rev)"), deploy.index("host.record(source, rev)"))
         self.assertIn("Applied platform revision:", deploy)
         self.assertIn("Platform deployment succeeded.", deploy)
         cfg = (ROOT / "ansible" / "ansible.cfg").read_text(encoding="utf-8")
