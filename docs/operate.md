@@ -191,7 +191,7 @@ The command runs in this order:
 3. Show the exact target, current revision, proposed revision and tree, and ask for confirmation.
 4. Check again that `main` and the eligible candidate are unchanged. If not, stop.
 5. Open an interactive session. One sudo authentication starts the transient `platform-deploy` unit.
-6. The job takes the mutation lock and rechecks host state before changing anything.
+6. The job takes the mutation lock, rechecks host state and records the transaction before bootstrap changes the controller selector.
 
 A merge after step 4 does not affect the confirmed deployment. `-Check` runs the read-only preflight and `manage-platform.yml` in Ansible check mode with the installed controller environment. Check mode skips locking, runtime installation and service changes, and `-Check` does not build the new controller environment or run post-deployment health checks. `-Status` reports recorded state and systemd service state only. If the revision is already applied, the command changes nothing, and refuses when the controller selector or service state is inconsistent.
 
@@ -206,7 +206,8 @@ The job continues if SSH disconnects and is limited to about 2 hours 10 minutes.
 
 | Failure | Result |
 |---|---|
-| Refusal before apply, including busy inference, held lock or failed bootstrap | Exit 2, no recovery |
+| Refusal before apply, including busy inference, held lock or bootstrap failure that left the selector unchanged | Exit 2, no recovery |
+| Bootstrap failure after the selector changed | Exit 4, no automatic recovery |
 | Ansible task failure during apply or health validation | One attempt to reapply the last good revision |
 | Timeout, killed process, other Ansible exit, lost lock | Exit 4, no automatic recovery |
 | Failure recording `active-revision` or saving deployment state | Exit 4, no automatic recovery |
@@ -217,7 +218,11 @@ Recovery reapplies `manage-platform.yml` from the last good revision and then va
 
 If the outcome of a dispatch is unclear, run `-Status`. A second deployment is refused while the job runs.
 
-The first deployment adopts the existing `active-revision` after confirming that the controller selector, retained checkout and services agree. The command refuses when established history is missing or corrupt, or when a manual deployment changed `active-revision`. To adopt the host again deliberately, move both `/var/lib/personal-ai-platform/deployment` and `deployment.initialized` aside as root. If a job died between bootstrap and apply, the selector can point at the new revision. Reselect the applied revision with `ops/bootstrap-controller.sh` before deploying again.
+The first deployment adopts the existing `active-revision` after confirming that the controller selector, retained checkout and services agree. The command refuses when established history is missing or corrupt, or when a manual deployment changed `active-revision`. To adopt the host again deliberately, move both `/var/lib/personal-ai-platform/deployment` and `deployment.initialized` aside as root. An interruption at any point from bootstrap onward leaves an open transaction, and `-Rollback` restores the last good revision without running the failed candidate. Forward deployment refuses when the selector was changed outside this command.
+
+`-Rollback` does not need the current deployment to be healthy or its controller environment to be intact. It checks storage, the package database, unrelated failed units and inference activity with the previous revision's tools, and may stop an inference service that is unresponsive. It still refuses busy or resident inference, and a responsive service whose activity cannot be determined.
+
+Use the manual [Deployment](#deployment), [Rollback](#rollback) and [Recovery](#recovery) procedures when no previous revision is recorded, history or the previous revision's resources are lost, storage or packages need repair, or the host is otherwise in a state this command cannot classify. Those cases need an operator's judgment.
 
 Declining confirmation leaves that run's private staging directory. The next run removes such directories after 24 hours when they contain only the two staged files.
 

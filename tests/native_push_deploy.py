@@ -63,7 +63,12 @@ class FixtureHost(host.Host):
 
     # The runner's own services and packages are outside the fixture.
     def failed_units(self):
-        return []
+        return ["ollama.service"] if (self.root / "out" / "ollama-failed").exists() else []
+
+    def bootstrap(self, source, revision):
+        super().bootstrap(source, revision)
+        if (self.root / "out" / "die-after-bootstrap").exists():
+            os.kill(os.getpid(), signal.SIGKILL)
 
     def packages_clean(self):
         return True
@@ -105,7 +110,7 @@ mkdir -p "$c/venvs/$rev"
 [ -d "$c/venvs/$rev/bin" ] || cp -a "$c/template" "$c/venvs/$rev/bin"
 ln -sfn "$c/venvs/$rev" "$c/venv"
 """
-    files["ansible/playbooks/validate.yml"] = play(shell("true"), "false")
+    files["ansible/playbooks/validate.yml"] = play(shell(f"test ! -e {out}/ollama-failed"), "false")
     for name in host.HEALTH:
         files[f"ansible/playbooks/{name}"] = play(shell(f"test ! -e {out}/unhealthy-$(cat ../../marker)"))
 
@@ -351,6 +356,39 @@ def main(root, operator, ansible_bin, repo_source):
     host.start(fixture, plan, staging, source)
     require(outcome(plan)["code"] == 0, f"restart after timeout failed: {host.load_state(layout)['last_job']}")
     print("push_restart_after_timeout=passed")
+
+    # The job dies after replacing the selector and before apply.
+    out = root / "out"
+    (out / "applied").write_text("old\n")
+    (out / "die-after-bootstrap").touch()
+    plan, staging = plan_for("new", new, new_tree)
+    host.start(fixture, plan, staging, source)
+    wait_for(lambda: not fixture.unit_active(), "interrupted bootstrap")
+    (out / "die-after-bootstrap").unlink()
+    state = host.load_state(layout)
+    require(state["transaction"]["phase"] == "prepare" and state["applied"]["revision"] == old, "interruption unrecorded")
+    require(fixture.selected() == new and (out / "applied").read_text().strip() == "old", "wrong interruption point")
+    status = "\n".join(host.describe(fixture))
+    require("Interrupted transaction" in status and f"Controller selector: {new}" in status, status)
+    refused(lambda: plan_for("new", new, new_tree, answer=""), "deployment proceeded over an interruption")
+    plan, staging = plan_for("new", new, new_tree, mode="rollback")
+    host.start(fixture, plan, staging, source)
+    require(outcome(plan)["code"] == 0 and fixture.selected() == old, "selector not restored")
+    print("push_interrupted_bootstrap=passed")
+
+    # Explicit rollback while the current inference service has failed.
+    plan, staging = plan_for("new", new, new_tree)
+    host.start(fixture, plan, staging, source)
+    require(outcome(plan)["code"] == 0, "redeploy failed")
+    (out / "ollama-failed").touch()
+    plan, staging = plan_for("bad", bad, bad_tree)
+    host.start(fixture, plan, staging, source)
+    require(outcome(plan)["code"] == host.EXIT_REFUSED, "forward deployment ignored a failed unit")
+    plan, staging = plan_for("new", new, new_tree, mode="rollback")
+    host.start(fixture, plan, staging, source)
+    require(outcome(plan)["code"] == 0 and fixture.selected() == old, "rollback from failed service failed")
+    require((out / "applied").read_text().strip() == "old", "old revision not reapplied")
+    print("push_unhealthy_rollback=passed")
     print("native_push_deploy_qualification=passed")
 
 

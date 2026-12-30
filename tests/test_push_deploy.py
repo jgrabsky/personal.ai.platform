@@ -24,6 +24,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 
 import platform_authorization
 import platform_candidate
+import platform_llamacpp as llamacpp
 import platform_lock
 import platform_provenance
 import platform_push as push
@@ -168,6 +169,71 @@ class FakeHost(host.Host):
 
     def dry_run(self, source, revision, scratch, applied):
         self.step("dry-run")
+
+
+class SimulatedHost(FakeHost):
+    """Runs the real preflight and the real activity rules against simulated services."""
+
+    def __init__(self, layout):
+        super().__init__(layout)
+        self.units = {"ollama": "active", "llamacpp": "inactive"}
+        self.activity = "idle"
+        self.ready = True
+        self.other_failed: list[str] = []
+        self.storage_ok = True
+        self.checked: list[str] = []
+
+    prevalidate = host.Host.prevalidate
+    require_recoverable = host.Host.require_recoverable
+
+    def failed_units(self):
+        return self.other_failed + [f"{u}.service" for u, v in self.units.items() if v == "failed"]
+
+    def packages_clean(self):
+        return True
+
+    def observed(self, unit):
+        state = self.units[unit]
+        if state in ("inactive", "failed"):
+            value = "inactive"
+        elif state != "active":
+            value = "unknown"
+        else:
+            value = self.activity
+        return {"runtime": unit, "state": value, "detail": value, "limitation": ""}
+
+    def helper(self, source, venv, module, *args):
+        assert self.locked
+        command = args[0]
+        if module == "platform_storage.py":
+            if not self.storage_ok:
+                raise host.StepFailed("storage identity mismatch")
+            return ""
+        try:
+            if command == "validate-switch":
+                return "\n".join(llamacpp.validate_profile_switch({}, "ollama-rocm"))
+            if command == "validate-rollback":
+                return "\n".join(llamacpp.validate_rollback({}, args[2]))
+            return json.dumps({u: self.observed(u) for u in self.units})
+        except llamacpp.LlamaCppError as exc:
+            raise host.StepFailed(str(exc)) from exc
+
+    def run(self, argv, **kwargs):
+        if argv[1] == "stop":
+            self.calls.append(f"stop:{argv[2]}")
+            self.units[argv[2]] = "inactive"
+        return subprocess.CompletedProcess(argv, 0, self.units[argv[2]], "")
+
+    def playbook(self, source, venv, revision, names, **kwargs):
+        self.checked.append(revision)
+        if self.failed_units():
+            raise host.StepFailed("validate.yml failed")
+
+    def apply(self, source, revision):
+        super().apply(source, revision)
+        self.helper(source, None, "platform_llamacpp.py", "validate-switch")
+        self.units = {"ollama": "active", "llamacpp": "inactive"}
+        self.activity, self.ready = "idle", True
 
 
 class HostTest(unittest.TestCase):
@@ -513,6 +579,158 @@ class HostTest(unittest.TestCase):
         for wanted in (f"Applied platform revision: {B}", f"Rollback target: {A}", "Last outcome: succeeded",
                        "Last failure: recovered", "Recovery required: no", "Service health: ok"):
             self.assertIn(wanted, text)
+
+
+class RecoveryTest(HostTest):
+    def deployed(self):
+        self.host = SimulatedHost(self.layout)
+        for name, value in (("service_run_state", lambda u: self.host.units[u]),
+                            ("ollama_activity", lambda: self.host.observed("ollama")),
+                            ("llamacpp_activity", lambda _p: self.host.observed("llamacpp")),
+                            ("ollama_unknown_allows_restore", lambda: not self.host.ready),
+                            ("llamacpp_unknown_allows_restore", lambda _p: not self.host.ready),
+                            ("read_active_profile", lambda: "ollama-rocm")):
+            patcher = mock.patch.object(llamacpp, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.assertEqual(self.run_session(), 0)
+        self.host.calls.clear()
+
+    def assert_rolled_back(self):
+        self.assertEqual(self.run_session("rollback"), 0, self.output.getvalue())
+        self.assertEqual(self.state()["applied"]["revision"], A)
+        self.assertEqual(self.host.choice, A)
+        self.assertEqual(host.recorded_revision(self.layout), A)
+        self.assertLess(self.host.calls.index("health:a"), self.host.calls.index("record:a"))
+        self.assertFalse(any(c.endswith(":b") for c in self.host.calls))
+
+    def test_rollback_from_unhealthy_current_deployment(self):
+        self.deployed()
+        cases = (
+            lambda h: None,
+            lambda h: h.units.update(ollama="inactive"),
+            lambda h: h.units.update(ollama="failed"),
+            lambda h: h.units.update(llamacpp="failed"),
+            lambda h: h.units.update(ollama="activating"),
+            lambda h: setattr(h, "activity", "unknown"),
+            lambda h: setattr(h, "healthy", False),
+            lambda h: shutil.rmtree(self.layout.controller / "venvs" / B),
+        )
+        for index, damage in enumerate(cases):
+            with self.subTest(index):
+                if index:
+                    self.assertEqual(self.run_session(), 0)
+                self.host.calls.clear()
+                self.host.ready = False
+                damage(self.host)
+                self.assert_rolled_back()
+                self.host.healthy = True
+
+    def test_forward_deployment_keeps_strict_preflight(self):
+        self.deployed()
+        for unit_state in ("failed", "activating"):
+            self.host.units["ollama"] = unit_state
+            self.assertEqual(self.run_session(rev=C), host.EXIT_REFUSED)
+        self.host.units["ollama"] = "active"
+        self.host.choice = C
+        with self.assertRaisesRegex(host.Refused, "controller selects"):
+            self.run_session(rev=C)
+        self.assertFalse(any(c.startswith(("apply", "stop")) for c in self.host.calls))
+
+    def test_rollback_keeps_safety_prerequisites(self):
+        self.deployed()
+        cases = (
+            (lambda h: setattr(h, "storage_ok", False), "storage"),
+            (lambda h: setattr(h, "activity", "resident"), "resident"),
+            (lambda h: setattr(h, "activity", "unknown"), "healthy and activity is unknown"),
+            (lambda h: h.other_failed.append("other.service"), "Unrelated"),
+        )
+        for damage, message in cases:
+            self.host.storage_ok, self.host.activity, self.host.other_failed = True, "idle", []
+            damage(self.host)
+            self.assertEqual(self.run_session("rollback"), host.EXIT_REFUSED)
+            self.assertIn(message, self.state()["last_job"]["message"])
+        self.host.other_failed = []
+        self.host.fail = {"lock"}
+        self.assertEqual(self.run_session("rollback"), host.EXIT_REFUSED)
+        self.host.fail = set()
+        shutil.rmtree(self.layout.controller / "revisions" / A)
+        self.assertEqual(self.run_session("rollback"), host.EXIT_REFUSED)
+        self.assertFalse(any(c.startswith(("apply", "stop", "bootstrap")) for c in self.host.calls))
+        self.assertEqual(self.state()["applied"]["revision"], B)
+
+    def test_interruption_at_each_stage(self):
+        for stage in ("bootstrap:b", "apply:b", "health:b", "record:b"):
+            with self.subTest(stage):
+                self.host.crash = stage
+                with self.assertRaises(KeyboardInterrupt):
+                    self.run_session()
+                self.host.crash = None
+                self.assertEqual(self.state()["applied"]["revision"], A)
+                self.assertIsNotNone(self.state()["transaction"])
+                self.host.calls.clear()
+                self.assertEqual(self.run_session("rollback"), 0)
+                self.assertEqual((self.host.choice, host.recorded_revision(self.layout)), (A, A))
+                self.assertFalse(any(c.endswith(":b") for c in self.host.calls))
+
+    def test_interruption_between_selector_and_apply(self):
+        bootstrap = self.host.bootstrap
+
+        def dies(source, revision):
+            self.assertEqual(self.state()["transaction"]["phase"], "prepare")
+            bootstrap(source, revision)
+            raise KeyboardInterrupt
+
+        self.host.bootstrap = dies
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_session()
+        self.host.bootstrap = bootstrap
+        self.host.calls.clear()
+        text = "\n".join(host.describe(self.host))
+        for wanted in ("Interrupted transaction", "phase prepare", "Recovery required: yes",
+                       f"Applied platform revision: {A}", f"Controller selector: {B}", f"Rollback target: {A}"):
+            self.assertIn(wanted, text)
+        for rev in (A, B, C):
+            with self.assertRaisesRegex(host.Refused, "left unchanged"):
+                self.run_session(rev=rev, answers=("",))
+        self.assertEqual(self.host.calls, [])
+        self.assertEqual(self.run_session("rollback"), 0)
+        self.assertEqual(self.host.calls, ["start", "acquire", "repair", "bootstrap:a", "apply:a",
+                                           "health:a", "record:a", "release"])
+        self.assertEqual(self.host.choice, A)
+
+    def test_bootstrap_failure_after_selector_change_stays_open(self):
+        bootstrap = self.host.bootstrap
+
+        def fails(source, revision):
+            bootstrap(source, revision)
+            raise host.OutOfTime("slow")
+
+        self.host.bootstrap = fails
+        self.assertEqual(self.run_session(), host.EXIT_ACTION)
+        self.assertEqual(self.state()["transaction"]["outcome"], "failed")
+        self.assertNotIn("apply:a", self.host.calls)
+        self.host.bootstrap = bootstrap
+        self.host.fail = {"bootstrap:a"}
+        self.assertEqual(self.run_session("rollback"), host.EXIT_REFUSED)
+        self.assertEqual(self.state()["transaction"]["to"]["revision"], B)
+        self.host.fail = set()
+        self.assertEqual(self.run_session("rollback"), 0)
+
+    def test_interrupted_recovery_is_not_repeated(self):
+        self.host.fail, self.host.crash = {"apply:b"}, "apply:a"
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_session()
+        self.assertEqual(self.state()["transaction"]["phase"], "recovery-apply")
+        self.host.calls.clear()
+        with self.assertRaises(host.Refused):
+            self.run_session(answers=("",))
+        self.assertEqual(self.host.calls, [])
+
+
+# Reuse the fixture without running the inherited cases twice.
+for _name in [n for n in vars(HostTest) if n.startswith("test_")]:
+    setattr(RecoveryTest, _name, None)
 
 
 class HostCommandTest(unittest.TestCase):

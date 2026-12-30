@@ -861,6 +861,9 @@ def describe(host: Host) -> list[str]:
     if tx:
         recorded = recorded_revision(host.layout)
         lines.append(f"Recorded active-revision: {recorded}")
+    chosen = host.selected()
+    if tx or chosen != applied:
+        lines.append(f"Controller selector: {chosen or 'none'}")
     healthy, text = host.runtime_status()
     lines.append(f"Service health: {'ok' if healthy else 'attention'} ({text})")
     target = rollback_target(state)
@@ -914,8 +917,7 @@ def propose(host: Host, request: dict[str, Any], staging: pathlib.Path) -> dict[
             raise Refused("No previous successful revision is recorded for rollback.")
         return {"plan": recorded("rollback", chosen), "alternate": None}
 
-    if state is None or request["revision"] == applied:
-        require_consistent_controller(host, applied)
+    require_consistent_controller(host, applied)
     if request["revision"] == applied and mode == "deploy":
         if state is not None and state["applied"]["tree"] != request["tree"]:
             raise Refused("The recorded tree does not match the candidate")
@@ -1226,7 +1228,9 @@ def _run_job(host: Host, plan: dict[str, Any], job: pathlib.Path) -> int:
 
     previous = state["applied"]
     good = source_path(layout, previous["revision"])
-    repairing = plan["action"] in ("resume", "recover")
+    repairing = plan["action"] != "deploy"
+    # Going back must not depend on the health or controller environment of the current revision.
+    checker, checked = (target, revision) if plan["action"] in ("rollback", "recover") else (good, previous["revision"])
     locked = False
     try:
         require_protected(layout, good)
@@ -1234,12 +1238,15 @@ def _run_job(host: Host, plan: dict[str, Any], job: pathlib.Path) -> int:
         host.lock(good, "acquire")
         locked = True
         check_binding(host, plan)
-        host.prevalidate(good, previous["revision"], repairing=repairing)
+        if not repairing:
+            require_consistent_controller(host, applied)
+        elif plan["action"] == "rollback":
+            host.require_recoverable(revision)
+        host.prevalidate(checker, checked, repairing=repairing)
         if adopting:
             host.require_adoptable(good, applied)
             save_state(layout, state)
             adopting = False
-        host.bootstrap(target, revision)
         host.remaining()
     except (Refused, StepFailed, OSError, ValueError) as exc:
         if locked:
@@ -1251,6 +1258,8 @@ def _run_job(host: Host, plan: dict[str, Any], job: pathlib.Path) -> int:
 
     try:
         stamp = now()
+        untouched = json.loads(json.dumps(state))
+        selected = host.selected()
         interrupted = state["transaction"]
         kind = interrupted["action"] if interrupted and plan["action"] == "resume" else plan["action"]
         if kind == "resume":
@@ -1288,6 +1297,19 @@ def _run_job(host: Host, plan: dict[str, Any], job: pathlib.Path) -> int:
             host.health(source, rev)
             phase(prefix + "record")
             host.record(source, rev)
+
+        # Bootstrap replaces the controller selector, so the transaction is recorded first.
+        try:
+            phase("prepare")
+            host.bootstrap(target, revision)
+            host.remaining()
+        except (Refused, StepFailed, OSError, ValueError) as exc:
+            if host.selected() == selected:
+                state = untouched
+                return persist(EXIT_REFUSED, f"Refused before changing the platform: {clean(exc)}")
+            problem = clean(f"prepare: {exc}")
+            tx.update(outcome="failed", detail=problem, updated_at=now())
+            return persist(EXIT_ACTION, f"Operator action required: {problem}")
 
         host.budget(layout.apply_budget)
         try:
