@@ -76,6 +76,20 @@ class FixtureHost(host.Host):
     def unit_state(self, unit):
         return "active" if unit == "ollama" else "inactive"
 
+    def operational_health(self, *, privileged):
+        runtime = host.UNHEALTHY if (self.root / "out" / "ollama-failed").exists() else host.HEALTHY
+        return {
+            "profile": "ollama-rocm", "service": runtime, "endpoint": runtime, "model": runtime,
+            "devices": runtime, "discovery": runtime, "runtime": runtime, "inference": host.NOT_APPLICABLE,
+            "detail": "fixture", "limitation": "",
+        }
+
+    def require_operational_health(self):
+        report = self.operational_health(privileged=True)
+        if report["runtime"] != host.HEALTHY:
+            raise host.Refused("The active operational baseline is not healthy: fixture")
+        return report
+
     def job_command(self, orchestrator, job_id):
         return [sys.executable, "-I", "-B", str(HERE / "native_push_deploy.py"), "job", str(self.root),
                 self.operator, job_id, host.LOCK_ANCHOR]

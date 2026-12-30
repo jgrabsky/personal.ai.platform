@@ -29,7 +29,7 @@ The approved production delivery architecture is **Operator-Initiated Push Deplo
 - AD-37: DEV-initiated push deployment uses the existing PowerShell launcher, verified SSH and the existing GEEKOM host-local Ansible runtime.
 - AD-38: Explicit operator confirmation plus interactive SSH and sudo authentication authorizes a production deployment. Normal deployment is forward-only; downgrade requires explicit rollback.
 - AD-39: The deployment input is the existing CI-generated candidate, bound to an exact commit and tree, with protected CI eligibility and DEV-side provenance verification.
-- AD-40: Deployment runs as a bounded host-local transient job with durable history, deployment-wide mutation exclusion, health validation and controlled recovery.
+- AD-40: Deployment runs as a bounded host-local transient job with durable history, deployment-wide mutation exclusion, health validation and controlled recovery. Health validation includes the active operational baseline: service state, endpoint, required model presence, and for the ROCm profile current-invocation GPU discovery.
 - AD-41: Continuous polling is retired reversibly, only after successful acceptance of the replacement and under separate authorization.
 
 ### Disposition of earlier decisions

@@ -2291,6 +2291,155 @@ def qualify_selector_idempotency() -> None:
         print("native_selector_idempotency_qualification=passed")
 
 
+def qualify_gpu_startup() -> None:
+    sys.path.insert(0, str(ROOT / "ops"))
+    import platform_health
+
+    unit_values = {
+        "ollama_user": "ollama",
+        "ollama_group": "ollama",
+        "ollama_gpu_groups": ["render"],
+        "ollama_cache_dir": "/srv/ai/cache/ollama",
+        "ollama_runtime_root": "/srv/ai/runtimes/ollama",
+        "ollama_host": "127.0.0.1:11434",
+        "ollama_models_dir": "/srv/ai/models/ollama",
+        "ollama_active_profile": "ollama-rocm",
+        "ollama_health_root": "/usr/lib/personal-ai-platform",
+        "ollama_vulkan_device": "0",
+    }
+    rendered = render_template(
+        ANSIBLE_DIR / "roles" / "ollama_rocm" / "templates" / "ollama.service.j2",
+        unit_values,
+    )
+    for expected in (
+        "wait-devices --timeout 45",
+        "wait-discovery --profile ollama-rocm --timeout 30",
+        "TimeoutStartSec=90",
+        "StartLimitBurst=3",
+        "StartLimitIntervalSec=300",
+        "DeviceAllow=/dev/kfd rw",
+        "NoNewPrivileges=true",
+    ):
+        require_text(rendered, expected, "ollama unit")
+    for unexpected in ("renderD128", "Restart=always", "sleep "):
+        forbid_text(rendered, unexpected, "ollama unit")
+    with tempfile.TemporaryDirectory(prefix="platform-gpu-") as raw:
+        fixture = pathlib.Path(raw)
+        unit_dir = fixture / "units"
+        unit_dir.mkdir()
+        helper_root = fixture / "helpers"
+        helper_root.mkdir()
+        for name in ("platform_health.py", "platform_gpu_ready.py"):
+            shutil.copy2(ROOT / "ops" / name, helper_root / name)
+            (helper_root / name).chmod(0o755)
+        dummy = fixture / "ollama"
+        dummy.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        dummy.chmod(0o755)
+        findmnt = fixture / "findmnt"
+        findmnt.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        findmnt.chmod(0o755)
+        rendered = rendered.replace("/usr/bin/findmnt", str(findmnt))
+        rendered = rendered.replace("/usr/lib/personal-ai-platform", str(helper_root))
+        rendered = rendered.replace("/srv/ai/runtimes/ollama/current/bin/ollama", str(dummy))
+        rendered = rendered.replace("User=ollama", "User=root")
+        rendered = rendered.replace("Group=ollama", "Group=root")
+        rendered = rendered.replace("SupplementaryGroups=render\n", "")
+        unit_path = unit_dir / "ollama-fixture.service"
+        unit_path.write_text(rendered, encoding="utf-8")
+        verified = run(["systemd-analyze", "verify", str(unit_path)])
+        output = (verified.stdout + verified.stderr).strip()
+        if verified.returncode != 0 or "Unknown key" in output:
+            fail(output or "ollama unit verify failed")
+        print("ollama_systemd_analyze_verify=passed")
+
+        sysroot = fixture / "sysroot"
+        (sysroot / "sys/class/kfd/kfd/topology/nodes/0").mkdir(parents=True)
+        (sysroot / "sys/class/kfd/kfd/topology/nodes/0/gpu_id").write_text("0\n", encoding="utf-8")
+        (sysroot / "sys/class/kfd/kfd/topology/nodes/0/properties").write_text(
+            "vendor_id 0\ndrm_render_minor 0\n", encoding="utf-8"
+        )
+        clock = {"now": 0.0}
+
+        def monotonic() -> float:
+            return clock["now"]
+
+        def sleep(seconds: float) -> None:
+            clock["now"] += seconds
+            if clock["now"] >= 0.5 and not (sysroot / "dev/kfd").exists():
+                node = sysroot / "sys/class/kfd/kfd/topology/nodes/1"
+                node.mkdir(parents=True)
+                (node / "gpu_id").write_text("99\n", encoding="utf-8")
+                (node / "properties").write_text("vendor_id 4098\ndrm_render_minor 129\n", encoding="utf-8")
+                (sysroot / "dev").mkdir(exist_ok=True)
+                (sysroot / "dev/kfd").write_text("", encoding="utf-8")
+                render = sysroot / "sys/class/drm/renderD129/device"
+                render.mkdir(parents=True)
+                (render / "vendor").write_text("0x1002\n", encoding="utf-8")
+                (sysroot / "dev/dri").mkdir(parents=True, exist_ok=True)
+                (sysroot / "dev/dri/renderD129").write_text("", encoding="utf-8")
+
+        messages = platform_health.wait_for_devices(
+            2, root=sysroot, require_access=False, monotonic=monotonic, sleep=sleep
+        )
+        if "renderD129" not in messages[0]:
+            fail("Delayed AMD render readiness was not observed")
+        print("gpu_delayed_readiness=passed")
+
+        missing = fixture / "missing"
+        missing.mkdir()
+        clock["now"] = 0.0
+        try:
+            platform_health.wait_for_devices(
+                1, root=missing, require_access=False, monotonic=monotonic, sleep=sleep
+            )
+            fail("Missing GPU readiness did not fail")
+        except platform_health.HealthError:
+            print("gpu_missing_readiness_bound=passed")
+
+        try:
+            platform_health.wait_for_discovery(
+                "ollama-rocm",
+                1,
+                journal_reader=lambda: 'msg="inference compute" id=cpu library=cpu name=cpu\n',
+            )
+            fail("CPU-only discovery satisfied the ROCm profile")
+        except platform_health.HealthError:
+            print("gpu_cpu_only_rejected=passed")
+        platform_health.wait_for_discovery(
+            "ollama-rocm",
+            1,
+            journal_reader=lambda: 'msg="inference compute" id=0 library=ROCm compute=gfx1151 name=ROCm0\n',
+        )
+        print("gpu_rocm_discovery=passed")
+
+        helper = helper_root / "platform_health.py"
+        info = helper.stat()
+        if info.st_mode & 0o022:
+            fail("Installed health helper is writable by group or others")
+        print("gpu_helper_mode=passed")
+
+        service = fixture / "gpu-ready.service"
+        service.write_text(
+            "\n".join(
+                [
+                    "[Unit]",
+                    "Description=Synthetic GPU readiness",
+                    "[Service]",
+                    "Type=oneshot",
+                    f"ExecStart={sys.executable} -I -B {helper_root / 'platform_gpu_ready.py'} wait-discovery --profile ollama-rocm --timeout 1",
+                    "TimeoutStartSec=5",
+                    "",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        verified = run(["systemd-analyze", "verify", str(service)])
+        if verified.returncode != 0:
+            fail((verified.stdout + verified.stderr).strip() or "synthetic readiness unit verify failed")
+        print("gpu_startup_unit_verify=passed")
+    print("native_gpu_startup_qualification=passed")
+
+
 def qualify_push_deploy() -> None:
     import pwd
 
@@ -2349,6 +2498,7 @@ def main() -> int:
     qualify_replay_state()
     qualify_operational_replay_wrapper()
     qualify_selector_idempotency()
+    qualify_gpu_startup()
     qualify_push_deploy()
     print("native_infrastructure_qualification=passed")
     return 0
