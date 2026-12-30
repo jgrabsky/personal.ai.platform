@@ -420,6 +420,8 @@ class HostCommandTest(unittest.TestCase):
             real.verify_source(root / "src", second, tree)
         (root / "c" / "revisions").mkdir(parents=True)
         shutil.move(str(repo), root / "c" / "revisions" / second)
+        run = real.run
+        real.run = lambda argv, as_operator=False, **kwargs: run(argv, **kwargs)
         real.export_retained(second, root / "export.bundle")
         self.assertEqual(real.checkout(root / "export.bundle", root / "again", second, None), tree)
 
