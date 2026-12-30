@@ -24,6 +24,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable
@@ -76,6 +78,20 @@ PROPOSAL = "PLATFORM-PROPOSAL "
 UNCHANGED = "unchanged"
 # Ansible exits 2 when a task fails. Other codes leave the host state unclassified.
 TASK_FAILED = 2
+# Pre-bootstrap health lives in this single pinned orchestrator so a legacy
+# revision can be qualified before the new helpers are installed.
+AMD_VENDOR_ID = 0x1002
+HEALTHY = "healthy"
+UNHEALTHY = "unhealthy"
+UNKNOWN = "unknown"
+UNVERIFIED = "unverified"
+NOT_APPLICABLE = "not-applicable"
+OLLAMA_HOST = "127.0.0.1:11434"
+APPROVED_MODEL = "qwen4:35b-a3b-q4_K_M"
+ROCM_DISCOVERY_RE = re.compile(r"library=ROCm\b")
+VULKAN_DISCOVERY_RE = re.compile(r"library=Vulkan\b")
+CPU_COMPUTE_RE = re.compile(r"library=cpu\b")
+PROPERTY_RE = re.compile(r"^([A-Za-z0-9_]+)\s+(-?(?:0x)?[0-9A-Fa-f]+|\d+)\s*$")
 
 # Runs as root before any staged code. It reads the orchestrator once, checks
 # the digest fixed by the launcher and executes those same bytes.
@@ -658,6 +674,20 @@ class Host:
             text += f", failed units: {clean(' '.join(failed), 120)}"
         return healthy, text
 
+    def operational_health(self, *, privileged: bool) -> dict[str, Any]:
+        """Evaluate the active profile without loading a model or mutating the host."""
+        return evaluate_operational_health(self, privileged=privileged)
+
+    def require_operational_health(self) -> dict[str, Any]:
+        report = self.operational_health(privileged=True)
+        if report["runtime"] != HEALTHY:
+            raise Refused(
+                "The active operational baseline is not healthy: "
+                f"runtime {report['runtime']}, discovery {report['discovery']}, "
+                f"devices {report['devices']}, endpoint {report['endpoint']}"
+            )
+        return report
+
     def require_recoverable(self, revision: str) -> None:
         """Allow automatic recovery only when the wider host is intact and resources exist."""
         require_controller_resources(self.layout, revision)
@@ -824,6 +854,202 @@ def require_idle(host: Host) -> None:
         raise Refused(f"Deployment job {host.layout.unit} is already running{detail}. Nothing was started.")
 
 
+def _parse_int(value: str) -> int | None:
+    try:
+        return int(value.strip(), 0)
+    except ValueError:
+        return None
+
+
+def _read_text(path: pathlib.Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def classify_discovery(journal: str) -> str:
+    has_rocm = bool(ROCM_DISCOVERY_RE.search(journal))
+    has_vulkan = bool(VULKAN_DISCOVERY_RE.search(journal))
+    if has_rocm and has_vulkan:
+        return "mixed"
+    if has_rocm:
+        return "rocm"
+    if has_vulkan:
+        return "vulkan"
+    if CPU_COMPUTE_RE.search(journal):
+        return "cpu"
+    return "unknown"
+
+
+def identify_amd_compute_devices(root: pathlib.Path = pathlib.Path("/")) -> list[dict[str, Any]]:
+    found: list[dict[str, Any]] = []
+    nodes = None
+    for relative in ("sys/class/kfd/kfd/topology/nodes", "sys/class/kfd/topology/nodes"):
+        candidate = root / relative
+        if candidate.is_dir():
+            nodes = candidate
+            break
+    if nodes is None:
+        return found
+    for node in sorted(nodes.iterdir(), key=lambda path: path.name):
+        if not node.is_dir() or not node.name.isdigit():
+            continue
+        gpu_id = _parse_int(_read_text(node / "gpu_id") or "")
+        properties: dict[str, int] = {}
+        for raw in (_read_text(node / "properties") or "").splitlines():
+            match = PROPERTY_RE.match(raw.strip())
+            parsed = None if match is None else _parse_int(match.group(2))
+            if match is not None and parsed is not None:
+                properties[match.group(1)] = parsed
+        vendor = properties.get("vendor_id")
+        render_minor = properties.get("drm_render_minor")
+        if gpu_id in (None, 0) or vendor != AMD_VENDOR_ID:
+            continue
+        render_name = None if render_minor is None or render_minor < 0 else f"renderD{render_minor}"
+        vendor_text = None if render_name is None else _read_text(root / "sys/class/drm" / render_name / "device/vendor")
+        associated = render_name is not None and _parse_int(vendor_text or "") == AMD_VENDOR_ID
+        render_node = None if render_name is None else root / "dev/dri" / render_name
+        found.append({
+            "node": node.name,
+            "render_name": render_name,
+            "render_node": render_node,
+            "associated": bool(associated and render_node is not None and render_node.exists()),
+        })
+    return found
+
+
+def device_health(root: pathlib.Path = pathlib.Path("/")) -> tuple[str, str]:
+    kfd = root / "dev/kfd"
+    devices = identify_amd_compute_devices(root)
+    missing: list[str] = []
+    if not kfd.exists():
+        missing.append("/dev/kfd is missing")
+    if not devices:
+        missing.append("no AMD KFD compute device is registered")
+    for device in devices:
+        if not device["associated"]:
+            missing.append(f"AMD KFD node {device['node']} has no matching DRM render device")
+    return (UNHEALTHY, "; ".join(missing)) if missing else (HEALTHY, "AMD compute devices present")
+
+
+def current_ollama_journal(host: Host) -> str:
+    identity = host.probe(["systemctl", "show", "ollama", "--property=MainPID,InvocationID"])
+    if identity.returncode != 0:
+        raise Refused("Unable to inspect the Ollama service identity")
+    values = dict(line.split("=", 1) for line in identity.stdout.splitlines() if "=" in line)
+    pid, invocation = values.get("MainPID", "").strip(), values.get("InvocationID", "").strip()
+    if not pid or pid == "0" or not invocation:
+        raise Refused("Ollama service identity is unavailable")
+    journal = host.probe(["journalctl", "-u", "ollama", f"_SYSTEMD_INVOCATION_ID={invocation}",
+                          "--no-pager", "--output=cat"])
+    if journal.returncode != 0:
+        raise Refused(journal.stderr.strip() or "Unable to read the Ollama journal")
+    again = host.probe(["systemctl", "show", "ollama", "--property=MainPID,InvocationID"])
+    values2 = dict(line.split("=", 1) for line in again.stdout.splitlines() if "=" in line)
+    if values2.get("MainPID", "").strip() != pid or values2.get("InvocationID", "").strip() != invocation:
+        raise Refused("Ollama service identity changed while reading discovery evidence")
+    return journal.stdout or ""
+
+
+def api_json(path: str) -> dict[str, Any]:
+    request = urllib.request.Request(f"http://{OLLAMA_HOST}{path}", method="GET")
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            loaded = json.loads(response.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+        raise Refused(f"Local Ollama API request failed: {exc}") from exc
+    if not isinstance(loaded, dict):
+        raise Refused("Local Ollama API returned a malformed response")
+    return loaded
+
+
+def evaluate_operational_health(host: Host, *, privileged: bool) -> dict[str, Any]:
+    marker = host.layout.controller / "managed" / "inference-profile"
+    try:
+        profile = read_regular(marker, 64).decode("ascii", "replace").strip() if os.path.lexists(marker) else "ollama-rocm"
+    except (Refused, OSError):
+        profile = "ollama-rocm"
+    report = {
+        "profile": profile, "service": UNKNOWN, "endpoint": UNKNOWN, "model": UNKNOWN,
+        "devices": NOT_APPLICABLE, "discovery": NOT_APPLICABLE, "runtime": UNKNOWN,
+        "inference": NOT_APPLICABLE, "detail": "", "limitation": "",
+    }
+    service_ok, text = host.runtime_status()
+    report["service"] = HEALTHY if service_ok else UNHEALTHY
+    report["detail"] = text
+    wanted = "llamacpp" if profile.startswith("llamacpp-") else "ollama"
+    if wanted != "ollama":
+        report["endpoint"] = NOT_APPLICABLE
+        report["model"] = NOT_APPLICABLE
+        report["runtime"] = report["service"]
+        return report
+    try:
+        api_json("/api/version")
+        report["endpoint"] = HEALTHY
+    except Refused as exc:
+        report["endpoint"] = UNHEALTHY
+        report["detail"] = f"{text}; {clean(exc)}"
+    try:
+        tags = api_json("/api/tags")
+        names = set()
+        for model in tags.get("models") or []:
+            if isinstance(model, dict):
+                names.update({str(model.get("name") or ""), str(model.get("model") or "")})
+        report["model"] = HEALTHY if APPROVED_MODEL in names else UNHEALTHY
+    except Refused:
+        report["model"] = UNVERIFIED if report["endpoint"] != HEALTHY else UNHEALTHY
+    if profile == "ollama-rocm":
+        report["devices"], device_detail = device_health()
+        if report["devices"] != HEALTHY:
+            report["detail"] = f"{report['detail']}; {device_detail}"
+        try:
+            discovery = classify_discovery(current_ollama_journal(host))
+            report["discovery"] = HEALTHY if discovery == "rocm" else (
+                UNVERIFIED if discovery == "unknown" else UNHEALTHY
+            )
+            if discovery not in ("rocm", "unknown"):
+                report["detail"] = f"{report['detail']}; discovery {discovery}"
+        except (Refused, StepFailed) as exc:
+            report["discovery"] = UNVERIFIED if not privileged else UNKNOWN
+            report["limitation"] = (
+                "GPU discovery evidence is unavailable to this inspection"
+                if not privileged else clean(exc)
+            )
+    elif profile == "ollama-vulkan":
+        try:
+            discovery = classify_discovery(current_ollama_journal(host))
+            report["discovery"] = HEALTHY if discovery == "vulkan" else (
+                UNVERIFIED if discovery == "unknown" else UNHEALTHY
+            )
+        except (Refused, StepFailed) as exc:
+            report["discovery"] = UNVERIFIED if not privileged else UNKNOWN
+            report["limitation"] = clean(exc)
+    required = [report["service"], report["endpoint"], report["model"], report["devices"], report["discovery"]]
+    if any(item == UNHEALTHY for item in required):
+        report["runtime"] = UNHEALTHY
+    elif any(item in (UNKNOWN, UNVERIFIED) for item in required):
+        report["runtime"] = UNVERIFIED if UNVERIFIED in required else UNKNOWN
+    else:
+        report["runtime"] = HEALTHY
+    return report
+
+
+def format_health_lines(report: dict[str, Any]) -> list[str]:
+    lines = [
+        f"Inference profile: {clean(report['profile'], 40)}",
+        f"Inference endpoint: {report['endpoint']}",
+        f"Required model: {report['model']}",
+        f"GPU devices: {report['devices']}",
+        f"GPU discovery: {report['discovery']}",
+        f"Runtime health: {report['runtime']}",
+        "Inference execution: not-applicable (routine health does not load a model)",
+    ]
+    if report.get("limitation"):
+        lines.append(f"Health limitation: {clean(report['limitation'])}")
+    return lines
+
+
 def describe(host: Host) -> list[str]:
     state, applied = observe(host.layout)
     active = host.unit_active()
@@ -865,8 +1091,14 @@ def describe(host: Host) -> list[str]:
     if tx or chosen != applied:
         lines.append(f"Controller selector: {chosen or 'none'}")
     healthy, text = host.runtime_status()
-    lines.append(f"Service health: {'ok' if healthy else 'attention'} ({text})")
+    lines.append(f"Service availability: {'ok' if healthy else 'attention'} ({text})")
+    report = host.operational_health(privileged=os.geteuid() == 0 if hasattr(os, "geteuid") else False)
+    lines.extend(format_health_lines(report))
     target = rollback_target(state)
+    eligible = "yes" if target and not (tx and not active) else "no"
+    if tx and not active:
+        eligible = "recovery-required"
+    lines.append(f"Rollback eligible: {eligible}")
     lines.append(f"Rollback target: {target['revision'] if target else 'none'}")
     return lines
 
@@ -921,10 +1153,14 @@ def propose(host: Host, request: dict[str, Any], staging: pathlib.Path) -> dict[
     if request["revision"] == applied and mode == "deploy":
         if state is not None and state["applied"]["tree"] != request["tree"]:
             raise Refused("The recorded tree does not match the candidate")
-        healthy, text = host.runtime_status()
-        if not healthy:
-            raise Refused(f"{applied} is recorded as applied but its services need attention: {text}.")
-        say(f"{request['target']} is already at {applied}. Nothing to deploy.")
+        report = host.operational_health(privileged=False)
+        if report["runtime"] != HEALTHY:
+            raise Refused(
+                f"{applied} is recorded as applied but operational health is {report['runtime']}: "
+                f"discovery {report['discovery']}, devices {report['devices']}, "
+                f"endpoint {report['endpoint']}. Nothing to deploy."
+            )
+        say(f"{request['target']} is already at {applied}. Nothing to deploy. Runtime health: {report['runtime']}.")
         return None
     if not descends:
         raise Refused(f"{request['revision']} does not descend from applied revision {applied}. Use -Rollback to go back.")
@@ -1103,6 +1339,10 @@ def run_check(host: Host, plan: dict[str, Any], staging: pathlib.Path) -> int:
             raise Refused("Proposed revision does not descend from the applied revision")
         host.budget(host.layout.prepare_budget)
         host.dry_run(scratch / "source", plan["revision"], scratch, applied)
+        try:
+            host.require_operational_health()
+        except Refused as exc:
+            raise Refused(f"Check failed: {exc}") from exc
     except StepFailed as exc:
         raise Refused(f"Check failed: {exc}") from exc
     finally:
@@ -1243,8 +1483,11 @@ def _run_job(host: Host, plan: dict[str, Any], job: pathlib.Path) -> int:
         elif plan["action"] == "rollback":
             host.require_recoverable(revision)
         host.prevalidate(checker, checked, repairing=repairing)
+        if not repairing:
+            host.require_operational_health()
         if adopting:
             host.require_adoptable(good, applied)
+            host.require_operational_health()
             save_state(layout, state)
             adopting = False
         host.remaining()
