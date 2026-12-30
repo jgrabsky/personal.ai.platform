@@ -75,9 +75,14 @@ OUTCOMES = ("succeeded", "recovered", "failed")
 # Runs as root before any staged code. It reads the orchestrator once, checks
 # the digest fixed by the launcher and executes those same bytes.
 LOADER = """
-import hashlib, os, stat, sys
+import hashlib, os, stat, sys, types
 path, digest = sys.argv[1], sys.argv[2]
-fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+flags = os.O_RDONLY | sum(getattr(os, n, 0) for n in ('O_NOFOLLOW', 'O_NONBLOCK', 'O_BINARY'))
+try:
+    fd = os.open(path, flags)
+except OSError:
+    print('Unable to open orchestrator', file=sys.stderr)
+    sys.exit(2)
 if not stat.S_ISREG(os.fstat(fd).st_mode):
     sys.exit(2)
 with os.fdopen(fd, 'rb') as handle:
@@ -85,9 +90,11 @@ with os.fdopen(fd, 'rb') as handle:
 if hashlib.sha256(data).hexdigest() != digest:
     print('Orchestrator digest mismatch', file=sys.stderr)
     sys.exit(2)
-scope = {'__name__': 'platform_push_loaded', '__file__': path, 'LOADED_SOURCE': data}
-exec(compile(data, 'platform_push_host.py', 'exec'), scope)
-sys.exit(scope['main'](sys.argv[3:]))
+module = types.ModuleType('platform_push_loaded')
+sys.modules[module.__name__] = module
+module.__dict__.update(__file__=path, LOADED_SOURCE=data)
+exec(compile(data, 'platform_push_host.py', 'exec'), module.__dict__)
+sys.exit(module.main(sys.argv[3:]))
 """
 
 

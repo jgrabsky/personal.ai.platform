@@ -208,13 +208,18 @@ def main(root, operator, ansible_bin, repo_source):
 
     # Root loader rejects altered code and symlinks.
     loader = f"import base64;exec(base64.b64encode('{base64.b64encode(host.LOADER.encode()).decode()}'))"
-    good = b"def main(argv):\n    return 7\n"
+    good = source
     (root / "o.py").write_bytes(good)
     (root / "l.py").symlink_to(root / "o.py")
-    load = lambda p, d: subprocess.run([sys.executable, "-I", "-c", loader, str(p), d], capture_output=True).returncode
-    require(load(root / "o.py", host.sha256(good)) == 7, "loader")
-    require(load(root / "o.py", "0" * 64) == 2, "loader accepted altered code")
-    require(load(root / "l.py", host.sha256(good)) != 7, "loader followed a symlink")
+
+    def load(path, wanted):
+        return subprocess.run([sys.executable, "-I", "-c", loader, str(path), wanted, "--help"],
+                              capture_output=True, text=True)
+
+    loaded = load(root / "o.py", host.sha256(good))
+    require(loaded.returncode == 0, f"loader: {loaded.returncode} {loaded.stderr}")
+    require(load(root / "o.py", "0" * 64).returncode == 2, "loader accepted altered code")
+    require(load(root / "l.py", host.sha256(good)).returncode == 2, "loader followed a symlink")
     try:
         host.read_regular(root / "l.py")
         require(False, "symlink accepted")
