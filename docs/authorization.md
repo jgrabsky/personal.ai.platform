@@ -177,11 +177,25 @@ Structured outcomes are `no-eligible-release`, `verification-completed`, `previo
 
 Trusted inputs remain the allowed-signers file, signer identity, optional revocation file, trusted-root cache and authoritative replay state. Untrusted persisted values include repository identity hints, ETag, inventory, quota metadata and staging records. Cache manipulation cannot change the approved GitHub destination or establish production approval.
 
+### Trust maintenance during discovery deferral
+
+Discovery eligibility governs release discovery, asset retrieval and staged-candidate revalidation. When refresh is enabled, which `--operational` always does, the controller still evaluates trust freshness and attempts a due refresh before it returns a discovery deferral. This applies to future eligibility of any length, corrupted eligibility and unrepresentable server restrictions. Manual cycles without `--refresh-roots` keep deferring immediately.
+
+The separation follows the upstream services. Discovery restrictions come from the GitHub REST API at `api.github.com` and from GitHub release-download hosts. For `github.com`, `gh attestation trusted-root` needs no credentials and retrieves trust from the TUF repositories `tuf-repo-cdn.sigstore.dev` and `tuf-repo.github.com`. GitHub documents its primary and secondary rate limits for the REST and GraphQL APIs. That documentation does not apply them to the TUF hosts. Discovery continues to honor every recorded restriction in full.
+
+Clock health and protected prerequisites take precedence. An unreliable, unknown or backward clock prevents refresh and discovery. Refresh during deferral also requires the same signer policy, GitHub CLI integrity and valid replay state as an eligible cycle. The independent `--acquire-trust-roots` path is unchanged.
+
+A successful refresh replaces the trust generation and records the new retrieval time. The cycle still returns `deferred` with zero discovery requests and leaves the discovery restriction and failure count unchanged. Corrupted and unrepresentable restrictions stay on disk until controlled recovery. If replay state is invalid or no usable trust is available, the deferral reason also names that problem. Once discovery is eligible again, the next cycle rechecks the clock, replay state and trust before resuming. Both the restriction and the retrieval time persist across restarts.
+
+Each cycle makes at most one acquisition attempt, bounded by the 60-second GitHub CLI timeout. The CLI itself tries each TUF download up to three times. After a failure the previous generation and retrieval time remain, and the next scheduled cycle tries again, so failures cost at most about twelve attempts per hour. Roots younger than seven days stay usable. At seven days or older, verification waits for a successful refresh.
+
+Limitations: the TUF client does not expose `Retry-After` guidance, so the controller cannot honor a longer delay requested by a TUF host. A failed refresh that retains usable roots is not reported in the structured outcome. GitHub does not document whether an undisclosed service-wide restriction could cover both the API and its TUF host.
+
 ## Systemd and infrastructure definitions
 
 The verification-only service is `personal-ai-platform-verify.service`. The timer is `personal-ai-platform-verify.timer`. Accepted host installation left the service inactive and the timer disabled. Production deployment is not enabled.
 
-The timer starts one oneshot cycle about two minutes after boot and then every five minutes after the previous cycle becomes active. `Persistent=false` avoids a catch-up burst after downtime. systemd does not start a second copy of the same oneshot while a cycle is still running. If a cycle lasts longer than five minutes, the next timer elapse waits. The Python process does not sleep or poll. The controller still decides whether persisted backoff currently allows network activity.
+The timer starts one oneshot cycle about two minutes after boot and then every five minutes after the previous cycle becomes active. `Persistent=false` avoids a catch-up burst after downtime. systemd does not start a second copy of the same oneshot while a cycle is still running. If a cycle lasts longer than five minutes, the next timer elapse waits. The Python process does not sleep or poll. The controller still decides whether persisted backoff currently allows discovery. That backoff does not suspend trust-root maintenance.
 
 The service runs as the dedicated `platform-verify` identity. It uses an explicit protected Python runtime, isolated interpreter mode, a fixed `PATH` of `/usr/bin:/bin`, and no operator home, GitHub token or sudo. Hardening is limited to controls compatible with Python, Git, OpenSSH, GitHub CLI, DNS, TLS and `timedatectl`: `NoNewPrivileges`, `PrivateTmp`, `PrivateDevices`, `ProtectSystem=strict`, `ProtectHome`, empty capability sets, and `ReadWritePaths` limited to the verifier state directory. Exit status `2` is treated as a successful deferral.
 

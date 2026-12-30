@@ -2167,6 +2167,10 @@ def qualify_operational_replay_wrapper() -> None:
     try:
         chroot = fixture_root / "chroot"
         script = fixture_root / "qualify-operational-wrapper.sh"
+        public_key, _fingerprint = generate_fixture_public_key(fixture_root, "fixture_signer")
+        key_line = " ".join(public_key.read_text(encoding="ascii").split()[:2])
+        service_uid = run(["id", "-u", "platform-verify"]).stdout.strip()
+        service_gid = run(["id", "-g", "platform-verify"]).stdout.strip()
         script_text = "\n".join(
             [
                 "#!/bin/bash",
@@ -2182,6 +2186,7 @@ def qualify_operational_replay_wrapper() -> None:
                 'chroot "$chroot" /usr/bin/python3 /src/ops/platform_replay_state.py --bootstrap',
                 'chroot "$chroot" /usr/bin/python3 /src/ops/platform_replay_state.py --bootstrap',
                 'chroot "$chroot" /usr/bin/python3 -I -c "import sys; sys.path.insert(0, \'/src/ops\'); import platform_replay_state; platform_replay_state.require_operational_replay_state(platform_replay_state.OPERATIONAL_STATE_FILE)"',
+                f'chroot "$chroot" /usr/bin/python3 -I -B /fixture/native_trust_maintenance.py {service_uid} {service_gid} "{key_line}"',
                 "",
             ]
         )
@@ -2195,6 +2200,10 @@ def qualify_operational_replay_wrapper() -> None:
                     "for current, _dirs, _files in os.walk(chroot):",
                     "    os.chown(current, 0, 0)",
                     "    os.chmod(current, 0o755)",
+                    "import shutil",
+                    "shutil.copytree(chroot.parent / 'ops', chroot / 'fixture' / 'ops')",
+                    f"shutil.copyfile({str(ROOT / 'tests' / 'native_trust_maintenance.py')!r}, chroot / 'fixture' / 'native_trust_maintenance.py')",
+                    "os.chmod(chroot / 'fixture', 0o755)",
                     f"script = pathlib.Path({str(script)!r})",
                     f"script.write_text({script_text!r}, encoding='utf-8')",
                     "os.chown(script, 0, 0)",
@@ -2203,7 +2212,7 @@ def qualify_operational_replay_wrapper() -> None:
             )
         )
         isolated = sudo(
-            ["unshare", "--mount", "--propagation", "private", "bash", str(script)],
+            ["unshare", "--mount", "--net", "--propagation", "private", "bash", str(script)],
             timeout=60,
         )
         if isolated.returncode != 0:
@@ -2216,6 +2225,9 @@ def qualify_operational_replay_wrapper() -> None:
         if second_payload.get("action") != "unchanged" or second_payload.get("changed") is not False:
             fail(f"Isolated operational reapplication was not unchanged: {second}")
         print("replay_operational_cli_chroot=passed")
+        if isolated.stdout.strip().splitlines()[-1] != "native_trust_maintenance_qualification=passed":
+            fail(isolated.stdout.strip() or "Native trust maintenance qualification did not complete")
+        print("native_trust_maintenance_qualification=passed")
     finally:
         cleanup_opt_fixture(fixture_root, "platform-e4c-replay-op-")
     require_host_operational_replay_absent()
