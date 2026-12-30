@@ -344,9 +344,13 @@ class Host:
         return socket.gethostname()
 
     def env(self, **extra: str) -> dict[str, str]:
-        env = {"PATH": SAFE_PATH, "LANG": "C.UTF-8", "HOME": "/root", "PYTHONDONTWRITEBYTECODE": "1", "LC_ALL": "C.UTF-8"}
         if os.name == "nt":
             env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+        else:
+            import pwd
+
+            env = {"PATH": SAFE_PATH, "LANG": "C.UTF-8", "HOME": pwd.getpwuid(os.geteuid()).pw_dir,
+                   "PYTHONDONTWRITEBYTECODE": "1", "LC_ALL": "C.UTF-8"}
         env.update(extra)
         return env
 
@@ -396,7 +400,8 @@ class Host:
         env = self.env(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0",
                        GIT_ALLOW_PROTOCOL="file", GIT_NO_REPLACE_OBJECTS="1", GIT_OPTIONAL_LOCKS="0")
         argv = ["git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.autocrlf=false",
-                "-c", "transfer.fsckObjects=true", "-c", "advice.detachedHead=false"]
+                "-c", "transfer.fsckObjects=true", "-c", "advice.detachedHead=false",
+                "-c", "core.excludesFile=" + os.devnull, "-c", "core.attributesFile=" + os.devnull]
         if repo is not None:
             argv += ["-C", str(repo)]
         result = self.run([*argv, *args], env=env, capture=True)
