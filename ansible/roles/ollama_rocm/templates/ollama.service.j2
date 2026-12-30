@@ -4,6 +4,10 @@ After=local-fs.target
 RequiresMountsFor=/srv/ai
 ConditionPathIsMountPoint=/srv/ai
 Conflicts=llamacpp.service
+{% if ollama_active_profile != 'ollama-vulkan' %}
+StartLimitBurst=3
+StartLimitIntervalSec=300
+{% endif %}
 
 [Service]
 Type=simple
@@ -12,10 +16,20 @@ Group={{ ollama_group }}
 SupplementaryGroups={{ ollama_gpu_groups | join(' ') }}
 WorkingDirectory={{ ollama_cache_dir }}
 ExecStartPre=/usr/bin/findmnt --mountpoint /srv/ai
+{% if ollama_active_profile != 'ollama-vulkan' %}
+ExecStartPre=/usr/bin/python3 -I -B {{ ollama_health_root }}/platform_gpu_ready.py wait-devices --timeout 45
+{% endif %}
 ExecStart={{ ollama_runtime_root }}/current/bin/ollama serve
+{% if ollama_active_profile != 'ollama-vulkan' %}
+ExecStartPost=+/usr/bin/python3 -I -B {{ ollama_health_root }}/platform_gpu_ready.py wait-discovery --profile ollama-rocm --timeout 30
+{% endif %}
 Restart=on-failure
 RestartSec=3
+{% if ollama_active_profile != 'ollama-vulkan' %}
+TimeoutStartSec=90
+{% else %}
 TimeoutStartSec=60
+{% endif %}
 UMask=0027
 Environment=HOME={{ ollama_cache_dir }}
 Environment=TMPDIR={{ ollama_cache_dir }}/tmp

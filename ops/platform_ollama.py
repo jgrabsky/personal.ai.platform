@@ -25,6 +25,12 @@ import urllib.request
 from typing import Any
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+OPS_DIR = pathlib.Path(__file__).resolve().parent
+if str(OPS_DIR) not in sys.path:
+    sys.path.insert(0, str(OPS_DIR))
+
+import platform_health
+
 PINS_FILE = ROOT / "config" / "ollama.example.yml"
 STORAGE_HELPER = ROOT / "ops" / "platform_storage.py"
 TEST_OVERRIDE_VARS = (
@@ -698,26 +704,16 @@ def wait_for_loopback_listener(timeout_s: float = 60) -> None:
     raise OllamaError(last_error)
 
 
-ROCM_DISCOVERY_RE = re.compile(r"library=ROCm\b")
-VULKAN_DISCOVERY_RE = re.compile(r"library=Vulkan\b")
-CPU_COMPUTE_RE = re.compile(r"library=cpu\b")
+ROCM_DISCOVERY_RE = platform_health.ROCM_DISCOVERY_RE
+VULKAN_DISCOVERY_RE = platform_health.VULKAN_DISCOVERY_RE
+CPU_COMPUTE_RE = platform_health.CPU_COMPUTE_RE
 FORCED_LLM_LIBRARY_RE = re.compile(r"OLLAMA_LLM_LIBRARY:([^\s\]]*)")
 OFFLOAD_RE = re.compile(r"offloaded\s+(\d+)/(\d+)\s+layers", re.I)
 ENV_ASSIGN_RE = re.compile(r"(?:^|\s)([A-Z0-9_]+)=([^\s]*)")
 
 
 def classify_discovery(journal: str) -> str:
-    has_rocm = bool(ROCM_DISCOVERY_RE.search(journal))
-    has_vulkan = bool(VULKAN_DISCOVERY_RE.search(journal))
-    if has_rocm and has_vulkan:
-        return "mixed"
-    if has_rocm:
-        return "rocm"
-    if has_vulkan:
-        return "vulkan"
-    if CPU_COMPUTE_RE.search(journal):
-        return "cpu"
-    return "unknown"
+    return platform_health.classify_discovery(journal)
 
 
 def forced_llm_library(journal: str) -> str:
@@ -891,10 +887,18 @@ def validate_vulkan_environment(pins: dict[str, Any]) -> list[str]:
     )
     if not hardware:
         raise OllamaError("Physical AMD Vulkan hardware was not detected")
-    render = pathlib.Path("/dev/dri/renderD128")
-    access = run(["runuser", "-u", str(pins["ollama_user"]), "--", "test", "-r", str(render)])
-    if access.returncode != 0:
-        raise OllamaError("Ollama service identity cannot read the render device")
+    try:
+        platform_health.wait_for_devices(0, require_access=False)
+        compute = platform_health.identify_amd_compute_devices()
+    except platform_health.HealthError as exc:
+        raise OllamaError(str(exc)) from exc
+    renders = [device["render_node"] for device in compute if device.get("render_node")]
+    if not renders:
+        raise OllamaError("No matching AMD render device is available")
+    for render in renders:
+        access = run(["runuser", "-u", str(pins["ollama_user"]), "--", "test", "-r", str(render)])
+        if access.returncode != 0:
+            raise OllamaError("Ollama service identity cannot read the render device")
     messages.append("Ollama service identity can access the render device")
     return messages
 
@@ -1133,6 +1137,14 @@ def service_main_pid() -> str:
     return pid
 
 
+def service_invocation_id() -> str:
+    result = run(["systemctl", "show", "-p", "InvocationID", "--value", "ollama"])
+    invocation = (result.stdout or "").strip()
+    if result.returncode != 0 or not invocation:
+        raise OllamaError("Ollama service invocation identity is unavailable")
+    return invocation
+
+
 def service_environment() -> str:
     result = run(["systemctl", "show", "ollama", "--property=Environment", "--value"])
     if result.returncode != 0:
@@ -1140,11 +1152,16 @@ def service_environment() -> str:
     return result.stdout.strip()
 
 
-def service_journal(pid: str) -> str:
-    result = run(["journalctl", "-u", "ollama", f"_PID={pid}", "--no-pager", "--output=cat"])
-    if result.returncode != 0:
-        raise OllamaError(result.stderr.strip() or "Unable to read the Ollama service journal")
-    return result.stdout
+def service_journal(pid: str | None = None, invocation_id: str | None = None) -> str:
+    current_pid = pid or service_main_pid()
+    current_invocation = invocation_id or service_invocation_id()
+    try:
+        journal = platform_health.invocation_journal("ollama", current_invocation)
+    except platform_health.HealthError as exc:
+        raise OllamaError(str(exc)) from exc
+    if service_main_pid() != current_pid or service_invocation_id() != current_invocation:
+        raise OllamaError("Ollama service identity changed while reading discovery evidence")
+    return journal
 
 
 def wait_for_version(pins: dict[str, Any], timeout_s: float = 60) -> dict[str, Any]:
@@ -1165,7 +1182,7 @@ def wait_for_discovery(timeout_s: float = 60) -> tuple[str, str]:
     last_discovery = "unknown"
     while time.monotonic() < deadline:
         try:
-            last_journal = service_journal(service_main_pid())
+            last_journal = service_journal(service_main_pid(), service_invocation_id())
             last_discovery = classify_discovery(last_journal)
             if last_discovery != "unknown":
                 return last_journal, last_discovery

@@ -10,6 +10,7 @@
     ollama_private_dir: "{{ lookup('ansible.builtin.env', 'PLATFORM_PRIVATE_DIR') | default('/srv/platform/controller/private', true) }}"
     ollama_expected_file: "{{ ollama_private_dir }}/expected.yml"
     ollama_helper: "{{ playbook_dir }}/../../ops/platform_ollama.py"
+    ollama_health_root: /usr/lib/personal-ai-platform
   tasks:
     - name: Confirm privilege escalation
       ansible.builtin.command:
@@ -80,12 +81,11 @@
           - -u
           - "{{ ollama_user }}"
           - --
-          - test
-          - -r
-          - "{{ item }}"
-      loop:
-        - /dev/kfd
-        - /dev/dri/renderD128
+          - /usr/bin/python3
+          - -I
+          - -B
+          - "{{ ollama_health_root }}/platform_gpu_ready.py"
+          - check-devices
       changed_when: false
       check_mode: false
 
