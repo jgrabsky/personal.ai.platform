@@ -107,7 +107,7 @@ ln -sfn "$c/venvs/$rev" "$c/venv"
                     f"while [ -e {out}/hold ]; do sleep 0.2; done; echo {marker} > {out}/applied")
             + "    - ansible.builtin.include_tasks: release-mutation-lock.yml\n"
             + "    - ansible.builtin.stat:\n        path: " + f"{root}/lock/mutation.lock\n      register: held\n"
-            + "    - ansible.builtin.assert:\n        that: held.stat.exists\n")
+            + "    - ansible.builtin.assert:\n        that: held.stat.exists\n      when: not ansible_check_mode\n")
         files.update(extra or {})
         for name, text in files.items():
             (repo / name).parent.mkdir(parents=True, exist_ok=True)
