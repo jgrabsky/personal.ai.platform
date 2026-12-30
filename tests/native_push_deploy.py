@@ -7,7 +7,6 @@ playbooks reuse the real lock and recording tasks.
 
 from __future__ import annotations
 
-import base64
 import json
 import os
 import pathlib
@@ -207,13 +206,12 @@ def main(root, operator, ansible_bin, repo_source):
     require(code == 3 and not staged.exists(), "session helper cleanup")
 
     # Root loader rejects altered code and symlinks.
-    loader = f"import base64;exec(base64.b64encode('{base64.b64encode(host.LOADER.encode()).decode()}'))"
     good = source
     (root / "o.py").write_bytes(good)
     (root / "l.py").symlink_to(root / "o.py")
 
     def load(path, wanted):
-        return subprocess.run([sys.executable, "-I", "-c", loader, str(path), wanted, "--help"],
+        return subprocess.run(host.loader_command(path, wanted, "--help"),
                               capture_output=True, text=True)
 
     loaded = load(root / "o.py", host.sha256(good))

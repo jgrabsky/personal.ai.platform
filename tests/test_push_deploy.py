@@ -351,7 +351,7 @@ class HostCommandTest(unittest.TestCase):
     def test_loader_executes_only_verified_orchestrator(self):
         path = ROOT / push.ORCHESTRATOR
         digest = host.sha256(path.read_bytes())
-        command = [sys.executable, "-I", "-B", "-c", host.LOADER, str(path)]
+        command = [sys.executable, *host.loader_command(path, digest)[1:-1]]
         good = subprocess.run([*command, digest, "--help"], capture_output=True, text=True, timeout=60)
         self.assertEqual(good.returncode, 0, good.stderr)
         bad = subprocess.run([*command, "0" * 64, "--help"], capture_output=True, text=True, timeout=60)

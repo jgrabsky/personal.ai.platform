@@ -760,12 +760,16 @@ def follow(host: Host, job_id: str, sleep: Callable[[float], None] = time.sleep)
         sleep(3)
 
 
-def elevate(plan: dict[str, Any], staging: pathlib.Path, digest: str) -> int:
+def loader_command(path: pathlib.Path, digest: str, *args: str) -> list[str]:
     loader = f"import base64;exec(base64.b64decode('{base64.b64encode(LOADER.encode()).decode()}'))"
+    return [SYSTEM_PYTHON, "-I", "-B", "-c", loader, str(path), digest, *args]
+
+
+def elevate(plan: dict[str, Any], staging: pathlib.Path, digest: str) -> int:
     say("Authenticate with sudo to continue.")
     # -k discards any cached sudo timestamp so this invocation authenticates.
-    result = subprocess.run(["sudo", "-k", "--", SYSTEM_PYTHON, "-I", "-B", "-c", loader,
-                             str(staging / "orchestrator.py"), digest, "start", encode(plan), str(staging)])
+    result = subprocess.run(["sudo", "-k", "--", *loader_command(staging / "orchestrator.py", digest, "start",
+                                                                 encode(plan), str(staging))])
     return result.returncode
 
 
