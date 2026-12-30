@@ -61,6 +61,16 @@ class FixtureHost(host.Host):
         env.setdefault("ANSIBLE_LOCAL_TEMP", str(self.root / ("tmp-op" if kwargs.get("as_operator") else "tmp-root")))
         return super().run(argv, env=env, **kwargs)
 
+    # The runner's own services and packages are outside the fixture.
+    def failed_units(self):
+        return []
+
+    def packages_clean(self):
+        return True
+
+    def unit_state(self, unit):
+        return "active" if unit == "ollama" else "inactive"
+
     def job_command(self, orchestrator, job_id):
         return [sys.executable, "-I", "-B", str(HERE / "native_push_deploy.py"), "job", str(self.root),
                 self.operator, job_id, host.LOCK_ANCHOR]
@@ -162,6 +172,7 @@ def main(root, operator, ansible_bin, repo_source):
     shutil.copytree(controller / "template", controller / "venvs" / old / "bin")
     (controller / "venv").symlink_to(controller / "venvs" / old)
     sh("chown", "-R", "-h", f"{user.pw_uid}:{user.pw_gid}", controller)
+    sh("chmod", "-R", "go-w", controller)
 
     counter = iter(range(1, 100))
 
@@ -176,9 +187,19 @@ def main(root, operator, ansible_bin, repo_source):
                    "bundle_sha256": host.sha256(data), "ci_run": "1", "subject": marker}
         return request, staging
 
-    def plan_for(*args, **kwargs):
+    def plan_for(*args, answer="y", **kwargs):
         request, staging = stage(*args, **kwargs)
-        return host.plan_session(fixture, request, staging, lambda _p: "y"), staging
+        proposal = host.propose(fixture, request, staging)
+        if request["mode"] == "check":
+            return proposal["plan"], staging
+        return host.approve(proposal, request, lambda _p: answer), staging
+
+    def refused(attempt, message):
+        try:
+            attempt()
+        except host.Refused:
+            return
+        require(False, message)
 
     def outcome(plan):
         wait_for(lambda: not fixture.unit_active(), "job completion")
@@ -204,6 +225,34 @@ def main(root, operator, ansible_bin, repo_source):
     digest = host.sha256(b"import sys; sys.exit(3)\n")
     code = subprocess.run(["sh", "-c", push.remote_command(push.SESSION, ident, digest, "e30=")], **as_user).returncode
     require(code == 3 and not staged.exists(), "session helper cleanup")
+
+    def propose_remote(name, body):
+        body = body.encode()
+        data = push.pack({"orchestrator.py": body})
+        return subprocess.run(["sh", "-c", push.remote_command(push.PROPOSE, name, host.sha256(data), host.sha256(body), "e30=")],
+                              input=data, capture_output=True, **as_user)
+
+    base = staged.parent
+    require(propose_remote("1" * 16, "import sys; sys.exit(2)").returncode == 2 and not (base / ("1" * 16)).exists(),
+            "refused proposal left staging")
+    require(propose_remote("2" * 16, "print('PLATFORM-PROPOSAL unchanged')").returncode == 0
+            and not (base / ("2" * 16)).exists(), "no-op left staging")
+    for name in ("3" * 16, "4" * 16):
+        require(propose_remote(name, "print('PLATFORM-PROPOSAL e30=')").returncode == 0 and (base / name).is_dir(),
+                "proposal staging not kept")
+    (base / ("4" * 16) / "unrelated").write_text("keep")
+    for name in ("3" * 16, "4" * 16):
+        os.utime(base / name, (1, 1))
+    propose_remote("5" * 16, "print('PLATFORM-PROPOSAL unchanged')")
+    require(not (base / ("3" * 16)).exists() and (base / ("4" * 16) / "unrelated").exists(), "abandoned staging handling")
+    print("push_staging=passed")
+
+    # Inputs another identity could change are refused.
+    fixture.require_trusted_inputs(old)
+    exposed = controller / "venvs" / old / "bin" / "ansible-playbook"
+    exposed.chmod(0o757)
+    refused(lambda: fixture.require_trusted_inputs(old), "world-writable input accepted")
+    exposed.chmod(0o755)
 
     # Root loader rejects altered code and symlinks.
     good = source
@@ -251,11 +300,15 @@ def main(root, operator, ansible_bin, repo_source):
     require(job_dir.stat().st_uid == 0 and job_dir.stat().st_mode & 0o777 == 0o700, "job staging")
     require((layout.state / "sources" / new / "marker").stat().st_uid == 0, "source ownership")
     for attempt in (lambda: host.start(fixture, plan, staging, source), lambda: fixture.start_unit(["/bin/true"])):
-        try:
-            attempt()
-            require(False, "duplicate job accepted")
-        except host.Refused:
-            pass
+        refused(attempt, "duplicate job accepted")
+    rival = subprocess.run([sys.executable, str(HERE / "platform_lock.py"), "acquire", "--token", "ordinary-deploy",
+                            "--timeout", "1", "--lock-dir", str(root / "lock")], capture_output=True)
+    require(rival.returncode == 1, "ordinary deployment took the held lock")
+    for other in (user, pwd.getpwnam("platform-verify")):
+        for flag, path in (("-w", layout.state / "state.json"), ("-w", layout.state / "sources" / new),
+                           ("-r", job_dir / "plan.json")):
+            probe = subprocess.run(["test", flag, str(path)], user=other.pw_uid, group=other.pw_gid, extra_groups=[])
+            require(probe.returncode == 1, f"{other.pw_name} has {flag} access to {path}")
     (root / "out" / "hold").unlink()
     require(outcome(plan)["code"] == 0, f"deploy failed: {host.load_state(layout)['last_job']}")
     print("push_transient_job=passed")
@@ -272,8 +325,9 @@ def main(root, operator, ansible_bin, repo_source):
     plan, staging = plan_for("bad", bad, bad_tree)
     host.start(fixture, plan, staging, source)
     require(outcome(plan)["code"] == host.EXIT_RECOVERED, "recovery to new failed")
-    request, staging = stage("new", new, new_tree, mode="rollback")
-    plan = host.plan_session(fixture, request, staging, lambda _p: "y")
+    request, staging = stage("new", new, new_tree)
+    require(host.propose(fixture, request, staging) is None, "no-op not recognized")
+    plan, staging = plan_for("new", new, new_tree, mode="rollback")
     host.start(fixture, plan, staging, source)
     require(outcome(plan)["code"] == 0, "rollback failed")
     plan, staging = plan_for("bad", bad, bad_tree)
@@ -290,6 +344,13 @@ def main(root, operator, ansible_bin, repo_source):
     wait_for(lambda: not limited.unit_active(), "runtime limit", 90)
     require("Interrupted transaction" in "\n".join(host.describe(fixture)), "interruption not detected")
     print("push_runtime_limit=passed")
+
+    # The same unit name is usable again and the dead owner's lock is reclaimed.
+    (root / "out" / "hold").unlink()
+    plan, staging = plan_for("new", new, new_tree, mode="rollback")
+    host.start(fixture, plan, staging, source)
+    require(outcome(plan)["code"] == 0, f"restart after timeout failed: {host.load_state(layout)['last_job']}")
+    print("push_restart_after_timeout=passed")
     print("native_push_deploy_qualification=passed")
 
 

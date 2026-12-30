@@ -3,7 +3,8 @@
 
 Selects the CI candidate for current main, verifies its provenance and hands
 it to the host orchestrator over SSH. CI success alone authorizes nothing;
-the operator confirms on the host and authenticates with sudo.
+the operator confirms here, main is checked once more, and the operator
+then authenticates with sudo on the host.
 """
 
 from __future__ import annotations
@@ -52,7 +53,7 @@ GUIDANCE = {
 
 # Remote helpers travel base64-encoded so no shell quoting is involved.
 _COMMON = r"""
-import hashlib, io, os, pathlib, shutil, stat, sys, tarfile
+import hashlib, io, os, pathlib, re, shutil, signal, stat, subprocess, sys, tarfile, time
 os.umask(0o077)
 base = pathlib.Path.home() / '.platform-deploy-staging'
 stage = base / sys.argv[1]
@@ -62,13 +63,34 @@ def private(path):
     info = path.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         fail('Unsafe staging directory')
+def orchestrator(digest):
+    path = stage / 'orchestrator.py'
+    if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+        fail('Staged orchestrator was altered')
+    return [sys.executable, '-I', '-B', str(path)]
 """
 UPLOAD = _COMMON + r"""
 data = sys.stdin.buffer.read(20000000)
 if hashlib.sha256(data).hexdigest() != sys.argv[2]:
     fail('Upload was incomplete or altered')
+def reclaim(old):
+    # Only an abandoned directory of this exact shape is removed, file by file.
+    try:
+        info = old.lstat()
+        if (not re.fullmatch('[0-9a-f]{16}', old.name) or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077 or time.time() - info.st_mtime < 86400):
+            return
+        files = list(old.iterdir())
+        if all(f.name in ('orchestrator.py', 'candidate.bundle') and stat.S_ISREG(f.lstat().st_mode) for f in files):
+            for f in files:
+                f.unlink()
+            old.rmdir()
+    except OSError:
+        pass
 base.mkdir(mode=0o700, exist_ok=True)
 private(base)
+for old in base.iterdir():
+    reclaim(old)
 stage.mkdir(mode=0o700)
 try:
     with tarfile.open(fileobj=io.BytesIO(data)) as archive:
@@ -82,15 +104,26 @@ except BaseException:
     shutil.rmtree(stage, ignore_errors=True)
     raise
 """
+PROPOSE = UPLOAD + r"""
+keep = False
+signal.signal(signal.SIGHUP, lambda *_: sys.exit(2))
+try:
+    done = subprocess.run([*orchestrator(sys.argv[3]), 'propose', sys.argv[4], str(stage), sys.argv[3]],
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True, errors='replace')
+    keep = done.returncode == 0 and any(line.startswith('PLATFORM-PROPOSAL ') and line != 'PLATFORM-PROPOSAL unchanged'
+                                        for line in done.stdout.splitlines())
+    sys.stdout.write(done.stdout)
+finally:
+    if not keep:
+        shutil.rmtree(stage, ignore_errors=True)
+sys.exit(done.returncode if done.returncode >= 0 else 2)
+"""
 SESSION = _COMMON + r"""
-import signal, subprocess
 private(base); private(stage)
 signal.signal(signal.SIGHUP, lambda *_: sys.exit(4))
 try:
-    path = stage / 'orchestrator.py'
-    if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != sys.argv[2]:
-        fail('Staged orchestrator was altered')
-    child = subprocess.Popen([sys.executable, '-I', '-B', str(path), 'session', sys.argv[3], str(stage), sys.argv[2]])
+    command = sys.argv[4] if len(sys.argv) > 4 else 'session'
+    child = subprocess.Popen([*orchestrator(sys.argv[2]), command, sys.argv[3], str(stage), sys.argv[2]])
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     code = child.wait()
 finally:
@@ -116,6 +149,11 @@ class SshTransport:
 
     def upload(self, target: str, command: str, payload: bytes) -> int:
         return subprocess.run(["ssh", "-T", *SSH_OPTIONS, "--", target, command], input=payload, env=self._env()).returncode
+
+    def propose(self, target: str, command: str, payload: bytes) -> tuple[int, str]:
+        result = subprocess.run(["ssh", "-T", *SSH_OPTIONS, "--", target, command], input=payload,
+                                stdout=subprocess.PIPE, env=self._env())
+        return result.returncode, result.stdout.decode("utf-8", "replace")
 
     def session(self, target: str, command: str, interactive: bool) -> int:
         return subprocess.run(["ssh", "-t" if interactive else "-T", *SSH_OPTIONS, "--", target, command],
@@ -143,7 +181,7 @@ def launcher_source(repo: pathlib.Path) -> tuple[str, bytes]:
 
 
 def resolve_target(explicit: str | None, repo: pathlib.Path) -> str:
-    if explicit:
+    if explicit is not None:
         return host.need(host.TARGET_RE, explicit, "target (expected user@host)")
     configured = os.environ.get("PLATFORM_DEPLOY_CONFIG")
     path = pathlib.Path(configured) if configured else pathlib.Path.home() / ".config" / "personal-ai-platform" / "deploy.json"
@@ -153,10 +191,12 @@ def resolve_target(explicit: str | None, repo: pathlib.Path) -> str:
     if not path.is_file():
         raise host.Refused(f'Pass -Target user@host or create {path} containing {{"target": "user@host"}}')
     try:
-        target = json.loads(path.read_text(encoding="utf-8-sig"))["target"]
-    except (ValueError, KeyError, TypeError) as exc:
+        config = json.loads(path.read_text(encoding="utf-8-sig"))
+    except ValueError as exc:
         raise host.Refused(f"{path} is not valid deployment configuration") from exc
-    return host.need(host.TARGET_RE, target, "configured target")
+    if not isinstance(config, dict) or set(config) != {"target"}:
+        raise host.Refused(f'{path} must contain only {{"target": "user@host"}}')
+    return host.need(host.TARGET_RE, config["target"], "configured target")
 
 
 def live_main(reader: Any) -> dict[str, Any]:
@@ -171,6 +211,42 @@ def require_same_main(reader: Any, revision: str) -> None:
     current = live_main(reader)["sha"]
     if current != revision:
         raise host.Refused(f"main moved from {revision} to {current}. Nothing was started; run the command again.")
+
+
+def require_still_eligible(reader: Any, request: dict[str, Any], clock: Any = None) -> None:
+    """Final check after confirmation: the confirmed candidate must still be current, eligible main."""
+    require_same_main(reader, request["revision"])
+    clock = clock or platform_authorization.TrustedClock(now=datetime.now(timezone.utc), reliable=True)
+    try:
+        found = platform_release.discover_candidate(reader, clock=clock)
+    except platform_release.ReleaseError as exc:
+        raise host.Refused(f"Final eligibility check failed: {exc}. Nothing was started.") from exc
+    if ((found["source_commit"], found["source_tree"], found["workflow_run_id"])
+            != (request["revision"], request["tree"], request["ci_run"]) or not found["current_main_match"]):
+        raise host.Refused("The eligible candidate changed after confirmation. Nothing was started; run the command again.")
+
+
+def ask_operator(prompt: str) -> str:
+    if not sys.stdin.isatty():
+        raise host.Refused("Confirmation requires an interactive terminal")
+    try:
+        return input(prompt)
+    except (EOFError, KeyboardInterrupt):
+        return ""
+
+
+def read_proposal(output: str, code: int) -> dict[str, Any] | None:
+    proposals = []
+    for line in output.splitlines():
+        if line.startswith(host.PROPOSAL):
+            proposals.append(line[len(host.PROPOSAL):])
+        else:
+            host.say(host.clean(line, 600))
+    if code != host.EXIT_OK:
+        return None
+    if len(proposals) != 1:
+        raise host.Refused("The host did not return exactly one proposal")
+    return None if proposals[0] == host.UNCHANGED else host.decode(proposals[0])
 
 
 def select_candidate(reader: Any, work: pathlib.Path, *, expected: str | None, launcher: str,
@@ -240,7 +316,8 @@ def pack(members: dict[str, bytes]) -> bytes:
 
 
 def execute(mode: str, *, revision: str | None, target: str | None, repo: pathlib.Path,
-            transport: Any = None, reader: Any = None, **selection: Any) -> int:
+            transport: Any = None, reader: Any = None, ask: Callable[[str], str] = ask_operator,
+            **selection: Any) -> int:
     transport = transport or SshTransport()
     if revision is not None:
         host.need(host.SHA_RE, revision, "revision (expected 40 lowercase hex characters)")
@@ -263,10 +340,29 @@ def execute(mode: str, *, revision: str | None, target: str | None, repo: pathli
         payload = pack(members)
         if mode in ("deploy", "check"):
             require_same_main(reader, request["revision"])
-        if transport.upload(target, remote_command(UPLOAD, request["id"], host.sha256(payload)), payload) != 0:
-            raise host.Refused("Unable to reach the host or upload the deployment inputs. Nothing was changed.")
-        code = transport.session(target, remote_command(SESSION, request["id"], host.sha256(orchestrator),
-                                                        host.encode(request)), mode != "status")
+        digest = host.sha256(orchestrator)
+        if mode in ("status", "check"):
+            if transport.upload(target, remote_command(UPLOAD, request["id"], host.sha256(payload)), payload) != 0:
+                raise host.Refused("Unable to reach the host or upload the deployment inputs. Nothing was changed.")
+            code = transport.session(target, remote_command(SESSION, request["id"], digest, host.encode(request)),
+                                     mode != "status")
+        else:
+            code, output = transport.propose(target, remote_command(PROPOSE, request["id"], host.sha256(payload),
+                                                                    digest, host.encode(request)), payload)
+            proposal = read_proposal(output, code)
+            if code == host.EXIT_REFUSED:
+                return code
+            if code != host.EXIT_OK:
+                raise host.Refused("Unable to reach the host or inspect its state. Nothing was changed.")
+            if proposal is None:
+                if mode != "deploy":
+                    raise host.Refused("The host returned no proposal")
+                return host.EXIT_OK
+            plan = host.approve(proposal, request, ask)
+            if plan["action"] == "deploy":
+                require_still_eligible(reader, request, selection.get("clock"))
+            code = transport.session(target, remote_command(SESSION, request["id"], digest, host.encode(plan),
+                                                            "dispatch"), True)
     finally:
         host.remove_tree(work)
     if code in (host.EXIT_OK, host.EXIT_REFUSED, host.EXIT_RECOVERED, host.EXIT_ACTION):

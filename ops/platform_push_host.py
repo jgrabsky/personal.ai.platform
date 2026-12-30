@@ -71,6 +71,11 @@ TARGET_RE = re.compile(r"[a-z_][a-z0-9_-]{0,31}@[A-Za-z0-9][A-Za-z0-9.-]{0,252}"
 HOST_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}")
 ACTIONS = ("deploy", "rollback", "resume", "recover")
 OUTCOMES = ("succeeded", "recovered", "failed")
+INFERENCE_UNITS = ("ollama", "llamacpp")
+PROPOSAL = "PLATFORM-PROPOSAL "
+UNCHANGED = "unchanged"
+# Ansible exits 2 when a task fails. Other codes leave the host state unclassified.
+TASK_FAILED = 2
 
 # Runs as root before any staged code. It reads the orchestrator once, checks
 # the digest fixed by the launcher and executes those same bytes.
@@ -106,7 +111,11 @@ class StepFailed(Exception):
     """A deployment step failed."""
 
 
-class OutOfTime(StepFailed):
+class Unclassified(StepFailed):
+    """A failure whose effect on the host is unknown. It never triggers automatic recovery."""
+
+
+class OutOfTime(Unclassified):
     """A phase exhausted its time budget."""
 
 
@@ -254,13 +263,20 @@ def _check_tx(tx: Any, closed: bool) -> None:
         raise Refused("Deployment transaction outcome is inconsistent")
 
 
+def initialized_marker(layout: Layout) -> pathlib.Path:
+    """Lives beside the state directory so losing that directory is not mistaken for first adoption."""
+    return layout.state.with_name(layout.state.name + ".initialized")
+
+
 def load_state(layout: Layout) -> dict[str, Any] | None:
     path = layout.state / "state.json"
-    if not os.path.lexists(layout.state):
-        return None
-    require_protected(layout, layout.state.parent)
-    require_protected(layout, layout.state)
+    if os.path.lexists(layout.state.parent):
+        require_protected(layout, layout.state.parent)
+    if os.path.lexists(layout.state):
+        require_protected(layout, layout.state)
     if not os.path.lexists(path):
+        if os.path.lexists(initialized_marker(layout)):
+            raise Refused(f"Deployment history was established earlier but {path} is missing. Restore or reconcile it manually.")
         return None
     require_protected(layout, path)
     try:
@@ -290,7 +306,24 @@ def save_state(layout: Layout, state: dict[str, Any]) -> None:
     state["history"] = state["history"][-HISTORY_LIMIT:]
     state["previous"] = state["previous"][-STACK_LIMIT:]
     write_atomic(layout.state / "state.json", (json.dumps(state, indent=2, sort_keys=True) + "\n").encode())
+    if not os.path.lexists(initialized_marker(layout)):
+        write_atomic(initialized_marker(layout), b"1\n")
 
+
+def require_controller_resources(layout: Layout, revision: str) -> None:
+    for relative in (f"revisions/{revision}", f"venvs/{revision}"):
+        path = layout.controller / relative
+        if path.is_symlink() or not path.is_dir():
+            raise Refused(f"Controller resources for {revision} are missing: {relative}")
+    if not (layout.controller / "venvs" / revision / "bin" / "ansible-playbook").is_file():
+        raise Refused(f"Controller environment for {revision} is incomplete")
+
+
+def require_consistent_controller(host: "Host", revision: str) -> None:
+    require_controller_resources(host.layout, revision)
+    chosen = host.selected()
+    if chosen != revision:
+        raise Refused(f"The controller selects {chosen or 'no revision'} but {revision} is applied. Reconcile manually.")
 
 def recorded_revision(layout: Layout) -> str:
     path = layout.controller / "managed" / "active-revision"
@@ -367,6 +400,7 @@ class Host:
         extra: dict[str, Any] = {}
         if os.name != "nt":
             extra["start_new_session"] = True
+            cwd = cwd or pathlib.Path("/")
             if as_operator:
                 import pwd
 
@@ -377,7 +411,7 @@ class Host:
             process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=pipe,
                                        stderr=subprocess.STDOUT if capture else None, text=True, errors="replace", **extra)
         except OSError as exc:
-            raise StepFailed(f"Unable to run {argv[0]}: {exc}") from exc
+            raise Unclassified(f"Unable to run {argv[0]}: {exc}") from exc
         try:
             output, _ = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired as exc:
@@ -392,8 +426,17 @@ class Host:
     def must(self, argv: list[str], label: str, **kwargs: Any) -> str:
         result = self.run(argv, **kwargs)
         if result.returncode != 0:
-            raise StepFailed(f"{label} failed" + (f": {clean(result.stdout.strip()[-250:])}" if result.stdout else ""))
+            kind = Unclassified if result.returncode < 0 else StepFailed
+            raise kind(f"{label} failed" + (f": {clean(result.stdout.strip()[-250:])}" if result.stdout else ""))
         return result.stdout
+
+    def probe(self, argv: list[str]) -> subprocess.CompletedProcess[str]:
+        """Read-only query that does not depend on a phase budget."""
+        try:
+            return subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=30, env=self.env(),
+                                  stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise Unclassified(f"Unable to run {argv[0]}: {exc}") from exc
 
     # git
     def git(self, repo: pathlib.Path | None, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -468,19 +511,87 @@ class Host:
         return [SYSTEM_PYTHON, "-I", "-B", str(orchestrator), "run", job_id, LOCK_ANCHOR]
 
     # platform steps
-    def venv(self, revision: str | None) -> pathlib.Path:
-        return self.layout.controller / ("venv" if revision is None else f"venvs/{revision}") / "bin"
+    def venv(self, revision: str) -> pathlib.Path:
+        return self.layout.controller / "venvs" / revision / "bin"
+
+    def selected(self) -> str | None:
+        """Return the revision named by the controller's venv selector."""
+        link = self.layout.controller / "venv"
+        if not link.is_symlink():
+            return None
+        chosen = pathlib.Path(os.path.realpath(link))
+        if chosen.parent != pathlib.Path(os.path.realpath(self.layout.controller / "venvs")):
+            return None
+        return chosen.name if SHA_RE.fullmatch(chosen.name) else None
+
+    def require_trusted_inputs(self, revision: str) -> None:
+        """Refuse controller inputs that anyone but the operator or root could change."""
+        require_controller_resources(self.layout, revision)
+        controller = self.layout.controller
+        environment = controller / "venvs" / revision
+        paths = [controller, controller / "venvs", environment, self.private(),
+                 self.private() / "inventory.yml", self.private() / "expected.yml"]
+        for path in paths:
+            if path.is_symlink():
+                raise Refused(f"Refusing symlink: {path}")
+        if not self.layout.enforce:
+            return
+        import grp
+        import pwd
+
+        entry = pwd.getpwnam(self.operator)
+        group = grp.getgrgid(entry.pw_gid)
+        # Ubuntu gives each user a private group and a umask that leaves it writable.
+        private_group = (set(group.gr_mem) <= {self.operator}
+                         and all(u.pw_uid == entry.pw_uid for u in pwd.getpwall() if u.pw_gid == entry.pw_gid))
+
+        def check(path: str) -> None:
+            try:
+                info = os.stat(path)
+            except OSError as exc:
+                raise Refused(f"Unable to inspect {path}") from exc
+            shared = info.st_mode & 0o002 or (info.st_mode & 0o020 and not (private_group and info.st_gid == entry.pw_gid))
+            if shared or info.st_uid not in (entry.pw_uid, self.layout.root_uid):
+                raise Refused(f"Controller input is writable by another identity: {path}")
+
+        for path in paths:
+            check(str(path))
+        for current, directories, files in os.walk(environment):
+            for name in (*directories, *files):
+                check(os.path.join(current, name))
+
+    def lock_record(self) -> dict[str, Any] | None:
+        path = (self.layout.lock_dir or pathlib.Path("/run/personal-ai-platform")) / "mutation.lock"
+        if not os.path.lexists(path):
+            return None
+        try:
+            record = json.loads(read_regular(path, 65536))
+        except ValueError:
+            record = None
+        if (not isinstance(record, dict) or type(record.get("owner_pid")) is not int or record["owner_pid"] <= 0
+                or not isinstance(record.get("token"), str) or not isinstance(record.get("owner_starttime"), str)):
+            raise Refused(f"Unrecognized mutation lock state in {path}. Inspect it manually.")
+        return record
+
+    def require_lock(self) -> None:
+        record = self.lock_record()
+        if record is None or (record["owner_pid"], record["token"]) != (os.getpid(), LOCK_TOKEN):
+            raise Unclassified("The deployment job no longer holds the mutation lock")
 
     def lock(self, source: pathlib.Path, action: str) -> None:
         argv = [SYSTEM_PYTHON, "-I", "-B", str(source / "ops" / "platform_lock.py"), action,
                 "--token", LOCK_TOKEN, "--owner-pid", str(os.getpid())]
         if action == "acquire":
+            # platform_lock would reclaim content it cannot parse.
+            self.lock_record()
             argv += ["--timeout", "15"]
         if self.layout.lock_dir is not None:
             argv += ["--lock-dir", str(self.layout.lock_dir)]
         result = subprocess.run(argv, capture_output=True, text=True, timeout=60, env=self.env())
         if result.returncode != 0:
             raise Refused(clean(result.stderr.strip()) or f"Unable to {action} the mutation lock")
+        if action == "acquire":
+            self.require_lock()
 
     def helper(self, source: pathlib.Path, venv: pathlib.Path, module: str, *args: str) -> str:
         return self.must([str(venv / "python"), "-B", str(source / "ops" / module), *args], f"{module} {args[0]}", capture=True)
@@ -492,20 +603,78 @@ class Host:
         env = self.env(CONTROLLER_ROOT=str(self.layout.controller), REVISION=revision,
                        ANSIBLE_CONFIG=str(ansible / "ansible.cfg"), PLATFORM_PRIVATE_DIR=str(private),
                        ANSIBLE_NOCOLOR="1", ANSIBLE_FORCE_COLOR="0")
-        if scratch is not None:
-            env.update(ANSIBLE_HOME=str(scratch / "home"), ANSIBLE_LOCAL_TEMP=str(scratch / "local"),
-                       ANSIBLE_REMOTE_TEMP=str(scratch / "remote"))
         argv = [str(venv / "ansible-playbook"), "-i", str(private / "inventory.yml")]
         if check:
             argv.append("--check")
         argv += [f"playbooks/{name}" for name in names]
-        self.must(argv, " ".join(names), cwd=ansible, env=env, as_operator=as_operator)
+        # ansible.cfg names a fixed shared path under /tmp; each run gets a private one instead.
+        owned = None
+        if scratch is None:
+            owned = scratch = (self.operator_scratch() if as_operator else
+                               pathlib.Path(tempfile.mkdtemp(prefix="platform-deploy-tmp-", dir=self.layout.scratch)))
+        else:
+            env["ANSIBLE_HOME"] = str(scratch / "home")
+        env.update(ANSIBLE_LOCAL_TEMP=str(scratch / "local"), ANSIBLE_REMOTE_TEMP=str(scratch / "remote"))
+        try:
+            result = self.run(argv, cwd=ansible, env=env, as_operator=as_operator)
+        finally:
+            if owned is not None:
+                remove_tree(owned)
+        if result.returncode == TASK_FAILED:
+            raise StepFailed(f"{' '.join(names)} failed")
+        if result.returncode != 0:
+            raise Unclassified(f"{' '.join(names)} exited with code {result.returncode}")
 
     def private(self) -> pathlib.Path:
         return self.layout.controller / "private"
 
+    def failed_units(self) -> list[str]:
+        result = self.probe(["systemctl", "--failed", "--no-legend", "--plain", "--no-pager"])
+        if result.returncode != 0:
+            raise Unclassified("Unable to list failed systemd units")
+        return [line.split()[0] for line in result.stdout.splitlines() if line.strip()]
+
+    def packages_clean(self) -> bool:
+        result = self.probe(["dpkg", "--audit"])
+        return result.returncode == 0 and not result.stdout.strip()
+
+    def unit_state(self, unit: str) -> str:
+        return self.probe(["systemctl", "is-active", unit]).stdout.strip()
+
+    def runtime_status(self) -> tuple[bool, str]:
+        """Unprivileged, read-only summary of service state. Full validation needs root."""
+        marker = self.layout.controller / "managed" / "inference-profile"
+        try:
+            profile = read_regular(marker, 64).decode("ascii", "replace").strip() if os.path.lexists(marker) else "ollama-rocm"
+            states = {unit: self.unit_state(unit) for unit in INFERENCE_UNITS}
+            failed = self.failed_units()
+        except (Refused, StepFailed) as exc:
+            return False, f"unknown ({clean(exc)})"
+        wanted = "llamacpp" if profile.startswith("llamacpp-") else "ollama"
+        healthy = (profile in ("ollama-rocm", "ollama-vulkan", "llamacpp-hip", "llamacpp-vulkan") and not failed
+                   and all(state == "active" if unit == wanted else state == "inactive" for unit, state in states.items()))
+        text = f"{clean(profile, 40)}, " + ", ".join(f"{unit} {clean(state, 20) or 'unknown'}" for unit, state in states.items())
+        if failed:
+            text += f", failed units: {clean(' '.join(failed), 120)}"
+        return healthy, text
+
+    def require_recoverable(self, revision: str) -> None:
+        """Allow automatic recovery only when the wider host is intact and resources exist."""
+        require_controller_resources(self.layout, revision)
+        self.require_trusted_inputs(revision)
+        if not self.packages_clean():
+            raise Unclassified("The package database needs attention")
+        other = [unit for unit in self.failed_units() if unit not in {f"{name}.service" for name in INFERENCE_UNITS}]
+        if other:
+            raise Unclassified(f"Unrelated failed units: {clean(' '.join(other), 120)}")
+
+    def require_adoptable(self, source: pathlib.Path, revision: str) -> None:
+        require_consistent_controller(self, revision)
+        self.helper(source, self.venv(revision), "platform_llamacpp.py", "verify-consistency")
+
     def prevalidate(self, source: pathlib.Path, revision: str, *, repairing: bool) -> None:
-        venv = self.venv(None)
+        self.require_trusted_inputs(revision)
+        venv = self.venv(revision)
         expected = str(self.private() / "expected.yml")
         self.helper(source, venv, "platform_storage.py", "bootstrap-check", "--expected", str(self.layout.bootstrap_expected))
         if repairing:
@@ -518,7 +687,7 @@ class Host:
 
     def prepare_repair(self, source: pathlib.Path, venv: pathlib.Path) -> None:
         self.helper(source, venv, "platform_llamacpp.py", "validate-rollback", "--action", "restore the platform")
-        for unit in ("ollama", "llamacpp"):
+        for unit in INFERENCE_UNITS:
             state = self.run(["systemctl", "is-active", unit], capture=True).stdout.strip()
             unhealthy = state in ("activating", "deactivating", "reloading")
             if not unhealthy and state == "active":
@@ -555,6 +724,8 @@ class Host:
         finally:
             remove_tree(work)
             remove_tree(handoff)
+        require_consistent_controller(self, revision)
+        self.require_trusted_inputs(revision)
 
     def apply(self, source: pathlib.Path, revision: str) -> None:
         self.playbook(source, self.venv(revision), revision, (APPLY,), private=self.private())
@@ -567,8 +738,9 @@ class Host:
         if recorded_revision(self.layout) != revision:
             raise StepFailed("Applied platform revision does not match the selected controller revision.")
 
-    def dry_run(self, source: pathlib.Path, revision: str, scratch: pathlib.Path) -> None:
-        venv = self.venv(None)
+    def dry_run(self, source: pathlib.Path, revision: str, scratch: pathlib.Path, applied: str) -> None:
+        self.require_trusted_inputs(applied)
+        venv = self.venv(applied)
         private = scratch / "private"
         private.mkdir(mode=0o700)
         for name in ("expected.yml", "inventory.yml"):
@@ -676,6 +848,21 @@ def describe(host: Host) -> list[str]:
         lines.append("Last outcome: none")
     if state and state["last_job"] and state["last_job"]["code"] == EXIT_REFUSED:
         lines.append(f"Last job refused: {clean(state['last_job']['message'])}")
+    failures = [item for item in (state["history"] if state else []) if item["outcome"] != "succeeded"]
+    if tx and tx["outcome"] == "failed":
+        failures.append(tx)
+    if failures:
+        bad = failures[-1]
+        lines.append(f"Last failure: {bad['outcome']} ({bad['action']} to {bad['to']['revision']} at "
+                     f"{clean(bad['updated_at'])}): {clean(bad['detail'])}")
+    else:
+        lines.append("Last failure: none")
+    lines.append("Recovery required: " + ("yes" if tx and not active else "no"))
+    if tx:
+        recorded = recorded_revision(host.layout)
+        lines.append(f"Recorded active-revision: {recorded}")
+    healthy, text = host.runtime_status()
+    lines.append(f"Service health: {'ok' if healthy else 'attention'} ({text})")
     target = rollback_target(state)
     lines.append(f"Rollback target: {target['revision'] if target else 'none'}")
     return lines
@@ -689,9 +876,8 @@ def confirm(ask: Callable[[str], str], prompt: str) -> None:
         raise Refused("Not confirmed. Nothing was changed.")
 
 
-def plan_session(host: Host, request: dict[str, Any], staging: pathlib.Path,
-                 ask: Callable[[str], str]) -> dict[str, Any] | None:
-    """Inspect the host and obtain confirmation. Returns None for a no-op."""
+def propose(host: Host, request: dict[str, Any], staging: pathlib.Path) -> dict[str, Any] | None:
+    """Inspect the host and propose a plan. The workstation obtains confirmation. None means no-op."""
     require_idle(host)
     state, applied = observe(host.layout)
     tx = state["transaction"] if state else None
@@ -700,48 +886,117 @@ def plan_session(host: Host, request: dict[str, Any], staging: pathlib.Path,
             "operator": host.operator, "observed": applied, "open_tx": None, "revision": request["revision"],
             "tree": request["tree"], "bundle_sha256": request["bundle_sha256"], "ci_run": request["ci_run"]}
 
+    def recorded(action: str, entry: dict[str, Any]) -> dict[str, Any]:
+        return validate_plan({**plan, "action": action, "open_tx": tx["id"] if tx else None, "bundle_sha256": None,
+                              "revision": entry["revision"], "tree": entry["tree"], "ci_run": entry["ci_run"]})
+
     if mode in ("deploy", "check"):
         bundle = staging / "candidate.bundle"
         verified_bundle(bundle, request["bundle_sha256"])
         source = staging / "source"
-        host.checkout(bundle, source, request["revision"], request["tree"])
+        try:
+            host.checkout(bundle, source, request["revision"], request["tree"])
+            descends = host.descends(source, applied, request["revision"])
+        finally:
+            remove_tree(source)
 
     if tx is not None:
         say("\n".join(describe(host)))
         if mode == "check":
             raise Refused("Resolve the interrupted transaction before checking a new deployment.")
         if mode == "rollback":
-            choice = "rollback"
-        else:
-            choice = ask("Type 'resume' to retry it, 'rollback' to restore the last good revision, or Enter to stop: ").strip().lower()
-        if choice not in ("resume", "rollback"):
-            raise Refused("Interrupted transaction left unchanged.")
-        chosen = tx["to"] if choice == "resume" else tx["from"]
-        plan.update(action="resume" if choice == "resume" else "recover", open_tx=tx["id"], revision=chosen["revision"],
-                    tree=chosen["tree"], ci_run=chosen["ci_run"], bundle_sha256=None)
-        say(f"Target {request['target']} ({plan['host']}): {plan['action']} -> {chosen['revision']}")
-        confirm(ask, f"Proceed with {plan['action']}?")
-        return validate_plan(plan)
+            return {"plan": recorded("recover", tx["from"]), "alternate": None}
+        return {"plan": recorded("resume", tx["to"]), "alternate": recorded("recover", tx["from"])}
 
     if mode == "rollback":
         chosen = rollback_target(state)
         if chosen is None:
             raise Refused("No previous successful revision is recorded for rollback.")
-        plan.update(revision=chosen["revision"], tree=chosen["tree"], ci_run=chosen["ci_run"], bundle_sha256=None)
-        say(f"ROLLBACK on {request['target']} ({plan['host']})\n  Current:  {applied}\n  Proposed: {chosen['revision']}")
-        confirm(ask, "Roll back to this revision?")
-        return validate_plan(plan)
+        return {"plan": recorded("rollback", chosen), "alternate": None}
 
+    if state is None or request["revision"] == applied:
+        require_consistent_controller(host, applied)
     if request["revision"] == applied and mode == "deploy":
+        if state is not None and state["applied"]["tree"] != request["tree"]:
+            raise Refused("The recorded tree does not match the candidate")
+        healthy, text = host.runtime_status()
+        if not healthy:
+            raise Refused(f"{applied} is recorded as applied but its services need attention: {text}.")
         say(f"{request['target']} is already at {applied}. Nothing to deploy.")
         return None
-    if not host.descends(source, applied, request["revision"]):
+    if not descends:
         raise Refused(f"{request['revision']} does not descend from applied revision {applied}. Use -Rollback to go back.")
-    say(f"Target:   {request['target']} ({plan['host']})\nCurrent:  {applied}\nProposed: {request['revision']}\n"
-        f"Subject:  {clean(request['subject'], 120)}\nCI run:   {request['ci_run']} (provenance verified on the workstation)")
-    if mode == "deploy":
+    return {"plan": validate_plan(plan), "alternate": None}
+
+
+def bind_proposal(proposal: dict[str, Any], request: dict[str, Any]) -> list[dict[str, Any]]:
+    """Refuse any host proposal that does not answer this exact request."""
+    if set(proposal) != {"plan", "alternate"}:
+        raise Refused("Malformed proposal from the host")
+    plans = [proposal["plan"]] + ([proposal["alternate"]] if proposal["alternate"] is not None else [])
+    for plan in plans:
+        if not isinstance(plan, dict):
+            raise Refused("Malformed proposal from the host")
+        validate_plan(plan)
+        need(SHA_RE, plan["tree"], "tree")
+        if (plan["id"], plan["target"]) != (request["id"], request["target"]):
+            raise Refused("The host proposal does not match this request")
+    actions = tuple(plan["action"] for plan in plans)
+    allowed = {"deploy": (("deploy",), ("resume", "recover")), "rollback": (("rollback",), ("recover",))}
+    if actions not in allowed.get(request["mode"], ()):
+        raise Refused("The host proposed an unexpected action")
+    keys = ("revision", "tree", "bundle_sha256", "ci_run")
+    if actions == ("deploy",) and any(plans[0][key] != request[key] for key in keys):
+        raise Refused("The host proposal names a different candidate")
+    if actions[0] != "deploy" and any(plan["bundle_sha256"] is not None for plan in plans):
+        raise Refused("Malformed proposal from the host")
+    if plans[-1]["action"] == "recover" and plans[-1]["revision"] != plans[-1]["observed"]:
+        raise Refused("The host proposed recovery to an unexpected revision")
+    if len(plans) == 2 and any(plans[0][key] != plans[1][key] for key in ("host", "observed", "open_tx")):
+        raise Refused("Malformed proposal from the host")
+    return plans
+
+
+def summary(plan: dict[str, Any], subject: str) -> str:
+    return (f"Target:   {plan['target']} ({plan['host']})\nCurrent:  {plan['observed']}\nProposed: {plan['revision']}\n"
+            f"Tree:     {plan['tree']}\nSubject:  {clean(subject, 120)}\n"
+            f"CI run:   {plan['ci_run']} (provenance verified on the workstation)")
+
+
+def approve(proposal: dict[str, Any], request: dict[str, Any], ask: Callable[[str], str]) -> dict[str, Any]:
+    """Show the exact plan and return it only after the operator confirms."""
+    plans = bind_proposal(proposal, request)
+    plan = plans[0]
+    where = f"{plan['target']} ({plan['host']})"
+    if len(plans) == 2:
+        say(f"Interrupted transaction on {where}: resume -> {plans[0]['revision']}, rollback -> {plans[1]['revision']}")
+        choice = ask("Type 'resume' to retry it, 'rollback' to restore the last good revision, or Enter to stop: ").strip().lower()
+        if choice not in ("resume", "rollback"):
+            raise Refused("Interrupted transaction left unchanged.")
+        plan = plans[0] if choice == "resume" else plans[1]
+    if plan["action"] == "deploy":
+        say(summary(plan, request["subject"]))
         confirm(ask, "Deploy this revision?")
-    return validate_plan(plan)
+    elif plan["action"] == "rollback":
+        say(f"ROLLBACK on {where}\n  Current:  {plan['observed']}\n  Proposed: {plan['revision']}")
+        confirm(ask, "Roll back to this revision?")
+    else:
+        say(f"Target {where}: {plan['action']} -> {plan['revision']}")
+        confirm(ask, f"Proceed with {plan['action']}?")
+    return dict(plan)
+
+
+def early_refusal(layout: Layout) -> dict[str, Any] | None:
+    """Result of a job refused before any deployment history existed."""
+    path = layout.state / "refusal.json"
+    if not os.path.lexists(path):
+        return None
+    require_protected(layout, path)
+    try:
+        job = json.loads(read_regular(path, 65536))
+    except ValueError:
+        return None
+    return job if isinstance(job, dict) and set(job) == {"id", "code", "message"} else None
 
 
 def follow(host: Host, job_id: str, sleep: Callable[[float], None] = time.sleep) -> int:
@@ -749,7 +1004,7 @@ def follow(host: Host, job_id: str, sleep: Callable[[float], None] = time.sleep)
     while True:
         active = host.unit_active()
         state = load_state(host.layout)
-        job = state["last_job"] if state else None
+        job = state["last_job"] if state else early_refusal(host.layout)
         if job and job["id"] == job_id:
             say(clean(job["message"], 600))
             if job["code"] != EXIT_OK:
@@ -778,15 +1033,14 @@ def elevate(plan: dict[str, Any], staging: pathlib.Path, digest: str) -> int:
     return result.returncode
 
 
-def session(host: Host, request: dict[str, Any], staging: pathlib.Path, digest: str, *,
-            ask: Callable[[str], str] = input, start: Callable[..., int] = elevate) -> int:
-    validate_request(request)
-    if request["mode"] == "status":
-        say("\n".join(describe(host)))
-        return EXIT_OK
-    plan = plan_session(host, request, staging, ask)
-    if plan is None:
-        return EXIT_OK
+def dispatch(host: Host, plan: dict[str, Any], staging: pathlib.Path, digest: str, *,
+             start: Callable[..., int] = elevate) -> int:
+    """Start a plan the operator confirmed on the workstation."""
+    validate_plan(plan)
+    if plan["operator"] != host.operator:
+        raise Refused("Confirmed plan is for a different operator")
+    require_idle(host)
+    check_binding(host, plan)
     code = start(plan, staging, digest)
     if code != EXIT_OK:
         return code if code in (EXIT_REFUSED, EXIT_ACTION) else EXIT_REFUSED
@@ -798,6 +1052,20 @@ def session(host: Host, request: dict[str, Any], staging: pathlib.Path, digest: 
     except (Refused, KeyboardInterrupt, OSError, subprocess.SubprocessError):
         say("Stopped following the job. Run -Status for its outcome.")
         return EXIT_ACTION
+
+
+def session(host: Host, request: dict[str, Any], staging: pathlib.Path, digest: str, *,
+            start: Callable[..., int] = elevate) -> int:
+    """Read-only modes. Changes go through propose and dispatch."""
+    validate_request(request)
+    if request["mode"] == "status":
+        say("\n".join(describe(host)))
+        return EXIT_OK
+    if request["mode"] != "check":
+        raise Refused("Deployment requires confirmation on the workstation")
+    plan = propose(host, request, staging)["plan"]
+    say(summary(plan, request["subject"]))
+    return dispatch(host, plan, staging, digest, start=start)
 
 
 # ---------------------------------------------------------------- privileged side
@@ -832,7 +1100,7 @@ def run_check(host: Host, plan: dict[str, Any], staging: pathlib.Path) -> int:
         if not host.descends(scratch / "source", applied, plan["revision"]):
             raise Refused("Proposed revision does not descend from the applied revision")
         host.budget(host.layout.prepare_budget)
-        host.dry_run(scratch / "source", plan["revision"], scratch)
+        host.dry_run(scratch / "source", plan["revision"], scratch, applied)
     except StepFailed as exc:
         raise Refused(f"Check failed: {exc}") from exc
     finally:
@@ -912,6 +1180,15 @@ def finish(layout: Layout, state: dict[str, Any], job_id: str, code: int, messag
     return code
 
 
+def refuse(layout: Layout, state: dict[str, Any] | None, job_id: str, exc: Exception) -> int:
+    message = f"Refused before changing the platform: {clean(exc)}"
+    if state is not None:
+        return finish(layout, state, job_id, EXIT_REFUSED, message)
+    write_atomic(layout.state / "refusal.json", json.dumps({"id": job_id, "code": EXIT_REFUSED, "message": message}).encode())
+    say(message)
+    return EXIT_REFUSED
+
+
 def run_job(host: Host, job_id: str) -> int:
     layout = host.layout
     job = layout.state / "jobs" / need(ID_RE, job_id, "job id")
@@ -920,10 +1197,7 @@ def run_job(host: Host, job_id: str) -> int:
     try:
         return _run_job(host, plan, job)
     except (Refused, StepFailed) as exc:
-        state = load_state(layout)
-        if state is None:
-            raise Refused(str(exc)) from exc
-        return finish(layout, state, job_id, EXIT_REFUSED, f"Refused before changing the platform: {clean(exc)}")
+        return refuse(layout, load_state(layout), job_id, exc)
     finally:
         remove_tree(job)
 
@@ -945,12 +1219,10 @@ def _run_job(host: Host, plan: dict[str, Any], job: pathlib.Path) -> int:
         require_protected(layout, target)
         host.verify_source(target, revision, plan["tree"])
         entry = plan_entry(state, plan)
-    if state is None:
-        try:
-            state = adopt(host, applied)
-        except StepFailed as exc:
-            raise Refused(str(exc)) from exc
-        save_state(layout, state)
+    adopting = state is None
+    if adopting:
+        require_consistent_controller(host, applied)
+        state = adopt(host, applied)
 
     previous = state["applied"]
     good = source_path(layout, previous["revision"])
@@ -963,12 +1235,19 @@ def _run_job(host: Host, plan: dict[str, Any], job: pathlib.Path) -> int:
         locked = True
         check_binding(host, plan)
         host.prevalidate(good, previous["revision"], repairing=repairing)
+        if adopting:
+            host.require_adoptable(good, applied)
+            save_state(layout, state)
+            adopting = False
         host.bootstrap(target, revision)
         host.remaining()
     except (Refused, StepFailed, OSError, ValueError) as exc:
         if locked:
-            host.lock(good, "release")
-        return finish(layout, state, plan["id"], EXIT_REFUSED, f"Refused before changing the platform: {clean(exc)}")
+            try:
+                host.lock(good, "release")
+            except Refused as lost:
+                say(f"Mutation lock was not released: {clean(lost)}")
+        return refuse(layout, None if adopting else state, plan["id"], exc)
 
     try:
         stamp = now()
@@ -983,9 +1262,20 @@ def _run_job(host: Host, plan: dict[str, Any], job: pathlib.Path) -> int:
               "phase": "apply", "outcome": None, "detail": "", "started_at": stamp, "updated_at": stamp}
         state["transaction"] = tx
 
+        def persist(code: int, message: str) -> int:
+            try:
+                return finish(layout, state, plan["id"], code, message)
+            except OSError as exc:
+                say(f"Unable to save the deployment record ({clean(exc)}). Intended result: {message}")
+                return EXIT_ACTION
+
         def phase(name: str, detail: str = "") -> None:
+            host.require_lock()
             tx.update(phase=name, detail=detail or tx["detail"], updated_at=now())
-            save_state(layout, state)
+            try:
+                save_state(layout, state)
+            except OSError as exc:
+                raise Unclassified(f"Unable to save the deployment record: {exc}") from exc
 
         def close(outcome: str, detail: str = "") -> None:
             state["history"].append({**tx, "phase": "done", "outcome": outcome, "detail": detail, "updated_at": now()})
@@ -1004,6 +1294,8 @@ def _run_job(host: Host, plan: dict[str, Any], job: pathlib.Path) -> int:
             converge(target, revision, "")
         except (StepFailed, Refused, OSError) as exc:
             failure = clean(f"{tx['phase']}: {exc}")
+            # Only an ordinary task failure while applying or validating is eligible for recovery.
+            eligible = type(exc) is StepFailed and tx["phase"] in ("apply", "health")
         else:
             if kind == "deploy":
                 state["previous"].append(previous)
@@ -1011,15 +1303,18 @@ def _run_job(host: Host, plan: dict[str, Any], job: pathlib.Path) -> int:
                 state["previous"].pop()
             state["applied"] = entry
             close("succeeded")
-            return finish(layout, state, plan["id"], EXIT_OK,
-                          f"Platform deployment succeeded. Applied platform revision: {revision}")
+            return persist(EXIT_OK, f"Platform deployment succeeded. Applied platform revision: {revision}")
 
         problem = failure
-        if entry["revision"] != previous["revision"]:
-            phase("recovery-prepare", failure)
+        if not eligible:
+            problem = clean(f"{failure}; automatic recovery is not attempted for this failure", 500)
+        elif entry["revision"] != previous["revision"]:
             host.budget(layout.recovery_budget)
             try:
+                phase("recovery-prepare", failure)
+                require_protected(layout, good)
                 host.verify_source(good, previous["revision"], previous["tree"])
+                host.require_recoverable(previous["revision"])
                 host.prevalidate(good, previous["revision"], repairing=True)
                 host.bootstrap(good, previous["revision"])
                 converge(good, previous["revision"], "recovery-")
@@ -1027,12 +1322,15 @@ def _run_job(host: Host, plan: dict[str, Any], job: pathlib.Path) -> int:
                 problem = clean(f"{failure}; recovery failed: {exc}", 500)
             else:
                 close("recovered", failure)
-                return finish(layout, state, plan["id"], EXIT_RECOVERED,
-                              f"Deployment failed ({failure}). Restored and validated {previous['revision']}.")
+                return persist(EXIT_RECOVERED,
+                               f"Deployment failed ({failure}). Restored and validated {previous['revision']}.")
         tx.update(outcome="failed", detail=problem, updated_at=now())
-        return finish(layout, state, plan["id"], EXIT_ACTION, f"Operator action required: {problem}")
+        return persist(EXIT_ACTION, f"Operator action required: {problem}")
     finally:
-        host.lock(good, "release")
+        try:
+            host.lock(good, "release")
+        except Refused as exc:
+            say(f"Mutation lock was not released: {clean(exc)}")
 
 
 def plan_entry(state: dict[str, Any] | None, plan: dict[str, Any]) -> dict[str, Any]:
@@ -1051,6 +1349,11 @@ def main(argv: list[str] | None = None) -> int:
     user.add_argument("request")
     user.add_argument("staging")
     user.add_argument("digest")
+    for name in ("propose", "dispatch"):
+        command = sub.add_parser(name)
+        command.add_argument("request")
+        command.add_argument("staging")
+        command.add_argument("digest")
     root = sub.add_parser("start")
     root.add_argument("plan")
     root.add_argument("staging")
@@ -1063,14 +1366,21 @@ def main(argv: list[str] | None = None) -> int:
     try:
         import pwd
 
-        if args.command == "session":
-            request = validate_request(decode(args.request))
+        if args.command in ("session", "propose", "dispatch"):
+            request = (validate_plan if args.command == "dispatch" else validate_request)(decode(args.request))
             operator = pwd.getpwuid(os.getuid()).pw_name
             if os.getuid() == 0 or request["target"].split("@")[0] != operator:
                 raise Refused("Session user does not match the target")
-            if request["mode"] != "status" and not (sys.stdin.isatty() and sys.stdout.isatty()):
+            host, staging, digest = Host(layout, operator), pathlib.Path(args.staging), need(DIGEST_RE, args.digest, "digest")
+            if args.command == "propose":
+                if request["mode"] not in ("deploy", "rollback"):
+                    raise Refused("Malformed request")
+                proposal = propose(host, request, staging)
+                say(PROPOSAL + (UNCHANGED if proposal is None else encode(proposal)))
+                return EXIT_OK
+            if request.get("mode") != "status" and not (sys.stdin.isatty() and sys.stdout.isatty()):
                 raise Refused("Interactive TTY is required for privileged deployment.")
-            return session(Host(layout, operator), request, pathlib.Path(args.staging), need(DIGEST_RE, args.digest, "digest"))
+            return (dispatch if args.command == "dispatch" else session)(host, request, staging, digest)
         if os.geteuid() != 0:
             raise Refused("Root is required")
         if args.command == "start":
