@@ -52,12 +52,12 @@ AD-01 through AD-14 come from the 03C-05B authorization record. AD-19 through AD
 | AD-12 | Native Cursor Bugbot review with explicit manual fallback | Retained |
 | AD-13 | No additional spending initially | Retained |
 | AD-14 | Reusable deployment conventions in this repository | Retained |
-| AD-15 | Wording unavailable | Unknown |
+| AD-15 | Wording unavailable | Unknown; no conflicting requirement identified |
 | AD-16 to AD-18 | Wording unavailable; PR #2 implemented them as candidate generation | Candidate generation retained under AD-39 |
 | AD-19, AD-21, AD-23 | Signed authorization, sequence, approval lifetime | Superseded by AD-38 where they conflict |
 | AD-20 | Signing-key custody | Retained |
 | AD-22, AD-26 | Immutable releases, five-minute timer | No longer required for delivery |
-| AD-24 | Current main at promotion | Amended: checked before the deployment session starts |
+| AD-24 | Current main at promotion | Amended: checked on DEV after operator confirmation and before dispatch |
 | AD-25 | Provenance and trust freshness | Amended by AD-39: verified on demand on DEV |
 | AD-27, AD-30, AD-31, AD-33, AD-35 | Verifier operation | Continue to govern the retained verifier while it operates |
 | AD-28 | Separate privileged apply controller | Superseded with E5 |
@@ -65,13 +65,23 @@ AD-01 through AD-14 come from the 03C-05B authorization record. AD-19 through AD
 | AD-32 | Qualify logic before host integration | Retained in principle |
 | AD-34, AD-36 | Signer policy and replay state | Preserved unmodified |
 
-AD-38 also supersedes the OPEN-01 "no unsigned fallback" rule where it conflicts with AD-37 through AD-41. OPEN-02 is retired as superseded by AD-38. E5-OBS-01 and 05G-OBS-01 do not apply to this architecture. E4-OBS-03 and E4C-04-OBS-02 apply to staging. The E4 workstream is closed and E4C-DEF-04 is accepted. Signing material is preserved, and the operating verification timer stays in place until separately authorized retirement.
+AD-38 also supersedes the OPEN-01 "no unsigned fallback" rule where it conflicts with AD-37 through AD-41. OPEN-02 is retired as superseded by AD-38. E5-OBS-01 and 05G-OBS-01 do not apply to this architecture. E4-OBS-03 and E4C-04-OBS-02 apply to staging. The E4 workstream is closed and E4C-DEF-04 is accepted. Signing material is preserved, and the operating verification timer stays in place until separately authorized retirement. E4C-05-OBS-06 is incidental bytecode hygiene in an installed revision.
+
+The deployment record under `/var/lib/personal-ai-platform/deployment` is operational history. It is separate from the AD-36 authorization replay state, which push deployment never reads or writes.
+
+Repository visibility: DEV uses authenticated GitHub CLI access and the host needs no GitHub access. Candidate generation still depends on public visibility, because GitHub artifact attestations for private repositories require GitHub Enterprise Cloud and `ops/platform_candidate.py` checks `main` with anonymous `git ls-remote`. Making the repository private would stop new candidates, and deployment would refuse them until that dependency is resolved.
 
 ### Trust and residual risk
 
-The host orchestrator, `ops/platform_push_host.py`, is read from the committed launcher checkout on accepted `main` and pinned by SHA-256 in root-controlled storage. It is never loaded from the candidate. Privileged playbooks run from root-controlled checkouts. The controller virtual environment and private baseline remain operator-owned, as before.
+The host orchestrator, `ops/platform_push_host.py`, is read from the committed launcher checkout on accepted `main` and pinned by SHA-256 in root-controlled storage. It is never loaded from the candidate. Privileged playbooks run from root-controlled checkouts. Recovery logic comes from that pinned orchestrator, and recovery reapplies the root-controlled copy of the last good revision, so it does not depend on the failed revision.
 
-The operator holds general sudo authority. These controls guard against mistakes and accidental substitution. They do not contain a compromised DEV or a malicious administrator.
+Root-run commands get a fixed environment and `PATH`, the `ansible.cfg` of the verified checkout and a private temporary directory per run. Git runs without system or user configuration, hooks or ownership exceptions.
+
+The controller virtual environment and private baseline remain operator-owned, as before, and root executes that environment. The orchestrator refuses inputs owned by another identity or writable by others. Group write access is accepted only for the operator's private group.
+
+The deployment job carries `--lock-anchor=ansible-playbook`. Every retained `ops/platform_lock.py` assigns nested acquisition to the outermost ancestor whose command line contains that name, so nested playbooks share the job's lock and cannot release it. The job passes its own PID explicitly and refuses lock content it cannot classify.
+
+The operator holds general sudo authority and is a trusted administrator. These controls guard against mistakes, other local identities and accidental substitution. They do not separate the operator from root and do not contain a compromised DEV or a malicious administrator. A candidate that passed protected `main` runs its playbooks as root.
 
 ## Scope
 

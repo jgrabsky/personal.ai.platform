@@ -177,14 +177,25 @@ Run from a clean checkout of accepted `main`, after bootstrap, the reviewed priv
 ```
 .\ops\Invoke-PlatformDeploy.ps1                  # deploy current qualified main
 .\ops\Invoke-PlatformDeploy.ps1 -Revision <sha>  # require that main equals <sha>
-.\ops\Invoke-PlatformDeploy.ps1 -Check           # eligibility, preflight and dry run; changes nothing
+.\ops\Invoke-PlatformDeploy.ps1 -Check           # eligibility, preflight and Ansible check mode; changes nothing
 .\ops\Invoke-PlatformDeploy.ps1 -Status          # read-only, unprivileged, works without GitHub
 .\ops\Invoke-PlatformDeploy.ps1 -Rollback        # return to the previous good revision, works without GitHub
 ```
 
-Pass `-Target <user@platform-host>` or store `{"target": "<user@platform-host>"}` in `~/.config/personal-ai-platform/deploy.json`. `PLATFORM_DEPLOY_CONFIG` may name another file outside the repository. The client needs Python, Git, OpenSSH and an authenticated GitHub CLI.
+Store `{"target": "<user@platform-host>"}` in `~/.config/personal-ai-platform/deploy.json`. `PLATFORM_DEPLOY_CONFIG` may name another file outside the repository. `target` is the only accepted key; do not put secrets there. `-Target <user@platform-host>` overrides the file for one run. The client needs Python, Git, OpenSSH and an authenticated GitHub CLI.
 
-The command verifies the CI candidate and its provenance, rechecks `main`, and uploads to a private directory under `~/.platform-deploy-staging`. After you confirm, one sudo authentication starts the transient `platform-deploy` unit. The job continues if SSH disconnects and is limited to about 2 hours 10 minutes. Logs are in `journalctl -u platform-deploy`. State, history and verified sources live in `/var/lib/personal-ai-platform/deployment`.
+The command runs in this order:
+
+1. Verify the CI candidate and its provenance on the workstation.
+2. Upload to a private directory under `~/.platform-deploy-staging` and inspect host state.
+3. Show the exact target, current revision, proposed revision and tree, and ask for confirmation.
+4. Check again that `main` and the eligible candidate are unchanged. If not, stop.
+5. Open an interactive session. One sudo authentication starts the transient `platform-deploy` unit.
+6. The job takes the mutation lock and rechecks host state before changing anything.
+
+A merge after step 4 does not affect the confirmed deployment. `-Check` runs the read-only preflight and `manage-platform.yml` in Ansible check mode with the installed controller environment. Check mode skips locking, runtime installation and service changes, and `-Check` does not build the new controller environment or run post-deployment health checks. `-Status` reports recorded state and systemd service state only. If the revision is already applied, the command changes nothing, and refuses when the controller selector or service state is inconsistent.
+
+The job continues if SSH disconnects and is limited to about 2 hours 10 minutes. Logs are in `journalctl -u platform-deploy`. State, history and verified sources live in `/var/lib/personal-ai-platform/deployment`.
 
 | Exit code | Meaning |
 |---|---|
@@ -193,7 +204,22 @@ The command verifies the CI candidate and its provenance, rechecks `main`, and u
 | 3 | Failed; the last good revision was reapplied and validated |
 | 4 | Operator action required; run `-Status` |
 
-Refusals before apply trigger no recovery. A failure during apply, health validation or recording gets one attempt to reapply the last good revision. This is not atomic: packages, accounts and models remain. After a failed recovery, reboot or killed job, the next deployment or `-Rollback` asks whether to resume or roll back. If GitHub is unavailable, only `-Rollback` is available. A manual deployment that changes `active-revision` after history exists makes the command refuse until the records are reconciled.
+| Failure | Result |
+|---|---|
+| Refusal before apply, including busy inference, held lock or failed bootstrap | Exit 2, no recovery |
+| Ansible task failure during apply or health validation | One attempt to reapply the last good revision |
+| Timeout, killed process, other Ansible exit, lost lock | Exit 4, no automatic recovery |
+| Failure recording `active-revision` or saving deployment state | Exit 4, no automatic recovery |
+| Missing recovery resources, damaged package database, unrelated failed unit, busy inference or failed reapplication | Exit 4 |
+| Host restart or job stopped by systemd | Interrupted transaction; the next run asks what to do |
+
+Recovery reapplies `manage-platform.yml` from the last good revision and then validates health. It is not atomic: packages, accounts, installed runtime versions and models remain. After any exit 4, the next deployment asks whether to resume or roll back, and `-Rollback` offers only the last good revision. If GitHub is unavailable, only `-Status` and `-Rollback` work.
+
+If the outcome of a dispatch is unclear, run `-Status`. A second deployment is refused while the job runs.
+
+The first deployment adopts the existing `active-revision` after confirming that the controller selector, retained checkout and services agree. The command refuses when established history is missing or corrupt, or when a manual deployment changed `active-revision`. To adopt the host again deliberately, move both `/var/lib/personal-ai-platform/deployment` and `deployment.initialized` aside as root. If a job died between bootstrap and apply, the selector can point at the new revision. Reselect the applied revision with `ops/bootstrap-controller.sh` before deploying again.
+
+Declining confirmation leaves that run's private staging directory. The next run removes such directories after 24 hours when they contain only the two staged files.
 
 The manual commands above remain available for recovery. The retained signed-release design is described in [authorization](authorization.md). Read-only release inspection uses `python ops/platform_release.py inspect`. Anonymous consumer discovery uses `python ops/platform_consumer.py --discover-only`. One verification-only cycle uses `python ops/platform_controller.py`. Source definitions for the verification-only systemd timer are in `ansible/playbooks/install-verification.yml`, `ansible/playbooks/activate-verification.yml` and `ansible/playbooks/disable-verification.yml`. GitHub CLI provisioning is a separate playbook, `ansible/playbooks/provision-verification-gh.yml`. Signer-policy provisioning is `ansible/playbooks/provision-verification-signer-policy.yml`. Independent trust-root acquisition is `ansible/playbooks/acquire-verification-trust-roots.yml`. Authoritative replay-state bootstrap is `ansible/playbooks/bootstrap-verification-state.yml`. Those playbooks are not part of ordinary deployment. Installation does not acquire GitHub CLI, signer policy, trust roots or replay state. Live replay-state initialization, timer activation and automated apply are not authorized by this source increment. Manual recovery remains available.
 
