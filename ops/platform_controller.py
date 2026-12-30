@@ -608,26 +608,48 @@ def run_verification_cycle(
     def persist(updated: dict[str, Any]) -> None:
         persist_discovery_cache(cache_path, updated)
 
+    def trust_policy_for_cycle() -> platform_provenance.LiveProvenancePolicy:
+        bound = replace(
+            provenance_policy,
+            clock=clock,
+            trusted_root_path=trust_dir / "trusted_root.jsonl",
+            credential_free=True,
+            isolated_gh_config_dir=provenance_policy.isolated_gh_config_dir or (work_dir / "gh-config"),
+        )
+        pathlib.Path(bound.isolated_gh_config_dir).mkdir(parents=True, exist_ok=True)
+        return bound
+
+    def defer_discovery(reason: str, next_eligible_at: str | None = None) -> dict[str, Any]:
+        """Maintain trust, then return the discovery deferral.
+
+        Discovery restrictions come from the GitHub REST API. Trust roots come
+        from separate TUF repositories, so those restrictions do not suspend
+        refresh. The same clock and replay-state prerequisites still apply.
+        """
+        if refresh_roots and clock.reliable:
+            try:
+                load_authoritative_state(state_file, operational=operational)
+                evaluate_trust_roots(trust_dir, trust_policy_for_cycle(), refresh=True)
+            except ControllerError as exc:
+                reason = f"{reason}; trust maintenance unavailable: {exc}"
+        return _result(
+            outcome=OUTCOME_DEFERRED,
+            reason=reason,
+            clock=clock,
+            request_count=0,
+            next_eligible_at=next_eligible_at,
+        )
+
     try:
         work_dir.mkdir(parents=True, exist_ok=True)
         eligibility_error = persisted_eligibility_error(cache_path)
         if eligibility_error:
-            return _result(
-                outcome=OUTCOME_DEFERRED,
-                reason=eligibility_error,
-                clock=clock,
-                request_count=0,
-            )
+            return defer_discovery(eligibility_error)
         cache = load_discovery_cache(cache_path)
         cached_retry = cache.get("retry_after") if isinstance(cache.get("retry_after"), str) else None
         cached_reset = cache.get("rate_limit_reset") if isinstance(cache.get("rate_limit_reset"), str) else None
         if clock.reliable and server_retry_unsafe(retry_after=cached_retry, reset_at=cached_reset, clock=clock):
-            return _result(
-                outcome=OUTCOME_DEFERRED,
-                reason="Server retry restriction cannot be represented safely",
-                clock=clock,
-                request_count=0,
-            )
+            return defer_discovery("Server retry restriction cannot be represented safely")
         if not clock.reliable:
             cache["last_clock_at"] = utc_timestamp(clock.now) if clock.now.tzinfo else cache.get("last_clock_at")
             persist(cache)
@@ -642,13 +664,7 @@ def run_verification_cycle(
         next_eligible = _parse_optional_timestamp(cache.get("next_eligible_at"), "next_eligible_at")
         if next_eligible is not None and clock.now < next_eligible:
             persist(cache)
-            return _result(
-                outcome=OUTCOME_DEFERRED,
-                reason="Retry backoff is still in effect",
-                clock=clock,
-                request_count=0,
-                next_eligible_at=utc_timestamp(next_eligible),
-            )
+            return defer_discovery("Retry backoff is still in effect", utc_timestamp(next_eligible))
 
         try:
             state_before = snapshot_authoritative_state(state_file, operational=operational)
@@ -661,14 +677,7 @@ def run_verification_cycle(
                 clock=clock,
             )
 
-        bound_provenance = replace(
-            provenance_policy,
-            clock=clock,
-            trusted_root_path=trust_dir / "trusted_root.jsonl",
-            credential_free=True,
-            isolated_gh_config_dir=provenance_policy.isolated_gh_config_dir or (work_dir / "gh-config"),
-        )
-        pathlib.Path(bound_provenance.isolated_gh_config_dir).mkdir(parents=True, exist_ok=True)
+        bound_provenance = trust_policy_for_cycle()
         try:
             roots = evaluate_trust_roots(trust_dir, bound_provenance, refresh=refresh_roots)
         except ControllerError as exc:
