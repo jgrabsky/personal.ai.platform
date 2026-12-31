@@ -31,7 +31,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install offline test dependency
-        run: python -m pip install --disable-pip-version-check --no-input PyYAML==6.0.5
+        run: python -m pip install --disable-pip-version-check --no-input --require-hashes --requirement ansible/requirements-offline.txt
       - name: Run deterministic offline tests
         run: python tests/run_offline.py
 
@@ -50,7 +50,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install pinned infrastructure qualification tooling
-        run: python -m pip install --disable-pip-version-check --no-input -r ansible/requirements.txt
+        run: python -m pip install --disable-pip-version-check --no-input --require-hashes --requirement ansible/requirements.txt
       - name: Run native Linux infrastructure qualification
         run: python tests/run_infra.py
 
@@ -79,7 +79,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install offline test dependency
-        run: python -m pip install --disable-pip-version-check --no-input PyYAML==6.0.5
+        run: python -m pip install --disable-pip-version-check --no-input --require-hashes --requirement ansible/requirements-offline.txt
       - name: Run deterministic offline tests
         run: python tests/run_offline.py --require-posix
 

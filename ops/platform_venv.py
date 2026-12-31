@@ -154,7 +154,17 @@ def build_and_select(
             if created.returncode != 0:
                 raise VenvError(created.stderr.strip() or "Unable to create replacement environment")
             installed = run(
-                [str(environment_python(target)), "-m", "pip", "install", "--requirement", str(requirements)]
+                [
+                    str(environment_python(target)),
+                    "-m",
+                    "pip",
+                    "install",
+                    "--disable-pip-version-check",
+                    "--no-input",
+                    "--require-hashes",
+                    "--requirement",
+                    str(requirements),
+                ]
             )
             if installed.returncode != 0:
                 raise VenvError(installed.stderr.strip() or "Controller dependency installation failed")
