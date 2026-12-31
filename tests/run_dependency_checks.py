@@ -54,11 +54,28 @@ def classify_exception(exc: BaseException) -> str:
     return "unknown_failure"
 
 
-def parse_requirements(path: pathlib.Path) -> list[tuple[str, str]]:
+HASH_RE_PREFIX = "--hash=sha256:"
+
+
+def parse_requirements(path: pathlib.Path) -> tuple[list[tuple[str, str]], dict[str, set[str]]]:
     pins: list[tuple[str, str]] = []
+    hashes: dict[str, set[str]] = {}
+    current: str | None = None
     for raw in path.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
+            continue
+        if line.endswith("\\"):
+            line = line[:-1].strip()
+        if line.startswith("--hash="):
+            if current is None:
+                raise DependencyCheckError("invalid_dependency_specification", f"Hash without pin: {line}")
+            if not line.startswith(HASH_RE_PREFIX):
+                raise DependencyCheckError("invalid_dependency_specification", f"Unsupported hash: {line}")
+            digest = line[len(HASH_RE_PREFIX) :]
+            if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
+                raise DependencyCheckError("invalid_dependency_specification", f"Invalid sha256 hash for {current}")
+            hashes[current].add(digest)
             continue
         if "==" not in line or line.count("==") != 1:
             raise DependencyCheckError("invalid_dependency_specification", f"Invalid pin: {line}")
@@ -66,9 +83,47 @@ def parse_requirements(path: pathlib.Path) -> list[tuple[str, str]]:
         if not name or not version or any(char in version for char in " <>!~"):
             raise DependencyCheckError("invalid_dependency_specification", f"Invalid pin: {line}")
         pins.append((name, version))
+        hashes[name] = set()
+        current = name
     if len(pins) < 8:
         raise DependencyCheckError("invalid_dependency_specification", "Expected at least eight pinned dependencies")
-    return pins
+    for name, _version in pins:
+        if not hashes.get(name):
+            raise DependencyCheckError("invalid_dependency_specification", f"Missing artifact hashes for {name}")
+    return pins, hashes
+
+
+def parse_offline_requirements(path: pathlib.Path) -> tuple[list[tuple[str, str]], dict[str, set[str]]]:
+    pins: list[tuple[str, str]] = []
+    hashes: dict[str, set[str]] = {}
+    current: str | None = None
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.endswith("\\"):
+            line = line[:-1].strip()
+        if line.startswith("--hash="):
+            if current is None:
+                raise DependencyCheckError("invalid_dependency_specification", f"Hash without pin: {line}")
+            if not line.startswith(HASH_RE_PREFIX):
+                raise DependencyCheckError("invalid_dependency_specification", f"Unsupported hash: {line}")
+            digest = line[len(HASH_RE_PREFIX) :]
+            if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
+                raise DependencyCheckError("invalid_dependency_specification", f"Invalid sha256 hash for {current}")
+            hashes[current].add(digest)
+            continue
+        if "==" not in line or line.count("==") != 1:
+            raise DependencyCheckError("invalid_dependency_specification", f"Invalid pin: {line}")
+        name, version = (part.strip() for part in line.split("=="))
+        if not name or not version or any(char in version for char in " <>!~"):
+            raise DependencyCheckError("invalid_dependency_specification", f"Invalid pin: {line}")
+        pins.append((name, version))
+        hashes[name] = set()
+        current = name
+    if pins != [("PyYAML", "6.0.5")] or not hashes.get("PyYAML"):
+        raise DependencyCheckError("invalid_dependency_specification", "Offline requirements must pin hashed PyYAML==6.0.5")
+    return pins, hashes
 
 
 def fetch_pypi(name: str, version: str, timeout_s: float) -> dict:
@@ -93,7 +148,18 @@ def fetch_pypi(name: str, version: str, timeout_s: float) -> dict:
     raise last_error or DependencyCheckError("unknown_failure", f"{name}=={version}: unknown failure")
 
 
-def check_pins(pins: list[tuple[str, str]], started: float) -> None:
+def published_sha256s(payload: dict) -> set[str]:
+    digests: set[str] = set()
+    for item in payload.get("urls") or []:
+        if item.get("yanked"):
+            continue
+        digest = str(((item.get("digests") or {}).get("sha256")) or "")
+        if digest:
+            digests.add(digest)
+    return digests
+
+
+def check_pins(pins: list[tuple[str, str]], hashes: dict[str, set[str]], started: float) -> None:
     for name, version in pins:
         ci_support.remaining_deadline(started, ci_support.DEPENDENCY_JOB_DEADLINE_S)
         payload = fetch_pypi(name, version, ci_support.PYPI_TIMEOUT_S)
@@ -109,6 +175,15 @@ def check_pins(pins: list[tuple[str, str]], started: float) -> None:
             raise DependencyCheckError(
                 "unsupported_platform_or_python",
                 f"{name}=={version} requires {requires_python}, which excludes platform Python 3.12",
+            )
+        published = published_sha256s(payload)
+        recorded = hashes.get(name) or set()
+        if not published:
+            raise DependencyCheckError("unknown_failure", f"{name}=={version} published no artifact hashes")
+        if recorded != published:
+            raise DependencyCheckError(
+                "invalid_dependency_specification",
+                f"{name}=={version} artifact hashes do not match the published PyPI files",
             )
         print(f"OK pin {name}=={version}")
 
@@ -166,6 +241,7 @@ def resolve_pins(requirements: pathlib.Path, started: float) -> None:
             str(RETRY_COUNT),
             "--index-url",
             "https://pypi.org/simple",
+            "--require-hashes",
             "--requirement",
             str(requirements),
         ]
@@ -183,8 +259,14 @@ def main() -> int:
     started = time.monotonic()
     requirements = ROOT / "ansible" / "requirements.txt"
     try:
-        pins = parse_requirements(requirements)
-        check_pins(pins, started)
+        pins, hashes = parse_requirements(requirements)
+        offline_pins, offline_hashes = parse_offline_requirements(ROOT / "ansible" / "requirements-offline.txt")
+        if offline_pins != [("PyYAML", "6.0.5")] or offline_hashes.get("PyYAML") != hashes.get("PyYAML"):
+            raise DependencyCheckError(
+                "invalid_dependency_specification",
+                "Offline PyYAML hashes must match the pinned controller requirements",
+            )
+        check_pins(pins, hashes, started)
         resolve_pins(requirements, started)
     except TimeoutError as exc:
         print(f"DEPENDENCY_CHECK timeout: {exc}", file=sys.stderr)

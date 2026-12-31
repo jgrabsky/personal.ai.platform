@@ -13,7 +13,7 @@ export PLATFORM_PRIVATE_DIR=$CONTROLLER_ROOT/private
 
 Recovery uses `CONTROLLER_ROOT=$HOME/.platform-controller` and the same exported variables.
 
-Python dependency installation requires network access to the package index unless the required packages are already cached. A complete offline package distribution mechanism is outside the current scope. Offline Git operation disables network clone and fetch.
+Python dependency installation requires network access to the package index unless the required packages are already cached. Controller installs verify the published artifact hashes in `ansible/requirements.txt`. A complete offline package distribution mechanism is outside the current scope. Offline Git operation disables network clone and fetch.
 
 ## Initial bootstrap
 

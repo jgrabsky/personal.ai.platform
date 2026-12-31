@@ -22,6 +22,6 @@ Use this checklist until an item becomes a GitHub issue. Replace that line with 
 
 ## Working agreement
 
-Use the [change template](.github/pull_request_template.md) once per material change. For a routine edit, a commit with the outcome and check is enough. Link evidence in the existing change. Ask before modifying disks, exposing services, sending private data externally or incurring charges. Keep private inventory, filesystem identities, credentials and machine logs outside the repository.
+Use the [change template](.github/pull_request_template.md) once per material change. For a routine edit, a commit with the outcome and check is enough. Link evidence in the existing change. Ask before modifying disks, exposing services, sending private data externally or incurring charges. Keep private inventory, filesystem identities, credentials and machine logs outside the repository. Report suspected vulnerabilities through the [security policy](SECURITY.md).
 
 Current recovery starts from [installation and recovery](docs/install.md). Historical installation and evaluation notes are under `docs/history/`. The [read-only host check](ops/check-host.sh) inspects live mounts. Ansible definitions live under `ansible/` and execute locally on the server.

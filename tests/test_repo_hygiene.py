@@ -49,6 +49,8 @@ class RepoHygieneTest(unittest.TestCase):
             "config/ubuntu-iso.json",
             "ansible/inventory/localhost.example.yml",
             "ansible/requirements.txt",
+            "ansible/requirements-offline.txt",
+            "SECURITY.md",
             "ansible/playbooks/validate.yml",
             "ansible/playbooks/discover-storage.yml",
             "ansible/playbooks/manage-controller.yml",
