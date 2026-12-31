@@ -3,6 +3,9 @@ ollama_pins_file: "{{ playbook_dir }}/../../config/ollama.example.yml"
 ollama_private_dir: "{{ lookup('ansible.builtin.env', 'PLATFORM_PRIVATE_DIR') | default('/srv/platform/controller/private', true) }}"
 ollama_expected_file: "{{ ollama_private_dir }}/expected.yml"
 ollama_helper: "{{ playbook_dir }}/../../ops/platform_ollama.py"
+ollama_health_helper: "{{ playbook_dir }}/../../ops/platform_health.py"
+ollama_gpu_ready_helper: "{{ playbook_dir }}/../../ops/platform_gpu_ready.py"
+ollama_health_root: /usr/lib/personal-ai-platform
 ollama_unit_path: /etc/systemd/system/ollama.service
 ollama_profile_path: /srv/platform/controller/managed/ollama-profile
 ollama_vulkan_device_path: /srv/platform/controller/managed/ollama-vulkan-device

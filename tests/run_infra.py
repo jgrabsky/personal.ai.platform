@@ -18,6 +18,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 ANSIBLE_DIR = ROOT / "ansible"
@@ -2291,6 +2292,265 @@ def qualify_selector_idempotency() -> None:
         print("native_selector_idempotency_qualification=passed")
 
 
+def qualify_gpu_startup() -> None:
+    sys.path.insert(0, str(ROOT / "ops"))
+    import platform_health
+
+    unit_values = {
+        "ollama_user": "ollama",
+        "ollama_group": "ollama",
+        "ollama_gpu_groups": ["render"],
+        "ollama_cache_dir": "/srv/ai/cache/ollama",
+        "ollama_runtime_root": "/srv/ai/runtimes/ollama",
+        "ollama_host": "127.0.0.1:11434",
+        "ollama_models_dir": "/srv/ai/models/ollama",
+        "ollama_active_profile": "ollama-rocm",
+        "ollama_health_root": "/usr/lib/personal-ai-platform",
+        "ollama_vulkan_device": "0",
+    }
+    rendered = render_template(
+        ANSIBLE_DIR / "roles" / "ollama_rocm" / "templates" / "ollama.service.j2",
+        unit_values,
+    )
+    for expected in (
+        "wait-devices --timeout 45",
+        "wait-discovery --profile ollama-rocm --timeout 30",
+        "TimeoutStartSec=90",
+        "TimeoutStopSec=90",
+        "StartLimitBurst=3",
+        "StartLimitIntervalSec=600",
+        "ExecStartPost=+/usr/bin/python3 -I -B",
+        "DeviceAllow=/dev/kfd rw",
+        "NoNewPrivileges=true",
+    ):
+        require_text(rendered, expected, "ollama unit")
+    for unexpected in ("renderD128", "Restart=always", "sleep "):
+        forbid_text(rendered, unexpected, "ollama unit")
+    with tempfile.TemporaryDirectory(prefix="platform-gpu-") as raw:
+        fixture = pathlib.Path(raw)
+        unit_dir = fixture / "units"
+        unit_dir.mkdir()
+        helper_root = fixture / "helpers"
+        helper_root.mkdir()
+        for name in ("platform_health.py", "platform_gpu_ready.py"):
+            shutil.copy2(ROOT / "ops" / name, helper_root / name)
+            (helper_root / name).chmod(0o755)
+        dummy = fixture / "ollama"
+        dummy.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        dummy.chmod(0o755)
+        findmnt = fixture / "findmnt"
+        findmnt.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        findmnt.chmod(0o755)
+        rendered = rendered.replace("/usr/bin/findmnt", str(findmnt))
+        rendered = rendered.replace("/usr/lib/personal-ai-platform", str(helper_root))
+        rendered = rendered.replace("/srv/ai/runtimes/ollama/current/bin/ollama", str(dummy))
+        rendered = rendered.replace("User=ollama", "User=root")
+        rendered = rendered.replace("Group=ollama", "Group=root")
+        rendered = rendered.replace("SupplementaryGroups=render\n", "")
+        unit_path = unit_dir / "ollama-fixture.service"
+        unit_path.write_text(rendered, encoding="utf-8")
+        verified = run(["systemd-analyze", "verify", str(unit_path)])
+        output = (verified.stdout + verified.stderr).strip()
+        if verified.returncode != 0 or "Unknown key" in output:
+            fail(output or "ollama unit verify failed")
+        print("ollama_systemd_analyze_verify=passed")
+
+        sysroot = fixture / "sysroot"
+        (sysroot / "sys/class/kfd/kfd/topology/nodes/0").mkdir(parents=True)
+        (sysroot / "sys/class/kfd/kfd/topology/nodes/0/gpu_id").write_text("0\n", encoding="utf-8")
+        (sysroot / "sys/class/kfd/kfd/topology/nodes/0/properties").write_text(
+            "vendor_id 0\ndrm_render_minor 0\n", encoding="utf-8"
+        )
+        clock = {"now": 0.0}
+
+        def monotonic() -> float:
+            return clock["now"]
+
+        def sleep(seconds: float) -> None:
+            clock["now"] += seconds
+            if clock["now"] >= 0.5 and not (sysroot / "dev/kfd").exists():
+                node = sysroot / "sys/class/kfd/kfd/topology/nodes/1"
+                node.mkdir(parents=True)
+                (node / "gpu_id").write_text("99\n", encoding="utf-8")
+                (node / "properties").write_text("vendor_id 4098\ndrm_render_minor 129\n", encoding="utf-8")
+                (sysroot / "dev").mkdir(exist_ok=True)
+                (sysroot / "dev/kfd").write_text("", encoding="utf-8")
+                render = sysroot / "sys/class/drm/renderD129/device"
+                render.mkdir(parents=True)
+                (render / "vendor").write_text("0x1002\n", encoding="utf-8")
+                (sysroot / "dev/dri").mkdir(parents=True, exist_ok=True)
+                (sysroot / "dev/dri/renderD129").write_text("", encoding="utf-8")
+
+        messages = platform_health.wait_for_devices(
+            2, root=sysroot, require_access=False, monotonic=monotonic, sleep=sleep
+        )
+        if "renderD129" not in messages[0]:
+            fail("Delayed AMD render readiness was not observed")
+        print("gpu_delayed_readiness=passed")
+
+        missing = fixture / "missing"
+        missing.mkdir()
+        clock["now"] = 0.0
+        try:
+            platform_health.wait_for_devices(
+                1, root=missing, require_access=False, monotonic=monotonic, sleep=sleep
+            )
+            fail("Missing GPU readiness did not fail")
+        except platform_health.HealthError:
+            print("gpu_missing_readiness_bound=passed")
+
+        try:
+            platform_health.wait_for_discovery(
+                "ollama-rocm",
+                1,
+                journal_reader=lambda: 'msg="inference compute" id=cpu library=cpu name=cpu\n',
+            )
+            fail("CPU-only discovery satisfied the ROCm profile")
+        except platform_health.HealthError:
+            print("gpu_cpu_only_rejected=passed")
+        platform_health.wait_for_discovery(
+            "ollama-rocm",
+            1,
+            journal_reader=lambda: 'msg="inference compute" id=0 library=ROCm compute=gfx1151 name=ROCm0\n',
+        )
+        print("gpu_rocm_discovery=passed")
+
+        helper = helper_root / "platform_health.py"
+        info = helper.stat()
+        if info.st_mode & 0o022:
+            fail("Installed health helper is writable by group or others")
+        print("gpu_helper_mode=passed")
+
+        service = fixture / "gpu-ready.service"
+        service.write_text(
+            "\n".join(
+                [
+                    "[Unit]",
+                    "Description=Synthetic GPU readiness",
+                    "[Service]",
+                    "Type=oneshot",
+                    f"ExecStart={sys.executable} -I -B {helper_root / 'platform_gpu_ready.py'} wait-discovery --profile ollama-rocm --timeout 1",
+                    "TimeoutStartSec=5",
+                    "",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        verified = run(["systemd-analyze", "verify", str(service)])
+        if verified.returncode != 0:
+            fail((verified.stdout + verified.stderr).strip() or "synthetic readiness unit verify failed")
+        print("gpu_startup_unit_verify=passed")
+
+        probe = helper_root / "probe_identity.py"
+        identity_out = fixture / "identity.txt"
+        work = fixture / "work"
+        work.mkdir()
+        probe.write_text(
+            "import os, pathlib, sys\n"
+            "pathlib.Path(sys.argv[1]).write_text("
+            "f'{os.getuid()} {os.geteuid()} {int(sys.flags.isolated)}\\n', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        probe.chmod(0o755)
+        helper_root.chmod(0o755)
+        fixture.chmod(0o755)
+        work.chmod(0o777)
+        denied = sudo(["runuser", "-u", "nobody", "--", "sh", "-c", f"echo x > {probe}"])
+        if denied.returncode == 0:
+            fail("Unprivileged identity wrote the synthetic startup helper")
+        print("gpu_helper_unprivileged_write_denied=passed")
+
+        priv_name = f"platform-gpu-priv-{os.urandom(4).hex()}.service"
+        priv_unit = pathlib.Path("/run/systemd/system") / priv_name
+        priv_body = "\n".join(
+            [
+                "[Unit]",
+                "Description=Synthetic privileged GPU helper",
+                "[Service]",
+                "Type=simple",
+                "User=nobody",
+                "Group=nogroup",
+                f"WorkingDirectory={work}",
+                f"Environment=PYTHONPATH={work}",
+                "ExecStart=/bin/sleep 6",
+                f"ExecStartPost=+/usr/bin/python3 -I -B {probe} {identity_out}",
+                "TimeoutStartSec=10",
+                "",
+            ]
+        )
+        sudo_python(
+            "import pathlib\n"
+            f"pathlib.Path({str(priv_unit)!r}).write_text({priv_body!r}, encoding='utf-8')\n"
+        )
+        try:
+            reload = sudo(["systemctl", "daemon-reload"])
+            if reload.returncode != 0:
+                fail(reload.stderr.strip() or "systemd daemon-reload failed")
+            start = sudo(["systemctl", "start", priv_name], timeout=20)
+            if start.returncode != 0:
+                fail(start.stderr.strip() or "privileged helper unit failed to start")
+            observed = identity_out.read_text(encoding="utf-8").strip().split()
+            if observed != ["0", "0", "1"]:
+                fail(f"Privileged helper identity was {observed!r}")
+            print("gpu_helper_privileged_execution=passed")
+        finally:
+            sudo(["systemctl", "stop", priv_name])
+            sudo(["systemctl", "reset-failed", priv_name])
+            sudo(["rm", "-f", str(priv_unit)])
+            sudo(["systemctl", "daemon-reload"])
+
+        limit_name = f"platform-gpu-limit-{os.urandom(4).hex()}.service"
+        limit_unit = pathlib.Path("/run/systemd/system") / limit_name
+        limit_body = "\n".join(
+            [
+                "[Unit]",
+                "Description=Synthetic bounded GPU start limit",
+                "StartLimitBurst=3",
+                "StartLimitIntervalSec=20",
+                "[Service]",
+                "Type=simple",
+                "ExecStart=/bin/sh -c \"trap '' TERM; sleep 30\"",
+                "ExecStartPost=/bin/sleep 10",
+                "Restart=on-failure",
+                "RestartSec=1",
+                "TimeoutStartSec=2",
+                "TimeoutStopSec=2",
+                "",
+            ]
+        )
+        sudo_python(
+            "import pathlib\n"
+            f"pathlib.Path({str(limit_unit)!r}).write_text({limit_body!r}, encoding='utf-8')\n"
+        )
+        try:
+            sudo(["systemctl", "daemon-reload"])
+            sudo(["systemctl", "start", limit_name], timeout=25)
+            deadline = time.time() + 25
+            state = ""
+            while time.time() < deadline:
+                shown = sudo(["systemctl", "show", limit_name, "-p", "ActiveState", "-p", "NRestarts", "-p", "Result"])
+                state = shown.stdout
+                if "ActiveState=failed" in state and "NRestarts=3" in state:
+                    break
+                time.sleep(1)
+            if "ActiveState=failed" not in state or "NRestarts=3" not in state:
+                fail(state.strip() or "Bounded start limit did not exhaust")
+            journal = sudo(["journalctl", "-u", limit_name, "--no-pager", "-o", "cat"])
+            if "Start request repeated too quickly." not in journal.stdout:
+                fail("Start-limit exhaustion was not recorded")
+            time.sleep(3)
+            again = sudo(["systemctl", "show", limit_name, "-p", "ActiveState", "-p", "NRestarts"])
+            if "ActiveState=failed" not in again.stdout or "NRestarts=3" not in again.stdout:
+                fail(again.stdout.strip() or "Failed unit restarted after start-limit exhaustion")
+            print("gpu_start_limit_exhausted=passed")
+        finally:
+            sudo(["systemctl", "stop", limit_name])
+            sudo(["systemctl", "reset-failed", limit_name])
+            sudo(["rm", "-f", str(limit_unit)])
+            sudo(["systemctl", "daemon-reload"])
+    print("native_gpu_startup_qualification=passed")
+
+
 def qualify_push_deploy() -> None:
     import pwd
 
@@ -2349,6 +2609,7 @@ def main() -> int:
     qualify_replay_state()
     qualify_operational_replay_wrapper()
     qualify_selector_idempotency()
+    qualify_gpu_startup()
     qualify_push_deploy()
     print("native_infrastructure_qualification=passed")
     return 0

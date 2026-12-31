@@ -132,6 +132,20 @@ class FakeHost(host.Host):
     def runtime_status(self):
         return self.healthy, "fixture"
 
+    def operational_health(self, *, privileged):
+        runtime = host.HEALTHY if self.healthy else host.UNHEALTHY
+        return {
+            "profile": "ollama-rocm", "service": runtime, "endpoint": runtime, "model": runtime,
+            "devices": runtime, "discovery": runtime, "runtime": runtime, "inference": host.NOT_APPLICABLE,
+            "detail": "fixture", "limitation": "",
+        }
+
+    def require_operational_health(self):
+        report = self.operational_health(privileged=True)
+        if report["runtime"] != host.HEALTHY:
+            raise host.Refused("The active operational baseline is not healthy: fixture")
+        return report
+
     def require_adoptable(self, source, revision):
         assert self.locked
         host.require_consistent_controller(self, revision)
@@ -548,6 +562,81 @@ class HostTest(unittest.TestCase):
         self.assertFalse(host.initialized_marker(self.layout).exists())
         self.assertIn("inconsistent", self.output.getvalue())
 
+    def test_cpu_only_check_is_refused(self):
+        self.host.healthy = False
+        with self.assertRaisesRegex(host.Refused, "Check failed"):
+            self.run_session("check")
+        self.assertFalse(self.layout.state.exists())
+
+    def test_unverified_status_is_not_reported_healthy(self):
+        self.host.operational_health = lambda *, privileged: {
+            "profile": "ollama-rocm", "service": host.HEALTHY, "endpoint": host.HEALTHY, "model": host.HEALTHY,
+            "devices": host.HEALTHY, "discovery": host.UNVERIFIED, "runtime": host.UNVERIFIED,
+            "inference": host.NOT_APPLICABLE, "detail": "fixture",
+            "limitation": "GPU discovery evidence is unavailable to this inspection",
+        }
+        text = "\n".join(host.describe(self.host))
+        self.assertIn("GPU discovery: unverified", text)
+        self.assertIn("Runtime health: unverified", text)
+        self.assertIn("Health limitation:", text)
+        self.assertNotIn("Runtime health: healthy", text)
+
+    def test_unhealthy_first_adoption_publishes_nothing(self):
+        self.host.healthy = False
+        self.assertEqual(self.run_session(), host.EXIT_REFUSED)
+        self.assertIsNone(self.state())
+        self.assertFalse(host.initialized_marker(self.layout).exists())
+        self.assertEqual(self.host.choice, A)
+        self.assertNotIn("apply:b", self.host.calls)
+
+    def test_health_deterioration_after_check_refuses_under_lock(self):
+        self.assertEqual(self.run_session("check", answers=()), 0)
+        self.host.healthy = False
+        self.assertEqual(self.run_session(), host.EXIT_REFUSED)
+        self.assertIsNone(self.state())
+        self.assertFalse(host.initialized_marker(self.layout).exists())
+        self.assertNotIn("bootstrap:b", "".join(self.host.calls))
+
+    def test_unhealthy_forward_deploy_preserves_history(self):
+        self.assertEqual(self.run_session(), 0)
+        before = self.state()
+        self.host.healthy = False
+        self.assertEqual(self.run_session(rev=C), host.EXIT_REFUSED)
+        after = self.state()
+        self.assertEqual(after["applied"], before["applied"])
+        self.assertEqual(after["previous"], before["previous"])
+        self.assertEqual(after["history"], before["history"])
+        self.assertIsNone(after["transaction"])
+        self.assertEqual(self.state()["applied"]["revision"], B)
+
+    def test_repair_can_start_from_unhealthy_runtime(self):
+        self.assertEqual(self.run_session(), 0)
+        self.host.healthy = False
+        self.assertEqual(self.run_session("rollback"), 0)
+        self.assertEqual(self.state()["applied"]["revision"], A)
+
+    def test_r3_history_condition_is_preserved_on_health_refusal(self):
+        self.assertEqual(self.run_session(), 0)
+        state = self.state()
+        state["previous"] = []
+        state["history"] = [
+            {"id": "ce1b062f09747744", "action": "deploy", "target": TARGET, "from": state["applied"],
+             "to": {"revision": C, "tree": tree_of(C), "ci_run": "44"}, "phase": "done", "outcome": "failed",
+             "detail": "health failed", "started_at": "t", "updated_at": "t"},
+            {"id": "cd9e96f067e7554e", "action": "recover", "target": TARGET, "from": state["applied"],
+             "to": state["applied"], "phase": "done", "outcome": "succeeded", "detail": "",
+             "started_at": "t", "updated_at": "t"},
+        ]
+        host.save_state(self.layout, state)
+        before = self.state()
+        self.host.healthy = False
+        self.assertEqual(self.run_session(rev=C), host.EXIT_REFUSED)
+        after = self.state()
+        self.assertEqual(after["applied"], before["applied"])
+        self.assertEqual(after["history"], before["history"])
+        self.assertEqual(after["previous"], [])
+        self.assertIsNone(after["transaction"])
+
     def test_lost_history_is_not_adopted_again(self):
         self.run_session()
         (self.layout.state / "state.json").unlink()
@@ -562,7 +651,7 @@ class HostTest(unittest.TestCase):
         before = snapshot(self.layout.state)
         self.host.calls.clear()
         self.host.healthy = False
-        with self.assertRaisesRegex(host.Refused, "need attention"):
+        with self.assertRaisesRegex(host.Refused, "operational health is unhealthy"):
             self.run_session(answers=())
         self.host.healthy, self.host.choice = True, A
         with self.assertRaisesRegex(host.Refused, "controller selects"):
@@ -577,7 +666,7 @@ class HostTest(unittest.TestCase):
         self.run_session()
         text = "\n".join(host.describe(self.host))
         for wanted in (f"Applied platform revision: {B}", f"Rollback target: {A}", "Last outcome: succeeded",
-                       "Last failure: recovered", "Recovery required: no", "Service health: ok"):
+                       "Last failure: recovered", "Recovery required: no", "Runtime health: healthy"):
             self.assertIn(wanted, text)
 
 

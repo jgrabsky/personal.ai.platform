@@ -60,6 +60,30 @@
   when: ollama_active_profile == "ollama-vulkan"
   register: ollama_vulkan_device_copy
 
+- name: Ensure the root-owned GPU readiness helper directory exists
+  ansible.builtin.file:
+    path: "{{ ollama_health_root }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install the shared operational health helper
+  ansible.builtin.copy:
+    src: "{{ ollama_health_helper }}"
+    dest: "{{ ollama_health_root }}/platform_health.py"
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install the GPU readiness startup helper
+  ansible.builtin.copy:
+    src: "{{ ollama_gpu_ready_helper }}"
+    dest: "{{ ollama_health_root }}/platform_gpu_ready.py"
+    owner: root
+    group: root
+    mode: "0755"
+
 - name: Install the Ollama systemd unit
   ansible.builtin.template:
     src: ollama.service.j2

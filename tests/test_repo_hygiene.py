@@ -81,6 +81,8 @@ class RepoHygieneTest(unittest.TestCase):
             "config/ollama.example.yml",
             "config/llamacpp.example.yml",
             "ops/platform_ollama.py",
+            "ops/platform_health.py",
+            "ops/platform_gpu_ready.py",
             "ops/platform_llamacpp.py",
             "ops/platform_lock.py",
             "ops/Invoke-PlatformDeploy.ps1",

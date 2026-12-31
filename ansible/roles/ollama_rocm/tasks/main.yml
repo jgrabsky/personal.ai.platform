@@ -183,14 +183,15 @@
       - -u
       - "{{ ollama_user }}"
       - --
-      - test
-      - -r
-      - "{{ item }}"
-  loop:
-    - /dev/kfd
-    - /dev/dri/renderD128
+      - /usr/bin/python3
+      - -I
+      - -B
+      - "{{ ollama_health_root }}/platform_gpu_ready.py"
+      - check-devices
   changed_when: false
-  when: not ansible_check_mode
+  when:
+    - not ansible_check_mode
+    - ollama_active_profile == "ollama-rocm"
 
 - name: Validate the active runtime and loopback listener
   ansible.builtin.command:
