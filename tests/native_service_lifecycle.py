@@ -13,8 +13,21 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 UNIT_PATH = pathlib.Path("/etc/systemd/system/ollama.service")
-ANSIBLE = shutil.which("ansible-playbook")
 NOTIFY = ROOT / "ansible" / "playbooks" / "notify-ollama-restart.yml"
+
+
+def ansible_playbook() -> str:
+    candidates = [
+        shutil.which("ansible-playbook"),
+        str(pathlib.Path(sys.executable).resolve().parent / "ansible-playbook"),
+        "/usr/local/bin/ansible-playbook",
+        "/usr/bin/ansible-playbook",
+    ]
+    for candidate in candidates:
+        if candidate and pathlib.Path(candidate).is_file():
+            return candidate
+    fail("ansible-playbook is required")
+    raise AssertionError("unreachable")
 
 
 def fail(message: str) -> None:
@@ -213,9 +226,8 @@ class Fixture:
         require(run(["systemctl", "daemon-reload"]).returncode == 0, "daemon-reload failed")
 
     def apply(self, *, check: bool = False, publish: bool = True, playbook: pathlib.Path | None = None) -> subprocess.CompletedProcess[str]:
-        require(ANSIBLE is not None, "ansible-playbook is required")
         argv = [
-            ANSIBLE,
+            ansible_playbook(),
             "-i",
             "localhost,",
             str(playbook or (ROOT / "tests" / "lifecycle_apply.yml")),
