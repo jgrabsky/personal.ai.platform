@@ -1,0 +1,50 @@
+- name: Verify a required Ollama transition established a new invocation
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ ollama_lifecycle_helper | default(playbook_dir + '/../../ops/platform_lifecycle.py') }}"
+      - verify-transition
+      - --previous-invocation
+      - "{{ ollama_lifecycle.invocation_id }}"
+      - --unit-path
+      - "{{ ollama_unit_path | default('/etc/systemd/system/ollama.service') }}"
+      - --health-root
+      - "{{ ollama_health_root | default('/usr/lib/personal-ai-platform') }}"
+      - --profile-path
+      - "{{ ollama_profile_path | default('/srv/platform/controller/managed/ollama-profile') }}"
+      - --vulkan-path
+      - "{{ ollama_vulkan_device_path | default('/srv/platform/controller/managed/ollama-vulkan-device') }}"
+      - --activation-path
+      - "{{ ollama_activation_path | default('/var/lib/personal-ai-platform/ollama-activation.json') }}"
+      - --runtime-path
+      - "{{ ollama_runtime_path | default('/srv/ai/runtimes/ollama/current') }}"
+      - --unit-name
+      - "{{ ollama_unit_name | default('ollama') }}"
+  changed_when: false
+  when:
+    - not ansible_check_mode | default(false)
+    - ollama_lifecycle is defined
+    - ollama_lifecycle.restart_required | default(false) | bool
+
+- name: Verify the running Ollama invocation matches installed configuration
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ ollama_lifecycle_helper | default(playbook_dir + '/../../ops/platform_lifecycle.py') }}"
+      - verify-convergence
+      - --unit-path
+      - "{{ ollama_unit_path | default('/etc/systemd/system/ollama.service') }}"
+      - --health-root
+      - "{{ ollama_health_root | default('/usr/lib/personal-ai-platform') }}"
+      - --profile-path
+      - "{{ ollama_profile_path | default('/srv/platform/controller/managed/ollama-profile') }}"
+      - --vulkan-path
+      - "{{ ollama_vulkan_device_path | default('/srv/platform/controller/managed/ollama-vulkan-device') }}"
+      - --activation-path
+      - "{{ ollama_activation_path | default('/var/lib/personal-ai-platform/ollama-activation.json') }}"
+      - --runtime-path
+      - "{{ ollama_runtime_path | default('/srv/ai/runtimes/ollama/current') }}"
+      - --unit-name
+      - "{{ ollama_unit_name | default('ollama') }}"
+  changed_when: false
+  when: not ansible_check_mode | default(false)

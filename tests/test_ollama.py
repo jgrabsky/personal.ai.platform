@@ -224,7 +224,7 @@ class GpuFallbackTest(unittest.TestCase):
         self.assertIn("integrity", str(raised.exception).lower())
 
     def test_ordinary_deploy_rechecks_activity_before_handler_restart(self) -> None:
-        role = (ROOT / "ansible" / "roles" / "ollama_rocm" / "tasks" / "main.yml").read_text(encoding="utf-8")
+        role = (ROOT / "ansible" / "roles" / "ollama_rocm" / "tasks" / "lifecycle.yml").read_text(encoding="utf-8")
         self.assertLess(
             role.index("Recheck runtime activity before restarting Ollama"),
             role.index("Apply pending service changes before validation"),
@@ -233,12 +233,20 @@ class GpuFallbackTest(unittest.TestCase):
             role.index("Apply pending service changes before validation"),
             role.index("Enable and start the Ollama service"),
         )
+        self.assertLess(
+            role.index("Enable and start the Ollama service"),
+            role.index("Verify the managed Ollama invocation matches installed configuration"),
+        )
         notify = (ROOT / "ansible" / "playbooks" / "notify-ollama-restart.yml").read_text(encoding="utf-8")
         self.assertIn("ollama_install.changed", notify)
         self.assertIn("ollama_profile_copy.changed", notify)
         self.assertIn("ollama_unit_install.changed", notify)
-        self.assertNotIn("changed_when: true", notify)
+        self.assertIn("ollama_health_helper_copy.changed", notify)
+        self.assertIn("ollama_gpu_ready_copy.changed", notify)
+        self.assertIn("changed_when: true", notify)
+        self.assertIn("restart_required", notify)
         self.assertNotIn("notify: Reload systemd and restart ollama", role)
+        self.assertIn("verify-ollama-lifecycle.yml", role)
 
     def test_ordinary_deploy_does_not_qualify_or_acquire_models(self) -> None:
         deploy = (ROOT / "ops" / "platform_push_host.py").read_text(encoding="utf-8")

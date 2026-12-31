@@ -67,6 +67,7 @@ class RepoHygieneTest(unittest.TestCase):
             "ansible/playbooks/manage-platform.yml",
             "ansible/playbooks/stop-llamacpp-if-loaded.yml",
             "ansible/playbooks/notify-ollama-restart.yml",
+            "ansible/playbooks/verify-ollama-lifecycle.yml",
             "ansible/playbooks/notify-llamacpp-restart.yml",
             "ansible/playbooks/acquire-mutation-lock.yml",
             "ansible/playbooks/release-mutation-lock.yml",
@@ -83,6 +84,7 @@ class RepoHygieneTest(unittest.TestCase):
             "ops/platform_ollama.py",
             "ops/platform_health.py",
             "ops/platform_gpu_ready.py",
+            "ops/platform_lifecycle.py",
             "ops/platform_llamacpp.py",
             "ops/platform_lock.py",
             "ops/Invoke-PlatformDeploy.ps1",
@@ -118,6 +120,9 @@ class RepoHygieneTest(unittest.TestCase):
             "tests/run_offline.py",
             "tests/run_dependency_checks.py",
             "tests/run_infra.py",
+            "tests/native_service_lifecycle.py",
+            "tests/lifecycle_apply.yml",
+            "tests/test_lifecycle.py",
             ".github/workflows/ci.yml",
         ]:
             self.assertTrue((ROOT / relative).is_file(), relative)

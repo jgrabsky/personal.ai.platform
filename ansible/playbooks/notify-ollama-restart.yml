@@ -1,13 +1,51 @@
+- name: Detect whether managed Ollama resources changed in this application
+  ansible.builtin.set_fact:
+    ollama_managed_changed: >-
+      {{
+        (ollama_install is defined and ollama_install.changed | default(false))
+        or (ollama_profile_copy is defined and ollama_profile_copy.changed | default(false))
+        or (ollama_unit_install is defined and ollama_unit_install.changed | default(false))
+        or (ollama_vulkan_device_copy is defined and ollama_vulkan_device_copy.changed | default(false))
+        or (ollama_health_helper_copy is defined and ollama_health_helper_copy.changed | default(false))
+        or (ollama_gpu_ready_copy is defined and ollama_gpu_ready_copy.changed | default(false))
+        or (platform_force_ollama_restart | default(false) | bool)
+      }}
+  when: not ansible_check_mode | default(false)
+
+- name: Assess whether the running Ollama invocation matches installed configuration
+  ansible.builtin.command:
+    argv: >-
+      {{
+        [
+          ansible_playbook_python,
+          ollama_lifecycle_helper | default(playbook_dir + '/../../ops/platform_lifecycle.py'),
+          'assess',
+          '--unit-path', ollama_unit_path | default('/etc/systemd/system/ollama.service'),
+          '--health-root', ollama_health_root | default('/usr/lib/personal-ai-platform'),
+          '--profile-path', ollama_profile_path | default('/srv/platform/controller/managed/ollama-profile'),
+          '--vulkan-path', ollama_vulkan_device_path | default('/srv/platform/controller/managed/ollama-vulkan-device'),
+          '--activation-path', ollama_activation_path | default('/var/lib/personal-ai-platform/ollama-activation.json'),
+          '--runtime-path', ollama_runtime_path | default('/srv/ai/runtimes/ollama/current'),
+          '--unit-name', ollama_unit_name | default('ollama')
+        ]
+        + (['--changed'] if ollama_managed_changed | default(false) | bool else [])
+        + (['--force'] if platform_force_ollama_restart | default(false) | bool else [])
+      }}
+  register: ollama_lifecycle_assess
+  changed_when: false
+  when: not ansible_check_mode | default(false)
+
+- name: Record the lifecycle assessment
+  ansible.builtin.set_fact:
+    ollama_lifecycle: "{{ ollama_lifecycle_assess.stdout | from_json }}"
+  when: not ansible_check_mode | default(false)
+
 - name: Queue the Ollama service restart after activity is confirmed
   ansible.builtin.debug:
     msg: Queueing the Ollama service restart after the activity recheck.
-  changed_when: false
+  changed_when: true
   notify: Reload systemd and restart ollama
   when:
     - not ansible_check_mode | default(false)
-    - >
-      (ollama_install is defined and ollama_install.changed | default(false))
-      or (ollama_profile_copy is defined and ollama_profile_copy.changed | default(false))
-      or (ollama_unit_install is defined and ollama_unit_install.changed | default(false))
-      or (ollama_vulkan_device_copy is defined and ollama_vulkan_device_copy.changed | default(false))
-      or (platform_force_ollama_restart | default(false) | bool)
+    - ollama_lifecycle.active | default(false) | bool
+    - ollama_lifecycle.restart_required | default(false) | bool

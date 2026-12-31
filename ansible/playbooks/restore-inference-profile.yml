@@ -100,6 +100,10 @@
     daemon_reload: true
   when: llamacpp_previous_profile in ['ollama-rocm', 'ollama-vulkan']
 
+- name: Verify the restored Ollama invocation matches installed configuration
+  ansible.builtin.include_tasks: verify-ollama-lifecycle.yml
+  when: llamacpp_previous_profile in ['ollama-rocm', 'ollama-vulkan']
+
 - name: Start llama.cpp after restoration
   ansible.builtin.systemd:
     name: llamacpp

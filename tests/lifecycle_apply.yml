@@ -1,0 +1,84 @@
+- name: Apply the managed Ollama lifecycle against a disposable fixture
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: true
+  vars:
+    ansible_become: true
+    ollama_active_profile: ollama-rocm
+    llamacpp_helper: "{{ lifecycle_activity_helper }}"
+    ollama_lifecycle_helper: "{{ lifecycle_helper }}"
+    ollama_health_root: "{{ lifecycle_health_root }}"
+    ollama_unit_path: /etc/systemd/system/ollama.service
+    ollama_profile_path: "{{ lifecycle_profile_path }}"
+    ollama_vulkan_device_path: "{{ lifecycle_vulkan_path }}"
+    ollama_activation_path: "{{ lifecycle_activation_path }}"
+    ollama_runtime_path: "{{ lifecycle_runtime_path }}"
+    ollama_unit_name: ollama
+  tasks:
+    - name: Ensure the fixture helper directory exists
+      ansible.builtin.file:
+        path: "{{ ollama_health_root }}"
+        state: directory
+        mode: "0755"
+
+    - name: Install the fixture operational health helper
+      ansible.builtin.copy:
+        src: "{{ lifecycle_health_helper }}"
+        dest: "{{ ollama_health_root }}/platform_health.py"
+        mode: "0755"
+      register: ollama_health_helper_copy
+
+    - name: Install the fixture GPU readiness helper
+      ansible.builtin.copy:
+        src: "{{ lifecycle_gpu_ready_helper }}"
+        dest: "{{ ollama_health_root }}/platform_gpu_ready.py"
+        mode: "0755"
+      register: ollama_gpu_ready_copy
+
+    - name: Record the fixture backend profile
+      ansible.builtin.copy:
+        dest: "{{ ollama_profile_path }}"
+        content: "ollama-rocm\n"
+        mode: "0644"
+      register: ollama_profile_copy
+
+    - name: Install the fixture Ollama systemd unit
+      ansible.builtin.copy:
+        src: "{{ lifecycle_unit_src }}"
+        dest: "{{ ollama_unit_path }}"
+        mode: "0644"
+      register: ollama_unit_install
+
+    - name: Apply the production Ollama lifecycle tasks
+      ansible.builtin.include_role:
+        name: ollama_rocm
+        tasks_from: lifecycle.yml
+
+    - name: Publish activation evidence after fixture health
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ ollama_lifecycle_helper }}"
+          - publish
+          - --unit-path
+          - "{{ ollama_unit_path }}"
+          - --health-root
+          - "{{ ollama_health_root }}"
+          - --profile-path
+          - "{{ ollama_profile_path }}"
+          - --vulkan-path
+          - "{{ ollama_vulkan_device_path }}"
+          - --activation-path
+          - "{{ ollama_activation_path }}"
+          - --runtime-path
+          - "{{ ollama_runtime_path }}"
+          - --unit-name
+          - ollama
+          - --profile
+          - ollama-rocm
+      register: ollama_lifecycle_publish
+      changed_when: (ollama_lifecycle_publish.stdout | from_json).changed | bool
+      when:
+        - not ansible_check_mode
+        - lifecycle_publish | default(true) | bool

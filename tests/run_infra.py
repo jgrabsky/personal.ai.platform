@@ -2551,6 +2551,15 @@ def qualify_gpu_startup() -> None:
     print("native_gpu_startup_qualification=passed")
 
 
+def qualify_service_lifecycle() -> None:
+    result = sudo([sys.executable, "-I", "-B", str(ROOT / "tests" / "native_service_lifecycle.py")], timeout=300)
+    print(result.stdout)
+    if result.stderr:
+        print(result.stderr)
+    if result.returncode != 0 or "native_service_lifecycle_qualification=passed" not in result.stdout:
+        fail(result.stderr or result.stdout or "Native service lifecycle qualification failed")
+
+
 def qualify_push_deploy() -> None:
     import pwd
 
@@ -2610,6 +2619,7 @@ def main() -> int:
     qualify_operational_replay_wrapper()
     qualify_selector_idempotency()
     qualify_gpu_startup()
+    qualify_service_lifecycle()
     qualify_push_deploy()
     print("native_infrastructure_qualification=passed")
     return 0

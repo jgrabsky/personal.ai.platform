@@ -78,6 +78,9 @@
     state: started
     daemon_reload: true
 
+- name: Verify the restored Ollama invocation matches installed configuration
+  ansible.builtin.include_tasks: verify-ollama-lifecycle.yml
+
 - name: Wait for the restored Ollama listener
   ansible.builtin.command:
     argv:
