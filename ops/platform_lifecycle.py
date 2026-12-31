@@ -269,13 +269,22 @@ def verify_convergence(
     )
     if not report["active"]:
         raise LifecycleError("Managed service is not active")
-    if report["restart_required"]:
-        raise LifecycleError(f"Running service invocation is not current: {report['reason']}")
     managed = paths or managed_paths()
     unit_text = read_regular(managed["unit"]).decode("utf-8", "replace")
     journal = journal_reader(report["invocation_id"]) if journal_reader else invocation_journal(report["invocation_id"], unit_name, runner)
     if not startup_contract_executed(unit_text, journal):
         raise LifecycleError("Current invocation has not executed the installed startup contract")
+    record, record_state = activation_status(activation_path)
+    if record_state == "corrupt":
+        raise LifecycleError("Activation evidence is corrupt")
+    if (
+        record is not None
+        and record["invocation_id"] == report["invocation_id"]
+        and record["fingerprint"] != report["fingerprint"]
+    ):
+        raise LifecycleError("Running service invocation is not current: installed-configuration-drift")
+    if report["reason"] == "stale-invocation":
+        raise LifecycleError("Running service invocation is not current: stale-invocation")
     return report
 
 

@@ -184,13 +184,39 @@ class TransitionTest(unittest.TestCase):
 
     def test_convergence_rejects_healthy_obsolete_invocation(self) -> None:
         self.fix.journal = "library=ROCm\n"
-        with self.assertRaisesRegex(lifecycle.LifecycleError, "not current"):
+        with self.assertRaisesRegex(lifecycle.LifecycleError, "startup contract"):
             lifecycle.verify_convergence(
                 paths=self.fix.paths(),
                 activation_path=self.fix.activation,
                 runner=self.fix.runner,
                 boot_reader=lambda: "boot-1",
             )
+
+    def test_convergence_accepts_new_invocation_before_activation_publish(self) -> None:
+        lifecycle.publish(
+            paths=self.fix.paths(),
+            activation_path=self.fix.activation,
+            runner=self.fix.runner,
+            boot_reader=lambda: "boot-1",
+            owner=None,
+        )
+        (self.fix.health / "platform_gpu_ready.py").write_text("ready-v2\n", encoding="utf-8")
+        with self.assertRaisesRegex(lifecycle.LifecycleError, "installed-configuration-drift"):
+            lifecycle.verify_convergence(
+                paths=self.fix.paths(),
+                activation_path=self.fix.activation,
+                runner=self.fix.runner,
+                boot_reader=lambda: "boot-1",
+            )
+        self.fix.invocation = "bbb"
+        self.fix.pid = "22"
+        report = lifecycle.verify_convergence(
+            paths=self.fix.paths(),
+            activation_path=self.fix.activation,
+            runner=self.fix.runner,
+            boot_reader=lambda: "boot-1",
+        )
+        self.assertEqual(report["invocation_id"], "bbb")
 
 
 class PublishTest(unittest.TestCase):
