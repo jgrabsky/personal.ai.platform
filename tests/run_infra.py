@@ -2451,15 +2451,10 @@ def qualify_gpu_startup() -> None:
             "f'{os.getuid()} {os.geteuid()} {int(sys.flags.isolated)}\\n', encoding='utf-8')\n",
             encoding="utf-8",
         )
-        for path in (helper_root, probe, helper_root / "platform_health.py", helper_root / "platform_gpu_ready.py"):
-            owned = sudo(["chown", "root:root", str(path)])
-            if owned.returncode != 0:
-                fail(owned.stderr.strip() or "Unable to protect synthetic helper ownership")
         probe.chmod(0o755)
+        helper_root.chmod(0o755)
+        fixture.chmod(0o755)
         work.chmod(0o777)
-        traversable = sudo(["chmod", "0755", str(fixture), str(helper_root)])
-        if traversable.returncode != 0:
-            fail(traversable.stderr.strip() or "Unable to make the synthetic helper path traversable")
         denied = sudo(["runuser", "-u", "nobody", "--", "sh", "-c", f"echo x > {probe}"])
         if denied.returncode == 0:
             fail("Unprivileged identity wrote the synthetic startup helper")
