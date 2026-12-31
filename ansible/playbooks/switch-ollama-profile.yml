@@ -186,6 +186,9 @@
             daemon_reload: true
           when: not ansible_check_mode
 
+        - name: Verify the switched Ollama invocation matches installed configuration
+          ansible.builtin.include_tasks: verify-ollama-lifecycle.yml
+
         - name: Wait for the Ollama listener after the profile switch
           ansible.builtin.command:
             argv:

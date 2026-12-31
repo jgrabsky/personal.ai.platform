@@ -240,6 +240,10 @@
             - llamacpp_target_profile in ['ollama-rocm', 'ollama-vulkan']
             - not ansible_check_mode
 
+        - name: Verify the switched Ollama invocation matches installed configuration
+          ansible.builtin.include_tasks: verify-ollama-lifecycle.yml
+          when: llamacpp_target_profile in ['ollama-rocm', 'ollama-vulkan']
+
         - name: Start the standalone llama.cpp service
           ansible.builtin.systemd:
             name: llamacpp

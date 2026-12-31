@@ -194,6 +194,9 @@
         - name: Apply pending Vulkan service changes
           ansible.builtin.meta: flush_handlers
 
+        - name: Verify the Vulkan Ollama invocation matches installed configuration
+          ansible.builtin.include_tasks: verify-ollama-lifecycle.yml
+
         - name: Validate Vulkan discovery after the profile switch
           ansible.builtin.command:
             argv:
@@ -313,6 +316,10 @@
           ansible.builtin.meta: flush_handlers
           when: platform_transition_started | bool
 
+        - name: Verify the restored ROCm invocation after a Vulkan enablement failure
+          ansible.builtin.include_tasks: verify-ollama-lifecycle.yml
+          when: platform_transition_started | bool
+
         - name: Record the restored Ollama ROCm inference profile
           ansible.builtin.include_tasks: record-inference-profile.yml
           vars:
@@ -377,6 +384,10 @@
 
         - name: Apply pending ROCm restoration
           ansible.builtin.meta: flush_handlers
+          when: platform_transition_started | bool
+
+        - name: Verify the restored default ROCm invocation matches installed configuration
+          ansible.builtin.include_tasks: verify-ollama-lifecycle.yml
           when: platform_transition_started | bool
 
         - name: Record the restored Ollama ROCm inference profile after enablement

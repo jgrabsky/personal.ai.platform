@@ -5,8 +5,12 @@ ollama_expected_file: "{{ ollama_private_dir }}/expected.yml"
 ollama_helper: "{{ playbook_dir }}/../../ops/platform_ollama.py"
 ollama_health_helper: "{{ playbook_dir }}/../../ops/platform_health.py"
 ollama_gpu_ready_helper: "{{ playbook_dir }}/../../ops/platform_gpu_ready.py"
+ollama_lifecycle_helper: "{{ playbook_dir }}/../../ops/platform_lifecycle.py"
 ollama_health_root: /usr/lib/personal-ai-platform
+ollama_activation_path: /var/lib/personal-ai-platform/ollama-activation.json
+ollama_unit_name: ollama
 ollama_unit_path: /etc/systemd/system/ollama.service
+ollama_runtime_path: /srv/ai/runtimes/ollama/current
 ollama_profile_path: /srv/platform/controller/managed/ollama-profile
 ollama_vulkan_device_path: /srv/platform/controller/managed/ollama-vulkan-device
 ollama_active_profile: ollama-rocm

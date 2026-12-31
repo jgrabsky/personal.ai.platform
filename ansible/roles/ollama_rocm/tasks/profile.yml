@@ -75,6 +75,7 @@
     owner: root
     group: root
     mode: "0755"
+  register: ollama_health_helper_copy
 
 - name: Install the GPU readiness startup helper
   ansible.builtin.copy:
@@ -83,6 +84,7 @@
     owner: root
     group: root
     mode: "0755"
+  register: ollama_gpu_ready_copy
 
 - name: Install the Ollama systemd unit
   ansible.builtin.template:

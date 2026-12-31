@@ -762,6 +762,42 @@ class Host:
 
     def health(self, source: pathlib.Path, revision: str) -> None:
         self.playbook(source, self.venv(revision), revision, HEALTH, private=self.private())
+        self.require_runtime_convergence(source, revision)
+
+    def require_runtime_convergence(self, source: pathlib.Path, revision: str) -> None:
+        """Refuse success when the running invocation has not taken the installed contract."""
+        helper = source / "ops" / "platform_lifecycle.py"
+        profile = "ollama-rocm"
+        marker = self.layout.controller / "managed" / "inference-profile"
+        if os.path.lexists(marker):
+            profile = read_regular(marker, 64).decode("ascii", "replace").strip() or profile
+        if profile.startswith("llamacpp-"):
+            return
+        if helper.is_file():
+            self.helper(source, self.venv(revision), "platform_lifecycle.py", "verify-convergence")
+            self.helper(source, self.venv(revision), "platform_lifecycle.py", "publish", "--profile", profile)
+            return
+        self.require_legacy_startup_convergence()
+
+    def require_legacy_startup_convergence(self) -> None:
+        """Historical revisions lack lifecycle helpers; still refuse a stale ROCm invocation."""
+        unit = pathlib.Path("/etc/systemd/system/ollama.service")
+        if not unit.is_file():
+            return
+        try:
+            text = unit.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            raise StepFailed(f"Unable to read the installed Ollama unit: {exc}") from exc
+        if "wait-discovery" not in text:
+            return
+        if self.unit_state("ollama") != "active":
+            return
+        try:
+            journal = current_ollama_journal(self)
+        except (Refused, StepFailed) as exc:
+            raise StepFailed(f"Unable to qualify the running Ollama invocation: {exc}") from exc
+        if "ollama-rocm discovery" not in journal:
+            raise StepFailed("Running Ollama invocation has not executed the installed startup contract")
 
     def record(self, source: pathlib.Path, revision: str) -> None:
         self.playbook(source, self.venv(revision), revision, (RECORD,), private=self.private(), as_operator=True)
