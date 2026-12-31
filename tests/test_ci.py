@@ -122,6 +122,8 @@ class CiContractTest(unittest.TestCase):
         self.assertIn("native_selector_idempotency_qualification=passed", (ROOT / "tests" / "run_infra.py").read_text(encoding="utf-8"))
         self.assertIn("native_operational_replay_wrapper_qualification=passed", (ROOT / "tests" / "run_infra.py").read_text(encoding="utf-8"))
         self.assertIn("native_trust_maintenance_qualification=passed", (ROOT / "tests" / "run_infra.py").read_text(encoding="utf-8"))
+        self.assertIn("native_service_lifecycle_qualification=passed", (ROOT / "tests" / "run_infra.py").read_text(encoding="utf-8"))
+        self.assertIn("qualify_service_lifecycle", (ROOT / "tests" / "run_infra.py").read_text(encoding="utf-8"))
         self.assertIn("persist-credentials: false", text)
         self.assertIn("fetch-depth: 0", text)
         self.assertIn("python tests/run_offline.py", text)
