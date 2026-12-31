@@ -6,7 +6,7 @@ ConditionPathIsMountPoint=/srv/ai
 Conflicts=llamacpp.service
 {% if ollama_active_profile != 'ollama-vulkan' %}
 StartLimitBurst=3
-StartLimitIntervalSec=300
+StartLimitIntervalSec=600
 {% endif %}
 
 [Service]
@@ -27,6 +27,7 @@ Restart=on-failure
 RestartSec=3
 {% if ollama_active_profile != 'ollama-vulkan' %}
 TimeoutStartSec=90
+TimeoutStopSec=90
 {% else %}
 TimeoutStartSec=60
 {% endif %}

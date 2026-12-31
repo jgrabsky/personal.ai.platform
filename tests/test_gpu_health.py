@@ -154,8 +154,19 @@ class DeviceReadinessTest(unittest.TestCase):
             self.assertNotIn("renderD128", text)
         self.assertIn("wait-devices", unit)
         self.assertIn("wait-discovery", unit)
+        self.assertIn("ExecStartPost=+/usr/bin/python3 -I -B", unit)
         self.assertIn("StartLimitBurst=3", unit)
+        self.assertIn("StartLimitIntervalSec=600", unit)
+        self.assertIn("TimeoutStartSec=90", unit)
+        self.assertIn("TimeoutStopSec=90", unit)
         self.assertNotIn("sleep", unit)
+        helper = (ROOT / "ops/platform_gpu_ready.py").read_text(encoding="utf-8")
+        health = (ROOT / "ops/platform_health.py").read_text(encoding="utf-8")
+        profile = (ROOT / "ansible/roles/ollama_rocm/tasks/profile.yml").read_text(encoding="utf-8")
+        self.assertIn("sys.path.insert(0, str(HERE))", helper)
+        self.assertIn("reject_test_overrides()", health)
+        self.assertIn('mode: "0755"', profile)
+        self.assertIn("owner: root", profile)
 
 
 class DiscoveryWaitTest(unittest.TestCase):
